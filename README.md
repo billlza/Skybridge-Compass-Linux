@@ -113,7 +113,7 @@ source "$HOME/.cargo/env"
 rustup toolchain install 1.92.0
 rustup default 1.92.0
 
-git clone <your-repo-url> skybridge-compass-ubuntu
+git clone git@github.com:billlza/Skybridge-Compass-Linux.git skybridge-compass-ubuntu
 cd skybridge-compass-ubuntu
 
 cargo check --workspace --all-features --locked
