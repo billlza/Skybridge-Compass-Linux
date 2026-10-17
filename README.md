@@ -1,0 +1,227 @@
+# SkyBridge Compass Ubuntu
+
+Start with the [compatibility baseline and current contract entrypoints](docs/mac-baseline/README.md). Build and native-device acceptance are recorded separately.
+
+An Ubuntu client that implements selected SkyBridge discovery, authenticated transport,
+single-file transfer, and remote-session primitives. Full macOS, iOS, and Android
+interoperability remains gated on coordinated protocol work and physical-device evidence.
+
+## Features
+
+- **SkyBridge service discovery** via the canonical mDNS/Bonjour labels
+- **Secure P2P connections** with post-quantum cryptography support
+- **Explicit Q-Periapt ABI2 beta** through the shared Apple suite, policy root,
+  application-context binding, signed SKR-1 KEM refresh on the existing TCP
+  control endpoint, and a digest-pinned Linux native runtime
+- **Bounded inbound single-file transfer** with authenticated metadata, atomic landing, and hash verification
+- **Remote-session transport primitives** with explicit approval and bounded media handling
+- **Opus realtime audio** over the shared SBMA v2 authenticated datagram format, with a
+  key schedule and packet layout verified byte-for-byte against the Apple implementation
+- **Supabase-backed authentication** with explicit local identity persistence
+
+Transfer resume, directory/batch transfer, complete outbound transfer parity, clipboard,
+canonical cross-platform keyboard control, RDP, and automatic VNC fallback are not completed
+cross-platform features. The optional VNC compatibility server is loopback-restricted and is
+not selected as a fallback for authenticated remote sessions.
+
+## Architecture
+
+```
+SkyBridge Compass Ubuntu/
+├── skybridge-core/       # Core library
+│   ├── auth/            # Authentication & NebulaID generation
+│   ├── crypto/          # Cryptographic providers (Ed25519, ML-DSA-65, X25519, ML-KEM, AES-GCM)
+│   ├── discovery/       # mDNS device discovery
+│   ├── p2p/             # P2P connection & handshake protocol
+│   ├── transfer/        # File transfer engine
+│   ├── media/           # Opus audio: SBMA v2 packets, key schedule, jitter, devices
+│   └── remote/          # Session-owned capture, media, input, and compatibility servers
+├── skybridge-ui/        # GTK4/Adwaita UI components
+└── skybridge-app/       # Main application
+```
+
+## Requirements
+
+- Ubuntu 24.04+ or a Linux distribution providing GTK 4.14 and libadwaita 1.5
+- Rust 1.92+
+- GTK4 4.14+
+- libadwaita 1.5+
+
+### System Dependencies
+
+```bash
+# Ubuntu/Debian
+sudo apt update
+sudo apt install -y \
+  build-essential cmake pkg-config curl git \
+  clang libclang-dev \
+  libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
+  libasound2-dev \
+  libavutil-dev libavcodec-dev libavformat-dev libswscale-dev
+
+# Fedora
+sudo dnf install gcc gcc-c++ make cmake pkgconf-pkg-config git curl \
+  gtk4-devel libadwaita-devel openssl-devel alsa-lib-devel
+
+# Arch Linux
+sudo pacman -S base-devel cmake pkgconf git curl gtk4 libadwaita openssl alsa-lib
+```
+
+## Building
+
+```bash
+# Clone and build
+cd "SkyBridge Compass Ubuntu"
+cargo build --release
+
+# Run
+cargo run --release -p skybridge-app
+```
+
+For Ubuntu `--all-features` checks or the optional Linux HEVC remote-desktop path,
+install the extra FFmpeg and Clang development packages:
+
+```bash
+sudo apt install -y \
+  libavutil-dev libavcodec-dev libavformat-dev libswscale-dev \
+  clang libclang-dev
+```
+
+`libasound2-dev` is required by the default `audio` feature. `libopus` itself is not
+a system requirement: the `opus` crate builds a vendored copy with CMake, which the
+workspace already needs for liboqs.
+
+### Native Ubuntu Server Build
+
+If you have an Ubuntu server available, native Linux builds are the recommended path.
+Cross-compiling this workspace from macOS requires an extra Linux toolchain, Linux `pkg-config`
+sysroot, and target C compiler because dependencies such as `ring`, `oqs-sys`
+(which builds liboqs), `glib-sys`, `gtk4`, and `libadwaita` compile
+target-specific native code.
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential cmake pkg-config curl git \
+  clang libclang-dev \
+  libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
+  libasound2-dev \
+  libavutil-dev libavcodec-dev libavformat-dev libswscale-dev
+
+curl https://sh.rustup.rs -sSf | sh -s -- -y
+source "$HOME/.cargo/env"
+rustup toolchain install 1.92.0
+rustup default 1.92.0
+
+git clone <your-repo-url> skybridge-compass-ubuntu
+cd skybridge-compass-ubuntu
+
+cargo check --workspace --all-features --locked
+cargo test --workspace --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo build --release --workspace --all-features --locked
+```
+
+The repository also provides a pinned-base Ubuntu 24.04 validation image. It
+mounts the source tree read-only and places Cargo downloads and build output in
+separate volumes:
+
+```bash
+docker build -f packaging/Dockerfile.native-validation \
+  -t skybridge-ubuntu-native-validation:local .
+docker run --rm \
+  -v "$PWD:/workspace:ro" \
+  -v skybridge-validation-cargo-registry:/usr/local/cargo/registry \
+  -v skybridge-validation-cargo-git:/usr/local/cargo/git \
+  -v skybridge-validation-target:/target \
+  -e CARGO_TARGET_DIR=/target \
+  skybridge-ubuntu-native-validation:local
+```
+
+The base images, Rust toolchain, and Q-Periapt release bytes are pinned, while
+Ubuntu packages resolve at image-build time. Record the final image digest with
+any evidence. This command checks formatting, Clippy with warnings denied, the
+native Q-Periapt signed-policy/KEM probe, and tests; it does not launch a GUI or
+establish physical-device product evidence.
+
+### Headless Server Caveat
+
+- A headless Ubuntu server can build the project and run static checks just fine.
+- The desktop application, screen capture, remote input, tray integration, and visual parity work
+  require a graphical session (`X11` or `Wayland` + `xdg-desktop-portal`).
+- For CI or artifact builds, a server is enough.
+- For end-to-end discovery, file transfer, and remote desktop validation, use a real Ubuntu desktop
+  machine or a VM with a desktop environment.
+
+### Cloud terminal profile
+
+For hardened GPU-backed Wayland terminals, use the dedicated user-service and
+bootstrap flow documented in [docs/cloud-terminal/README.md](docs/cloud-terminal/README.md).
+That guide now covers bootstrap, post-bootstrap runtime validation, GNOME power
+hardening, the golden AMI version manifest, and the relay-only production
+deployment profile. The example service unit lives at
+`packaging/linux/systemd/user/skybridge-compass.service`, and the example
+runtime config lives at `packaging/linux/production.toml.example`.
+
+## Cryptographic Suites
+
+The application supports multiple cryptographic suites for secure communication:
+
+| Suite | KEM | AEAD | Signature | Type |
+|-------|-----|------|-----------|------|
+| X-Wing + AES-256-GCM + ML-DSA-65 | X25519 + ML-KEM-768 | AES-256-GCM | ML-DSA-65 | Hybrid PQC |
+| Q-Periapt ABI2 PolicyBound + AES-256-GCM + ML-DSA-65 | Context-bound ML-KEM-768 + X25519 | AES-256-GCM | ML-DSA-65 | Explicit beta; no fallback |
+| ML-KEM-768 + AES-256-GCM + ML-DSA-65 | ML-KEM-768 | AES-256-GCM | ML-DSA-65 | Pure PQC |
+| X25519 + AES-256-GCM + Ed25519 | X25519 | AES-256-GCM | Ed25519 | Classic |
+
+ChaCha20-Poly1305 exists as a low-level cryptographic primitive in the core library, but it is
+not a negotiated SkyBridge wire suite in this application.
+
+Q-Periapt setup, exact release digests, native validation, threat boundaries,
+and the remaining coordinated Apple admission gate are documented in
+[docs/mac-baseline/qperiapt-abi2-contract.md](docs/mac-baseline/qperiapt-abi2-contract.md).
+
+## NebulaID Format
+
+Device and user IDs use a Snowflake-based distributed ID system:
+
+```
+NEBULA-{year}-{base36_id}
+Example: NEBULA-2025-A1B2C3D4E5F6
+```
+
+Bit structure (64-bit):
+- Timestamp: 41 bits (69 years from epoch)
+- Datacenter ID: 5 bits (32 datacenters)
+- Worker ID: 5 bits (32 workers)
+- Sequence: 12 bits (4096 IDs/ms)
+
+## Protocol Compatibility
+
+The Rust core implements the shared SkyBridge wire formats, canonical Bonjour labels, and the
+configured classical/post-quantum primitives. Unit tests and native Linux build gates validate
+those code-level contracts. This does not by itself prove Ubuntu desktop runtime behavior or
+physical Ubuntu-to-Apple/Android interoperability; those remain separate device test gates.
+
+Canonical discovery uses `_skybridge._tcp`, `_skybridge-xfer._tcp`, and `_skybridge-rd._tcp`.
+The former overlength dedicated labels are accepted only as legacy discovery input.
+The `_skybridge._udp` QUIC route is kept separate from TCP control, including when
+the two transports advertise different ports. Scoped IPv6 endpoints retain their
+interface index, and both discovery surfaces use the same device-row component.
+
+See [the Apple discovery contract and evidence boundary](docs/mac-baseline/discovery-contract.md)
+for the source reference, 24 cross-platform wire vectors, lifecycle regressions,
+and a browse-only diagnostic that reports missing platform advertisements explicitly.
+
+## License
+
+MIT License - See LICENSE file for details.
+
+## Platform repository
+
+This checkout publishes to [Linux](https://github.com/billlza/Skybridge-Compass-Linux). The Apple client remains in
+[Skybridge-Compass](https://github.com/billlza/Skybridge-Compass); its repository is
+a read-only protocol/reference source for this platform, never this checkout's push target.
+Native runtime and device acceptance remain separate from source upload. Local credentials,
+build output and device recordings are excluded. Required vendored runtime files and their
+licenses remain part of the source snapshot.

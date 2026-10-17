@@ -1,0 +1,451 @@
+//! Settings page and shared page-content builder.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{self as gtk, gio};
+use libadwaita as adw;
+use skybridge_core::auth::AuthSession;
+use skybridge_core::media::{AudioMode, AudioProfile};
+
+use crate::components::{
+    AccountOverviewModel, SettingsRowModel, ShellVariant,
+    build_account_overview_panel_with_variant, build_settings_rows_panel_with_variant,
+    build_shell_header,
+};
+use crate::settings::AppSettings;
+use crate::utils;
+type AccountSessionObserver = Rc<dyn Fn(Option<AuthSession>)>;
+
+pub struct SettingsContentModel<'a> {
+    pub summary_state: Option<&'a str>,
+    pub preferences_rows: &'a [SettingsRowModel<'a>],
+    pub account: Option<AccountOverviewModel<'a>>,
+    pub security_rows: Option<&'a [SettingsRowModel<'a>]>,
+}
+
+pub struct SettingsContentParts {
+    pub widget: gtk::Box,
+    pub summary_label: gtk::Label,
+    pub account_title_label: Option<gtk::Label>,
+    pub account_subtitle_label: Option<gtk::Label>,
+    pub account_avatar_label: Option<gtk::Label>,
+    pub account_avatar_picture: Option<gtk::Picture>,
+    pub account_action_button: Option<gtk::Button>,
+    pub sync_value_label: Option<gtk::Label>,
+}
+
+struct RuntimeSettingsContentParts {
+    widget: gtk::Box,
+    account_title_label: gtk::Label,
+    account_subtitle_label: gtk::Label,
+    account_avatar_label: gtk::Label,
+    account_avatar_picture: gtk::Picture,
+    account_action_button: gtk::Button,
+    sync_value_label: gtk::Label,
+}
+
+impl TryFrom<SettingsContentParts> for RuntimeSettingsContentParts {
+    type Error = &'static str;
+
+    fn try_from(parts: SettingsContentParts) -> Result<Self, Self::Error> {
+        Ok(Self {
+            widget: parts.widget,
+            account_title_label: parts
+                .account_title_label
+                .ok_or("runtime settings content is missing the account title")?,
+            account_subtitle_label: parts
+                .account_subtitle_label
+                .ok_or("runtime settings content is missing the account subtitle")?,
+            account_avatar_label: parts
+                .account_avatar_label
+                .ok_or("runtime settings content is missing the account avatar")?,
+            account_avatar_picture: parts
+                .account_avatar_picture
+                .ok_or("runtime settings content is missing the profile image")?,
+            account_action_button: parts
+                .account_action_button
+                .ok_or("runtime settings content is missing the account action")?,
+            sync_value_label: parts
+                .sync_value_label
+                .ok_or("runtime settings content is missing the sync status")?,
+        })
+    }
+}
+
+pub fn build_settings_content_with_variant(
+    variant: ShellVariant,
+    model: &SettingsContentModel<'_>,
+) -> SettingsContentParts {
+    let overview_classes: &[&str] = if matches!(variant, ShellVariant::Runtime) {
+        &["settings-panel", "settings-overview-panel"]
+    } else {
+        &[]
+    };
+    let security_classes: &[&str] = if matches!(variant, ShellVariant::Runtime) {
+        &["settings-panel", "settings-security-panel"]
+    } else {
+        &[]
+    };
+
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .build();
+    root.add_css_class("settings-page");
+
+    let preferences_panel = build_settings_rows_panel_with_variant(
+        variant,
+        "Preferences",
+        model.summary_state,
+        model.preferences_rows,
+        overview_classes,
+    );
+    let summary_label = preferences_panel.summary_label.clone();
+    root.append(&preferences_panel.widget);
+
+    let mut account_title_label = None;
+    let mut account_subtitle_label = None;
+    let mut account_avatar_label = None;
+    let mut account_avatar_picture = None;
+    let mut account_action_button = None;
+    let mut sync_value_label = None;
+
+    if let Some(account_model) = &model.account {
+        let account_panel = build_account_overview_panel_with_variant(
+            variant,
+            "Account",
+            None,
+            account_model,
+            overview_classes,
+        );
+        account_title_label = Some(account_panel.account_row.title_label.clone());
+        account_subtitle_label = Some(account_panel.account_row.subtitle_label.clone());
+        account_avatar_label = Some(account_panel.account_row.avatar_label.clone());
+        account_avatar_picture = Some(account_panel.account_row.avatar_picture.clone());
+        account_action_button = Some(account_panel.account_row.action_button.clone());
+        sync_value_label = Some(account_panel.sync_row.value_label.clone());
+        root.append(&account_panel.widget);
+    }
+
+    if let Some(security_rows) = model.security_rows {
+        let security_panel = build_settings_rows_panel_with_variant(
+            variant,
+            "Security",
+            None,
+            security_rows,
+            security_classes,
+        );
+        root.append(&security_panel.widget);
+    }
+
+    SettingsContentParts {
+        widget: root,
+        summary_label,
+        account_title_label,
+        account_subtitle_label,
+        account_avatar_label,
+        account_avatar_picture,
+        account_action_button,
+        sync_value_label,
+    }
+}
+
+struct AccountSnapshot {
+    session: Option<AuthSession>,
+    avatar_text: String,
+    title: String,
+    subtitle: String,
+    action_label: String,
+    action_destructive: bool,
+}
+
+fn account_snapshot(session: Option<AuthSession>) -> AccountSnapshot {
+    match &session {
+        Some(session) => {
+            let email = session
+                .user
+                .email
+                .clone()
+                .unwrap_or_else(|| session.user.user_id.clone());
+            let name = session
+                .user
+                .display_name
+                .clone()
+                .unwrap_or_else(|| email.clone());
+            AccountSnapshot {
+                session: Some(session.clone()),
+                avatar_text: account_monogram(&name),
+                title: "Signed In".to_string(),
+                subtitle: email,
+                action_label: "Sign Out".to_string(),
+                action_destructive: true,
+            }
+        }
+        None => AccountSnapshot {
+            session: None,
+            avatar_text: "G".to_string(),
+            title: "Not Signed In".to_string(),
+            subtitle: "Sign in from the Login page to sync settings and profile".to_string(),
+            action_label: "Sign In".to_string(),
+            action_destructive: false,
+        },
+    }
+}
+
+fn account_monogram(value: &str) -> String {
+    value
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "G".to_string())
+}
+
+pub struct SettingsPage {
+    pub widget: gtk::Box,
+    account_session: Rc<RefCell<Option<AuthSession>>>,
+    account_title: gtk::Label,
+    account_subtitle: gtk::Label,
+    account_avatar: gtk::Label,
+    account_avatar_picture: gtk::Picture,
+    account_action_btn: gtk::Button,
+    sync_value: gtk::Label,
+    sync_busy: Cell<bool>,
+    pub account_devices: Rc<super::account_devices::AccountDevicesPanel>,
+    account_changed: RefCell<Option<AccountSessionObserver>>,
+}
+
+/// Describes the negotiated audio profile for the settings list.
+///
+/// Audio is reported as off unless it has been explicitly enabled, so the row
+/// never implies that a microphone is live when it is not.
+fn session_audio_label(settings: &AppSettings) -> String {
+    if !settings.remote_desktop.audio_redirection {
+        return "Off".to_string();
+    }
+    let profile = AudioProfile::for_mode(settings.remote_desktop.audio_mode);
+    let mode = match settings.remote_desktop.audio_mode {
+        AudioMode::LowLatency => "low latency",
+        AudioMode::HighFidelity => "high fidelity",
+    };
+    format!("Opus · {mode} · {} kbit/s", profile.target_bitrate / 1_000)
+}
+
+impl SettingsPage {
+    pub fn new(settings: &AppSettings) -> Result<Self, &'static str> {
+        let appearance_label = utils::appearance_mode_label(settings.appearance.mode).to_string();
+        let transport_title = if settings.network.enable_webrtc {
+            "WebRTC preferred"
+        } else {
+            "LAN transport"
+        };
+        let session_audio_label = session_audio_label(settings);
+        let post_quantum_policy = if settings.security.prefer_qperiapt_beta {
+            "Require Q-Periapt ABI2 beta; no fallback"
+        } else if !settings.security.enable_pqc {
+            "Classic only"
+        } else if settings.security.allow_classic_only {
+            "PQC preferred; classic allowed when session authority permits"
+        } else {
+            "Require PQC"
+        };
+        let preferences_rows = [
+            SettingsRowModel {
+                title: "Appearance",
+                value: &appearance_label,
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+            SettingsRowModel {
+                title: "Cross-network transport",
+                value: transport_title,
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+            SettingsRowModel {
+                title: "Clipboard policy",
+                value: "Disabled (not implemented)",
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+            SettingsRowModel {
+                title: "Session audio",
+                value: &session_audio_label,
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+        ];
+        let security_rows = [
+            SettingsRowModel {
+                title: "Post-quantum policy",
+                value: post_quantum_policy,
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+            SettingsRowModel {
+                title: "Trusted KEM cache",
+                value: "Authority-bound approved peers",
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+            SettingsRowModel {
+                title: "Fallback cooldown",
+                value: "Enabled",
+                accessory_icon_name: None,
+                accessory_tooltip: None,
+            },
+        ];
+
+        let account_snapshot = account_snapshot(None);
+        let account_model = AccountOverviewModel {
+            avatar_text: &account_snapshot.avatar_text,
+            title: &account_snapshot.title,
+            subtitle: &account_snapshot.subtitle,
+            action_label: &account_snapshot.action_label,
+            action_destructive: account_snapshot.action_destructive,
+            capture_action_class: "baseline-primary-badge",
+            sync_title: "Sync Status",
+            sync_value: if account_snapshot.session.is_some() {
+                "Last synced: just now"
+            } else {
+                "Not signed in"
+            },
+            sync_accessory_icon_name: None,
+            sync_accessory_tooltip: None,
+        };
+        let content_parts =
+            RuntimeSettingsContentParts::try_from(build_settings_content_with_variant(
+                ShellVariant::Runtime,
+                &SettingsContentModel {
+                    summary_state: Some("Default"),
+                    preferences_rows: &preferences_rows,
+                    account: Some(account_model),
+                    security_rows: Some(&security_rows),
+                },
+            ))?;
+
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .css_classes(vec!["page-root".to_string(), "settings-root".to_string()])
+            .build();
+
+        let header =
+            build_shell_header("Settings", "Preferences synchronized", "status-discovering");
+        header.header.add_css_class("settings-header");
+        root.append(&header.header);
+
+        let scrolled = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+
+        let clamp = adw::Clamp::builder()
+            .maximum_size(920)
+            .tightening_threshold(640)
+            .build();
+        clamp.add_css_class("settings-clamp");
+        clamp.set_child(Some(&content_parts.widget));
+        scrolled.set_child(Some(&clamp));
+        root.append(&scrolled);
+        let account_devices = Rc::new(super::account_devices::AccountDevicesPanel::new());
+        content_parts.widget.append(&account_devices.widget);
+
+        let account_action_btn = content_parts.account_action_button.clone();
+        let account_session = Rc::new(RefCell::new(account_snapshot.session));
+        let account_session_for_action = account_session.clone();
+        account_action_btn.connect_clicked(move |_| {
+            let Some(app) = gio::Application::default() else {
+                return;
+            };
+            if account_session_for_action.borrow().is_some() {
+                app.activate_action("sign-out", None);
+            } else {
+                app.activate_action("show-login", None);
+            }
+        });
+
+        Ok(Self {
+            widget: root,
+            account_session,
+            account_title: content_parts.account_title_label,
+            account_subtitle: content_parts.account_subtitle_label,
+            account_avatar: content_parts.account_avatar_label,
+            account_avatar_picture: content_parts.account_avatar_picture,
+            account_action_btn,
+            sync_value: content_parts.sync_value_label,
+            sync_busy: Cell::new(false),
+            account_devices,
+            account_changed: RefCell::new(None),
+        })
+    }
+
+    pub fn set_sync_busy(&self, busy: bool) {
+        self.sync_busy.set(busy);
+        self.account_action_btn.set_sensitive(!busy);
+        if busy {
+            self.sync_value.set_text("Syncing…");
+        }
+    }
+
+    pub fn set_sync_status(&self, status: &str) {
+        self.sync_value.set_text(status);
+    }
+
+    pub fn set_account_session(&self, session: Option<AuthSession>) {
+        let snapshot = account_snapshot(session.filter(|session| session.is_valid()));
+        let is_signed_in = snapshot.session.is_some();
+        let changed_session = snapshot.session.clone();
+        *self.account_session.borrow_mut() = snapshot.session;
+
+        self.account_title.set_text(&snapshot.title);
+        self.account_subtitle.set_text(&snapshot.subtitle);
+        self.account_avatar.set_text(&snapshot.avatar_text);
+        self.account_action_btn.set_label(&snapshot.action_label);
+        self.account_action_btn
+            .set_css_classes(&[if snapshot.action_destructive {
+                "destructive-action"
+            } else {
+                "suggested-action"
+            }]);
+        self.account_action_btn.set_sensitive(!self.sync_busy.get());
+
+        if !self.sync_busy.get() {
+            self.sync_value.set_text(if is_signed_in {
+                "Last synced: just now"
+            } else {
+                "Not signed in"
+            });
+        }
+        if let Some(changed) = self.account_changed.borrow().as_ref() {
+            changed(changed_session);
+        }
+    }
+
+    pub fn connect_account_changed(&self, callback: impl Fn(Option<AuthSession>) + 'static) {
+        let callback: AccountSessionObserver = Rc::new(callback);
+        callback(self.account_session.borrow().clone());
+        *self.account_changed.borrow_mut() = Some(callback);
+    }
+
+    /// Native profile-image widgets; application code owns asynchronous I/O and account scope.
+    pub fn avatar_widgets(&self) -> (gtk::Picture, gtk::Label) {
+        (
+            self.account_avatar_picture.clone(),
+            self.account_avatar.clone(),
+        )
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.account_session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| session.is_valid())
+    }
+
+    pub fn has_account_session(&self) -> bool {
+        self.account_session.borrow().is_some()
+    }
+}

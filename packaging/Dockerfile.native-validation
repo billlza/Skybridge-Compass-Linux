@@ -1,0 +1,53 @@
+# Pinned-base Ubuntu 24.04 compile/test environment for the Linux-only Rust
+# paths. Apt packages resolve when the image is built, so evidence must record
+# the final image digest rather than treating this recipe alone as reproducible.
+# The source tree is mounted read-only at /workspace by the caller; Cargo
+# registry/git/target directories are supplied as separate Docker volumes. Keep
+# the compiler at the workspace MSRV so a newer toolchain cannot hide drift.
+FROM rust:1.92.0-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS rust_toolchain
+
+FROM ubuntu@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90
+
+ARG DEBIAN_FRONTEND=noninteractive
+# Retain packaged man-page targets and rebuild the base image's pager group,
+# whose omitted manual left an incomplete alternatives registration.
+RUN sed -i '\|^path-exclude=/usr/share/man/\*$|d' /etc/dpkg/dpkg.cfg.d/excludes \
+    && update-alternatives --remove pager /bin/more \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends --reinstall util-linux \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        cmake \
+        curl \
+        libadwaita-1-dev \
+        libasound2-dev \
+        libavcodec-dev \
+        libavformat-dev \
+        libavutil-dev \
+        libclang-dev \
+        libgtk-4-dev \
+        libpipewire-0.3-dev \
+        libssl-dev \
+        libswscale-dev \
+        libxcb1-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust_toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust_toolchain /usr/local/rustup /usr/local/rustup
+
+ENV CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    RUSTUP_HOME=/usr/local/rustup \
+    SKYBRIDGE_QPERIAPT_LIBRARY=/usr/local/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2
+
+RUN rustup component add clippy rustfmt
+
+COPY scripts/install_qperiapt_runtime.sh /usr/local/sbin/install-qperiapt-runtime
+RUN /usr/local/sbin/install-qperiapt-runtime --prefix /usr/local \
+    && rm /usr/local/sbin/install-qperiapt-runtime
+
+WORKDIR /workspace
+CMD ["bash", "-lc", "cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && SB_ENABLE_QPERIAPT=1 cargo run -p skybridge-core --example qperiapt_runtime_probe --locked && cargo test --workspace --all-features --locked"]

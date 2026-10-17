@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SkyBridge Compass
+Name[zh_CN]=云桥司南
+Name[zh_SG]=云桥司南
+Comment=Cross-platform file transfer and remote desktop
+Exec=skybridge-compass
+Icon=com.skybridge.compass.ubuntu
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true

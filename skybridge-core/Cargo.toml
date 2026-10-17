@@ -1,0 +1,132 @@
+[package]
+name = "skybridge-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core library for SkyBridge Compass - P2P file transfer and remote desktop"
+
+[[bin]]
+name = "skybridge-webrtc-file-receiver"
+path = "src/bin/skybridge_webrtc_file_receiver.rs"
+required-features = ["webrtc"]
+
+[[bin]]
+name = "skybridge-webrtc-screen-receiver"
+path = "src/bin/skybridge_webrtc_screen_receiver.rs"
+required-features = ["webrtc"]
+
+[dependencies]
+# Async
+tokio.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Cryptography - Classic
+ring.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+p256.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+jpeg-encoder.workspace = true
+jpeg-decoder.workspace = true
+
+# Cryptography - Post-Quantum
+oqs.workspace = true
+zeroize.workspace = true
+libloading.workspace = true
+subtle.workspace = true
+
+# Networking
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+
+# mDNS
+mdns-sd.workspace = true
+
+# HTTP
+reqwest.workspace = true
+
+# Realtime audio (feature-gated)
+opus = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+
+# WebRTC (feature-gated)
+tokio-tungstenite = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+webrtc = { workspace = true, optional = true }
+
+# Remote desktop
+
+# Utilities
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+zstd.workspace = true
+directories.workspace = true
+keyring.workspace = true
+secrecy.workspace = true
+hostname.workspace = true
+mime_guess.workspace = true
+
+# File transfer enhancements
+blake3 = "1.8"
+lz4_flex = "0.14"
+flate2 = "1.1"
+
+# Optional HEVC decode support (UltraStream)
+[features]
+default = []
+ffmpeg = ["ffmpeg-next"]
+# Real VA-API hardware H.264 encoder (Linux only). Pulls in ffmpeg-next so the
+# `h264_vaapi` encoder + libavutil hwcontext FFI are linked. WITHOUT this
+# feature the VAAPI backend remains the inert stub and is never auto-selected;
+# WITH it (and a present VA-API device) `HardwareEncoder::detect`/`probe` may
+# select VAAPI. Build/validate on Linux only — see linux/vaapi.rs header.
+vaapi-real = ["ffmpeg"]
+# Opus realtime audio capture, encode, transport, and playback. The SBMA v2 wire
+# format, key schedule, replay window, and jitter buffer stay available without
+# this feature so wire-compatibility tests run in every configuration.
+audio = ["dep:opus", "dep:cpal"]
+webrtc = ["dep:tokio-tungstenite", "dep:url", "dep:webrtc"]
+
+# Linux native libraries for remote desktop
+[target.'cfg(target_os = "linux")'.dependencies]
+# D-Bus for portal access (Wayland screen capture/input)
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+# PipeWire capture via portal-provided file descriptors
+lamco-pipewire = { version = "0.6.9" }
+# X11 support
+x11rb = { version = "0.14", features = ["shm", "xtest", "randr", "xfixes", "render", "allow-unsafe-code"] }
+# Unix system calls
+nix = { version = "0.31", features = ["fs", "mman", "ioctl"] }
+# Video encoding
+openh264 = "0.9"
+# HEVC decoding (optional)
+ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW for security-sensitive persistence lock files.
+libc = "0.2"
+
+[dev-dependencies]
+tokio-test = "0.4"
+tempfile = "3.27"

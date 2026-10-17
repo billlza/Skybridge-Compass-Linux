@@ -1,0 +1,161 @@
+use gtk4::{self as gtk, prelude::*};
+use libadwaita::{self as adw, prelude::*};
+use skybridge_core::account_devices::{AccountDeviceList, AccountDeviceRecord};
+use std::{cell::RefCell, rc::Rc};
+
+type RemovalCallback = Rc<dyn Fn(AccountDeviceRecord, u64)>;
+
+/// Native account-device list shared by the Settings account section.
+pub struct AccountDevicesPanel {
+    /// Panel root.
+    pub widget: gtk::Box,
+    /// Explicit user refresh control.
+    pub refresh: gtk::Button,
+    status: gtk::Label,
+    rows: gtk::Box,
+    removal: Rc<RefCell<Option<RemovalCallback>>>,
+}
+impl Default for AccountDevicesPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl AccountDevicesPanel {
+    /// Construct a native list without performing I/O.
+    pub fn new() -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        widget.add_css_class("settings-panel");
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let title = gtk::Label::new(Some(text(
+            "账号设备",
+            "Account devices",
+            "アカウントのデバイス",
+        )));
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        let refresh = gtk::Button::with_label(text("刷新", "Refresh", "更新"));
+        header.append(&title);
+        header.append(&refresh);
+        widget.append(&header);
+        let status = gtk::Label::new(Some(text(
+            "请先登录",
+            "Sign in to manage devices",
+            "ログインしてデバイスを管理",
+        )));
+        status.set_wrap(true);
+        status.set_xalign(0.0);
+        widget.append(&status);
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        widget.append(&rows);
+        refresh.set_sensitive(false);
+        Self {
+            widget,
+            refresh,
+            status,
+            rows,
+            removal: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Bind the application-owned operation, not a separate account implementation.
+    pub fn connect_remove(&self, callback: impl Fn(AccountDeviceRecord, u64) + 'static) {
+        *self.removal.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    /// Show only real snapshots; errors remain explicit and never create a successful empty list.
+    pub fn render(
+        &self,
+        snapshot: Option<&AccountDeviceList>,
+        status: &str,
+        generation: u64,
+        busy: bool,
+        can_refresh: bool,
+    ) {
+        self.status.set_label(status);
+        self.refresh.set_sensitive(!busy && can_refresh);
+        while let Some(child) = self.rows.first_child() {
+            self.rows.remove(&child);
+        }
+        let Some(snapshot) = snapshot else { return };
+        let can_remove = snapshot
+            .devices
+            .iter()
+            .any(|row| row.is_caller && row.status == "active");
+        let mut ordered: Vec<_> = snapshot.devices.iter().collect();
+        ordered.sort_by_key(|row| (!row.is_caller, !row.online, row.device_name.clone()));
+        for record in ordered {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let name = record
+                .device_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&record.device_id);
+            let title = gtk::Label::new(Some(name));
+            title.set_xalign(0.0);
+            title.set_wrap(true);
+            row.append(&title);
+            let detail = format!(
+                "{} · {} · {}",
+                record.device_model.as_deref().unwrap_or(text(
+                    "未上报型号",
+                    "Model not reported",
+                    "機種情報なし"
+                )),
+                record.os_version.as_deref().unwrap_or(""),
+                record.app_version.as_deref().unwrap_or("")
+            );
+            let detail_label = gtk::Label::new(Some(&detail));
+            detail_label.set_xalign(0.0);
+            detail_label.set_wrap(true);
+            row.append(&detail_label);
+            let state = format!(
+                "{}{} · {}",
+                if record.is_caller {
+                    text("本机 · ", "This device · ", "このデバイス · ")
+                } else {
+                    ""
+                },
+                if record.online {
+                    text("在线", "Online", "オンライン")
+                } else {
+                    text("离线", "Offline", "オフライン")
+                },
+                record.status
+            );
+            let state_label = gtk::Label::new(Some(&state));
+            state_label.set_xalign(0.0);
+            row.append(&state_label);
+            let remove = gtk::Button::with_label(text(
+                "从账号移除",
+                "Remove from account",
+                "アカウントから削除",
+            ));
+            remove.add_css_class("destructive-action");
+            remove.set_halign(gtk::Align::Start);
+            remove.set_sensitive(can_remove && !busy);
+            let selected = record.clone();
+            let callback = self.removal.clone();
+            let parent = self.widget.clone();
+            remove.connect_clicked(move |_| {
+                let name = selected.device_name.as_deref().unwrap_or(&selected.device_id);
+                let message = format!("{} “{}”? {}", text("从账号移除", "Remove from account", "アカウントから削除"), name,
+                    text("该设备将无法继续使用账号设备服务。本地文件和已保存的配对不会被删除。",
+                         "This device will lose access to account device services. Local files and saved pairings are retained.",
+                         "このデバイスはアカウントのデバイスサービスを利用できなくなります。ローカルファイルと保存済みのペアリングは保持されます。"));
+                let dialog = adw::AlertDialog::new(Some(text("移除账号设备", "Remove account device", "アカウントのデバイスを削除")), Some(&message));
+                dialog.add_response("cancel", text("取消", "Cancel", "キャンセル")); dialog.add_response("remove", text("移除", "Remove", "削除"));
+                dialog.set_default_response(Some("cancel")); dialog.set_close_response("cancel");
+                dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                let selected = selected.clone(); let callback = callback.clone();
+                dialog.connect_response(Some("remove"), move |_, _| {
+                    if let Some(action) = callback.borrow().as_ref() { action(selected.clone(), generation); }
+                });
+                dialog.present(Some(&parent));
+            });
+            row.append(&remove);
+            self.rows.append(&row);
+        }
+    }
+}
+
+pub use crate::utils::localized_text as text;

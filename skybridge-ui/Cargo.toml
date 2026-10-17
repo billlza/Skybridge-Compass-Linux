@@ -1,0 +1,23 @@
+[package]
+name = "skybridge-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "GTK4 UI components for SkyBridge Compass"
+
+[dependencies]
+skybridge-core = { path = "../skybridge-core" }
+
+# GTK4 and Adwaita
+gtk4.workspace = true
+libadwaita.workspace = true
+
+# Utilities
+tracing.workspace = true
+hostname.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml = "1.1"
+directories = "6.0"
