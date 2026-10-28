@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "fixtures": [
+    {
+      "file": "audio-streaming-v1-vectors.json",
+      "sha256": "598348cd2fd54d33e163ad0c4a915d753b1349a36ed2a5b3c4d84d28b71221c5",
+      "vectors": 31,
+      "sourceRepository": "billlza/Skybridge-Compass-Android",
+      "sourceCommit": "1b896d967fbfddcefd9aafa9bbf304ca1ddb5f1d",
+      "sourcePath": "shared/src/test/resources/audio-streaming-v1-vectors.json",
+      "matchesAppleFixture": true
+    },
+    {
+      "file": "audio-opus-v1-vectors.json",
+      "sha256": "c48fd86a157bd52844c90e107bd9c8f9c7abf1f7e8048327b326679eedefe524",
+      "vectors": 21,
+      "sourceRepository": "billlza/Skybridge-Compass-Android",
+      "sourceCommit": "1b896d967fbfddcefd9aafa9bbf304ca1ddb5f1d",
+      "sourcePath": "shared/src/test/resources/audio-opus-v1-vectors.json",
+      "matchesAppleFixture": true
+    }
+  ]
+}

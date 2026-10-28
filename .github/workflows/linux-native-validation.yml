@@ -1,0 +1,33 @@
+name: Linux native validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-native-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the pinned native validation environment
+        run: docker build -f packaging/Dockerfile.native-validation -t skybridge-native-validation:ci .
+      - name: Run formatting, Clippy, native Q-Periapt probe and tests
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace:ro" \
+            -v skybridge-ci-registry:/usr/local/cargo/registry \
+            -v skybridge-ci-git:/usr/local/cargo/git \
+            -v skybridge-ci-target:/target \
+            -e CARGO_TARGET_DIR=/target \
+            skybridge-native-validation:ci

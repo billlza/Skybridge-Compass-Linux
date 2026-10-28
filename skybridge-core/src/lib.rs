@@ -18,6 +18,7 @@
 #![warn(clippy::all)]
 
 pub mod account_devices;
+pub mod audio_streaming;
 pub mod auth;
 pub mod crypto;
 mod device_id;
