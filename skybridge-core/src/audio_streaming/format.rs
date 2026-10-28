@@ -104,19 +104,33 @@ impl PcmFormat {
     }
 
     /// Declared sample rate, without conversion to a preferred device rate.
-    pub const fn sample_rate_hz(self) -> u32 { self.sample_rate_hz }
+    pub const fn sample_rate_hz(self) -> u32 {
+        self.sample_rate_hz
+    }
     /// Number of interleaved channels.
-    pub const fn channels(self) -> u16 { self.channels }
+    pub const fn channels(self) -> u16 {
+        self.channels
+    }
     /// Exact container representation.
-    pub const fn encoding(self) -> PcmEncoding { self.encoding }
+    pub const fn encoding(self) -> PcmEncoding {
+        self.encoding
+    }
     /// Declared valid bits, kept separate from container width.
-    pub const fn valid_bits(self) -> u8 { self.valid_bits }
+    pub const fn valid_bits(self) -> u8 {
+        self.valid_bits
+    }
     /// WAVE speaker mask, preserving unknown versus explicit DIRECTOUT.
-    pub const fn wave_channel_mask(self) -> Option<u32> { self.wave_channel_mask }
+    pub const fn wave_channel_mask(self) -> Option<u32> {
+        self.wave_channel_mask
+    }
     /// Exact bytes occupied by one complete interleaved frame.
-    pub const fn bytes_per_frame(self) -> u16 { self.frame_bytes }
+    pub const fn bytes_per_frame(self) -> u16 {
+        self.frame_bytes
+    }
     /// Declared uncompressed byte rate, checked for WAVE-range overflow.
-    pub const fn bytes_per_second(self) -> u32 { self.byte_rate }
+    pub const fn bytes_per_second(self) -> u32 {
+        self.byte_rate
+    }
 }
 
 /// Explicit lossy Bluetooth profile; never an original-format output guarantee.
@@ -130,25 +144,41 @@ pub struct OpusFormat {
 impl OpusFormat {
     /// Admit only the existing mono/stereo constant-bitrate profiles.
     pub fn new(channels: u8, bitrate: u32) -> Result<Self, AudioWireError> {
-        if !(1..=2).contains(&channels) { return Err(AudioWireError::InvalidFormat); }
+        if !(1..=2).contains(&channels) {
+            return Err(AudioWireError::InvalidFormat);
+        }
         let packet_bytes = match bitrate {
             128_000 => 320,
             192_000 => 480,
             256_000 => 640,
             _ => return Err(AudioWireError::InvalidFormat),
         };
-        Ok(Self { channels, bitrate, packet_bytes })
+        Ok(Self {
+            channels,
+            bitrate,
+            packet_bytes,
+        })
     }
     /// Mono or stereo mapping-family-zero channels.
-    pub const fn channels(self) -> u8 { self.channels }
+    pub const fn channels(self) -> u8 {
+        self.channels
+    }
     /// Explicit compressed bits per second.
-    pub const fn bitrate(self) -> u32 { self.bitrate }
+    pub const fn bitrate(self) -> u32 {
+        self.bitrate
+    }
     /// Every profile uses 48 kHz; this is not the original source rate.
-    pub const fn sample_rate_hz(self) -> u32 { 48_000 }
+    pub const fn sample_rate_hz(self) -> u32 {
+        48_000
+    }
     /// Samples per channel in a twenty-millisecond packet.
-    pub const fn packet_frames(self) -> u16 { 960 }
+    pub const fn packet_frames(self) -> u16 {
+        960
+    }
     /// Required constant-bitrate packet length.
-    pub const fn packet_bytes(self) -> u16 { self.packet_bytes }
+    pub const fn packet_bytes(self) -> u16 {
+        self.packet_bytes
+    }
 }
 
 /// Sender's source claim; it does not prove capture permission or source fidelity.
@@ -173,14 +203,22 @@ pub enum OpusBuffering {
 impl OpusBuffering {
     /// Maximum number of admitted packets in the queue.
     pub const fn window_packets(self) -> u32 {
-        match self { Self::Legacy => 16, Self::BufferedFile => 64 }
+        match self {
+            Self::Legacy => 16,
+            Self::BufferedFile => 64,
+        }
     }
     /// Required source frames before starting compatible playback.
     pub const fn minimum_prefill_frames(self) -> u32 {
-        match self { Self::Legacy => 9_600, Self::BufferedFile => 46_080 }
+        match self {
+            Self::Legacy => 9_600,
+            Self::BufferedFile => 46_080,
+        }
     }
     /// Queue capacity expressed as source frames.
-    pub const fn capacity_frames(self) -> u32 { self.window_packets() * 960 }
+    pub const fn capacity_frames(self) -> u32 {
+        self.window_packets() * 960
+    }
 }
 
 /// A route received over authenticated MAIN, not an account or playback authority.
@@ -194,14 +232,28 @@ pub struct BluetoothRoute {
 impl BluetoothRoute {
     /// Validate nonzero publication identifiers and the LE PSM range.
     pub fn new(service_id: Uuid, publication_id: Uuid, psm: u16) -> Result<Self, AudioWireError> {
-        if service_id.is_nil() || publication_id.is_nil() { return Err(AudioWireError::InvalidIdentifier); }
-        if !(1..=255).contains(&psm) { return Err(AudioWireError::InvalidRange); }
-        Ok(Self { service_id, publication_id, psm })
+        if service_id.is_nil() || publication_id.is_nil() {
+            return Err(AudioWireError::InvalidIdentifier);
+        }
+        if !(1..=255).contains(&psm) {
+            return Err(AudioWireError::InvalidRange);
+        }
+        Ok(Self {
+            service_id,
+            publication_id,
+            psm,
+        })
     }
     /// Bluetooth service identifier in RFC/network byte order.
-    pub const fn service_id(self) -> Uuid { self.service_id }
+    pub const fn service_id(self) -> Uuid {
+        self.service_id
+    }
     /// Exact publication generation, independently of its reusable PSM.
-    pub const fn publication_id(self) -> Uuid { self.publication_id }
+    pub const fn publication_id(self) -> Uuid {
+        self.publication_id
+    }
     /// LE credit-based channel multiplexer.
-    pub const fn psm(self) -> u16 { self.psm }
+    pub const fn psm(self) -> u16 {
+        self.psm
+    }
 }

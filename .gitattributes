@@ -1,0 +1,2 @@
+# Captured cross-platform vectors are pinned by SHA-256, not normalized text.
+/skybridge-core/src/audio_streaming/fixtures/*.json -text
