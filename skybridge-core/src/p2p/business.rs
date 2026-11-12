@@ -384,6 +384,12 @@ impl std::fmt::Debug for ProtocolIdentityPublicKeyInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingIdentityExchangePayload {
+    /// Account display name supplied by the authenticated session, never an email fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    /// Public Nebula account identifier for the peer's consent notice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nebula_id: Option<String>,
     /// Stable device identifier bound to the authenticated peer identity.
     pub device_id: String,
     /// Suite-indexed KEM authorities available for future PQC handshakes.
@@ -554,6 +560,12 @@ impl std::fmt::Debug for KemRefreshFailurePayload {
 #[serde(rename_all = "camelCase")]
 /// Authenticated liveness update with optional current device metadata.
 pub struct HeartbeatPayload {
+    /// Account display name for the remote consent notice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    /// Public Nebula account identifier; it is not a credential or trust grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nebula_id: Option<String>,
     /// Sender timestamp using Apple's reference epoch.
     pub sent_at: SwiftDateSeconds,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -798,6 +810,8 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_omits_optional_nil_fields() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
             protocol_identity_public_keys: None,
             device_id: "dev1".to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
@@ -831,6 +845,8 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_serializes_remote_video_formats_when_present() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
             protocol_identity_public_keys: None,
             device_id: "dev1".to_string(),
             kem_public_keys: Vec::new(),
@@ -872,6 +888,8 @@ mod tests {
         assert_eq!(
             decoded,
             AppMessage::Heartbeat(HeartbeatPayload {
+                account_display_name: None,
+                nebula_id: None,
                 sent_at: SwiftDateSeconds(0.0),
                 device_id: None,
                 device_name: None,
@@ -898,6 +916,8 @@ mod tests {
         assert_eq!(
             decoded,
             AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+                account_display_name: None,
+                nebula_id: None,
                 protocol_identity_public_keys: None,
                 device_id: "dev1".to_string(),
                 kem_public_keys: Vec::new(),

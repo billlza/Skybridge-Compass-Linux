@@ -738,29 +738,105 @@ fn signaling_server_base_url(settings: &AppSettings) -> Result<String, String> {
 }
 
 #[cfg(feature = "webrtc")]
+#[derive(Clone, Default)]
+struct LocalPeerPresentation {
+    account_display_name: Option<String>,
+    nebula_id: Option<String>,
+    device_name: Option<String>,
+}
+
+#[cfg(feature = "webrtc")]
+impl LocalPeerPresentation {
+    fn label(value: Option<&str>) -> Result<Option<String>, String> {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        if value.len() > 256 || value.chars().any(char::is_control) {
+            return Err("local account presentation contains an invalid label".into());
+        }
+        Ok(Some(value.to_owned()))
+    }
+}
+
+#[cfg(feature = "webrtc")]
+struct LocalSignalingAuthentication {
+    bearer_token: Option<String>,
+    tenant_id: Option<String>,
+    presentation: LocalPeerPresentation,
+}
+
+#[cfg(feature = "webrtc")]
+impl LocalSignalingAuthentication {
+    fn from_session(session: Option<&AuthSession>) -> Result<Self, String> {
+        Ok(match session {
+            Some(session) => Self {
+                bearer_token: Some(session.token.access_token().to_string()),
+                tenant_id: Some(session.user.user_id.clone()),
+                presentation: LocalPeerPresentation {
+                    account_display_name: LocalPeerPresentation::label(
+                        session.user.display_name.as_deref(),
+                    )?,
+                    nebula_id: LocalPeerPresentation::label(
+                        session
+                            .user
+                            .nebula_id
+                            .as_ref()
+                            .map(|id| id.formatted.as_str()),
+                    )?,
+                    device_name: None,
+                },
+            },
+            None => Self {
+                bearer_token: None,
+                tenant_id: None,
+                presentation: LocalPeerPresentation::default(),
+            },
+        })
+    }
+}
+
+#[cfg(feature = "webrtc")]
 fn signaling_control_client(
     settings: &AppSettings,
     version_info: &SignalingVersionInfo,
-) -> Result<SignalingControlClient, String> {
+) -> Result<(SignalingControlClient, LocalPeerPresentation), String> {
     let base_url = signaling_server_base_url(settings)?;
-    let (bearer_token, tenant_id) = signaling_user_auth_context()?;
-    SignalingControlClient::new(
+    let LocalSignalingAuthentication {
+        bearer_token,
+        tenant_id,
+        mut presentation,
+    } = signaling_user_auth_context()?;
+    presentation.device_name = LocalPeerPresentation::label(Some(&settings.device.name))?;
+    info!(
+        account_present = presentation.account_display_name.is_some(),
+        nebula_present = presentation.nebula_id.is_some(),
+        device_present = presentation.device_name.is_some(),
+        "Prepared authenticated peer notice metadata"
+    );
+    let client = SignalingControlClient::new(
         base_url,
         Some(settings.network.webrtc_client_api_key.clone()),
         version_info.clone(),
     )
     .map_err(|error| error.to_string())?
     .with_user_auth(bearer_token, tenant_id)
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok((client, presentation))
 }
 
 #[cfg(feature = "webrtc")]
-fn signaling_user_auth_context() -> Result<(Option<String>, Option<String>), String> {
+fn signaling_user_auth_context() -> Result<LocalSignalingAuthentication, String> {
     if let Some(environment) = SignalingUserAuthContext::from_environment()
         .map_err(|error| format!("invalid signaling authentication environment: {error}"))?
     {
         let (bearer_token, tenant_id) = environment.into_parts();
-        return Ok((Some(bearer_token), Some(tenant_id)));
+        // An explicitly supplied credential has no corresponding verified local
+        // profile here. Never attach a different persisted account's labels.
+        return Ok(LocalSignalingAuthentication {
+            bearer_token: Some(bearer_token),
+            tenant_id: Some(tenant_id),
+            presentation: LocalPeerPresentation::default(),
+        });
     }
 
     let mut auth = AuthenticationService::new()
@@ -768,13 +844,7 @@ fn signaling_user_auth_context() -> Result<(Option<String>, Option<String>), Str
     let persisted = auth
         .load_persisted_session()
         .map_err(|error| format!("stored authentication context could not be loaded: {error}"))?;
-    Ok(match persisted {
-        Some(session) => (
-            Some(session.token.access_token().to_string()),
-            Some(session.user.user_id.clone()),
-        ),
-        None => (None, None),
-    })
+    LocalSignalingAuthentication::from_session(persisted)
 }
 
 #[cfg(feature = "webrtc")]
@@ -2395,6 +2465,7 @@ impl From<&ValidatedPairingIdentity> for PendingPairingAuthorityBinding {
 #[cfg(feature = "webrtc")]
 #[derive(Clone)]
 struct WebRtcSessionState {
+    local_presentation: LocalPeerPresentation,
     dashboard_tx: DashboardUiSender,
     ui_tx: BoundedUiSender<UiEvent>,
     inbound_transfers: Arc<
@@ -2424,6 +2495,7 @@ impl WebRtcSessionState {
     ) -> Self {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
+            local_presentation: LocalPeerPresentation::default(),
             dashboard_tx,
             ui_tx,
             inbound_transfers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -3024,12 +3096,15 @@ fn send_webrtc_file_response(
 fn build_pairing_identity_exchange(
     identity: &LocalIdentity,
     kem_public_keys: Vec<KemPublicKeyInfo>,
+    presentation: &LocalPeerPresentation,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys,
-        device_name: None,
+        account_display_name: presentation.account_display_name.clone(),
+        nebula_id: presentation.nebula_id.clone(),
+        device_name: presentation.device_name.clone(),
         model_name: None,
         platform: Some("Ubuntu".to_string()),
         os_version: local_ubuntu_version_id(),
@@ -4964,7 +5039,11 @@ async fn handle_webrtc_app_payload(
                 if !local_kem_public_keys.is_empty() {
                     send_webrtc_json_checked(
                         handle.as_ref(),
-                        &build_pairing_identity_exchange(identity, local_kem_public_keys),
+                        &build_pairing_identity_exchange(
+                            identity,
+                            local_kem_public_keys,
+                            &state.local_presentation,
+                        ),
                     )?;
                 }
                 if trusted_refresh {
@@ -5243,6 +5322,7 @@ async fn handle_webrtc_app_payload(
 
 #[cfg(feature = "webrtc")]
 struct WebRtcRouterContext<'a> {
+    local_presentation: LocalPeerPresentation,
     session_id: &'a str,
     handle: &'a Arc<skybridge_core::webrtc::WebRtcCrossNetworkHandle>,
     identity: &'a LocalIdentity,
@@ -5263,6 +5343,7 @@ struct WebRtcRouterContext<'a> {
 #[cfg(feature = "webrtc")]
 async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServiceResult {
     let WebRtcRouterContext {
+        local_presentation,
         session_id,
         handle,
         identity,
@@ -5281,7 +5362,11 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     } = context;
     let (pairing_decision_tx, mut pairing_decision_rx) =
         tokio::sync::mpsc::channel::<WebRtcPairingDecision>(1);
-    let state = WebRtcSessionState::new(dashboard_tx, ui_tx, pairing_decision_tx, runtime_settings);
+    let mut state =
+        WebRtcSessionState::new(dashboard_tx, ui_tx, pairing_decision_tx, runtime_settings);
+    // Freeze labels from the exact authentication snapshot used by this control
+    // client before any session child task or authenticated message is created.
+    state.local_presentation = local_presentation;
     let mut cancellation_guard = WebRtcRouterCancellationGuard::new(&state);
     let remote_video_formats = supported_remote_video_formats();
     let mut remote_video_state = None;
@@ -5521,9 +5606,11 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         handshake_established = true;
                         liveness.record_authenticated_activity(tokio::time::Instant::now());
                         let heartbeat_message = AppMessage::Heartbeat(HeartbeatPayload {
+                            account_display_name: state.local_presentation.account_display_name.clone(),
+                            nebula_id: state.local_presentation.nebula_id.clone(),
                             sent_at: SwiftDateSeconds::now(),
                             device_id: Some(identity.device_id().to_string()),
-                            device_name: None,
+                            device_name: state.local_presentation.device_name.clone(),
                             model_name: None,
                             platform: Some("Ubuntu".to_string()),
                             os_version: local_ubuntu_version_id(),
@@ -5540,7 +5627,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         if !local_kem_public_keys.is_empty()
                             && let Err(reason) = send_webrtc_json_checked(
                                 handle.as_ref(),
-                                &build_pairing_identity_exchange(identity, local_kem_public_keys),
+                                &build_pairing_identity_exchange(identity, local_kem_public_keys, &state.local_presentation),
                             )
                         {
                             break 'router Some(reason);
@@ -5667,6 +5754,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     result
 }
 
+#[cfg(feature = "webrtc")]
 fn normalize_connection_code(raw: &str) -> Option<String> {
     let code: String = raw
         .chars()
@@ -8066,6 +8154,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let signaling_version_webrtc_host = signaling_version_info.clone();
         #[cfg(feature = "webrtc")]
         let outbound_registry_host = outbound_registry.clone();
+        #[cfg(feature = "webrtc")]
         let remote_registry_host = remote_registry.clone();
 
         dashboard_page.set_on_webrtc_host(move || {
@@ -8116,7 +8205,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         return Ok(());
                     }
 
-                    let control = match signaling_control_client(&settings, &signaling_version_info) {
+                    let (control, local_presentation) = match signaling_control_client(&settings, &signaling_version_info) {
                         Ok(client) => client,
                         Err(err) => {
                             let _ = dashboard_tx.try_send(
@@ -8348,6 +8437,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         sid.clone(), lease.code.clone(), dashboard_tx.clone(),
                     )?;
                     run_webrtc_session_router(WebRtcRouterContext {
+                        local_presentation,
                         session_id: &sid,
                         handle: &handle,
                         identity: &identity,
@@ -8416,7 +8506,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let signaling_version_webrtc_join = signaling_version_info.clone();
         #[cfg(feature = "webrtc")]
         let outbound_registry_join = outbound_registry.clone();
+        #[cfg(feature = "webrtc")]
         let remote_registry_join = remote_registry.clone();
+        #[cfg(feature = "webrtc")]
         dashboard_page.set_on_webrtc_join(move |raw_code| {
             let dashboard_tx = dashboard_tx_webrtc.clone();
 
@@ -8480,7 +8572,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 return Ok(());
                             }
 
-                            let control = match signaling_control_client(
+                            let (control, local_presentation) = match signaling_control_client(
                                 &settings,
                                 &signaling_version_info,
                             ) {
@@ -8729,6 +8821,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 session_id.clone(), code.clone(), dashboard_tx.clone(),
                             )?;
                             run_webrtc_session_router(WebRtcRouterContext {
+                                local_presentation,
                                 session_id: &session_id,
                                 handle: &handle,
                                 identity: &identity,
@@ -8762,20 +8855,19 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 }
             }
 
-            #[cfg(not(feature = "webrtc"))]
-            {
-                let _ = dashboard_tx.try_send(DashboardUiEvent::ConnectionStatus(
-                    ConnectionUpdate {
-                        message: "WebRTC feature not enabled (build with --features webrtc)"
-                            .to_string(),
-                        phase: ConnectionPhase::Failed,
-                        connection_id: None,
-                        peer_id: None,
-                        peer_name: None,
-                        streaming: None,
-                    },
-                ));
-            }
+        });
+        #[cfg(not(feature = "webrtc"))]
+        dashboard_page.set_on_webrtc_join(move |_| {
+            let _ = dashboard_tx_webrtc.try_send(DashboardUiEvent::ConnectionStatus(
+                ConnectionUpdate {
+                    message: "WebRTC support is unavailable in this build".to_string(),
+                    phase: ConnectionPhase::Failed,
+                    connection_id: None,
+                    peer_id: None,
+                    peer_name: None,
+                    streaming: None,
+                },
+            ));
         });
     }
 
@@ -12693,6 +12785,68 @@ mod webrtc_security_tests {
     use super::*;
 
     #[test]
+    fn public_notice_metadata_and_signaling_credentials_share_one_account_snapshot() {
+        use skybridge_core::auth::{NebulaId, SessionToken, UserProfile};
+        let nebula = NebulaId::new(42, 2026);
+        let mut profile = UserProfile {
+            user_id: "profile-owner".into(),
+            nebula_id: Some(nebula.clone()),
+            display_name: Some("Visible name".into()),
+            email: Some("private@example.test".into()),
+            phone: Some("private-phone".into()),
+            avatar_url: None,
+            created_at: chrono::Utc::now(),
+            last_login: None,
+        };
+        let token = SessionToken::new(
+            "test-only-access-token".into(),
+            None,
+            "Bearer".into(),
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        );
+        let session = AuthSession::new(NebulaId::new(43, 2026), profile.clone(), token.clone());
+        let snapshot = LocalSignalingAuthentication::from_session(Some(&session)).unwrap();
+        assert_eq!(
+            snapshot.bearer_token.as_deref(),
+            Some("test-only-access-token")
+        );
+        assert_eq!(snapshot.tenant_id.as_deref(), Some("profile-owner"));
+        assert_eq!(
+            snapshot.presentation.account_display_name.as_deref(),
+            Some("Visible name")
+        );
+        assert_eq!(
+            snapshot.presentation.nebula_id.as_deref(),
+            Some(nebula.formatted.as_str())
+        );
+        profile.display_name = None;
+        let missing = LocalSignalingAuthentication::from_session(Some(&AuthSession::new(
+            NebulaId::new(44, 2026),
+            profile.clone(),
+            token.clone(),
+        )))
+        .unwrap();
+        assert!(
+            missing.presentation.account_display_name.is_none(),
+            "An email is not a consent display-name fallback"
+        );
+        profile.display_name = Some("invalid\nlabel".into());
+        assert!(
+            LocalSignalingAuthentication::from_session(Some(&AuthSession::new(
+                NebulaId::new(45, 2026),
+                profile,
+                token
+            )))
+            .is_err()
+        );
+        let anonymous = LocalSignalingAuthentication::from_session(None).unwrap();
+        assert!(anonymous.bearer_token.is_none());
+        assert!(anonymous.tenant_id.is_none());
+        assert!(anonymous.presentation.account_display_name.is_none());
+        assert!(anonymous.presentation.nebula_id.is_none());
+    }
+
+    #[test]
     fn restarting_a_viewer_cannot_present_frames_queued_by_its_previous_stream() {
         let mut settings = AppSettings::default();
         if !settings
@@ -14610,6 +14764,8 @@ mod webrtc_security_tests {
 
     fn pairing_payload(device_id: &str) -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
             protocol_identity_public_keys: None,
             device_id: device_id.to_string(),
             kem_public_keys: Vec::new(),

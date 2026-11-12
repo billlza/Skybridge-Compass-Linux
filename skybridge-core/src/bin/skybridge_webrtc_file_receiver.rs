@@ -760,6 +760,8 @@ async fn build_pairing_identity_exchange(
     device_name: &str,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        account_display_name: None,
+        nebula_id: None,
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys: handle.advertised_pqc_kem_public_keys().await,

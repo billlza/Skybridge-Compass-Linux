@@ -638,6 +638,8 @@ mod tests {
 
     fn pairing_payload() -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
             protocol_identity_public_keys: None,
             device_id: TEST_PEER_DEVICE_ID.to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {

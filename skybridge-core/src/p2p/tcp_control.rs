@@ -1253,6 +1253,8 @@ fn build_pairing_identity_exchange(
         .collect();
 
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        account_display_name: None,
+        nebula_id: None,
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id.clone(),
         kem_public_keys,
@@ -1837,6 +1839,8 @@ async fn run_tcp_control_connection(
             }
             _ = heartbeat.tick(), if established && !channel.rekey_in_progress() => {
                 let heartbeat_message = AppMessage::Heartbeat(crate::p2p::HeartbeatPayload {
+                    account_display_name: None,
+                    nebula_id: None,
                     sent_at: SwiftDateSeconds::now(),
                     device_id: Some(identity.device_id.clone()),
                     device_name: None,
@@ -3385,6 +3389,8 @@ mod tests {
             transcript_hash: vec![7; 32],
         };
         let payload = PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
             protocol_identity_public_keys: None,
             device_id: "peer-00000000001".to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
