@@ -8,21 +8,15 @@ use crate::utils;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UsbDeviceKind {
-    AppleTrusted,
-    Android,
-    Storage,
-    Accessory,
-}
-
-#[derive(Debug, Clone)]
+/// Kernel-reported inventory; attachment does not establish pairing or certification.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UsbDeviceSummary {
     pub name: String,
-    pub subtitle: String,
-    pub kind: UsbDeviceKind,
-    pub trusted: bool,
-    pub route_hint: Option<String>,
+    pub manufacturer: Option<String>,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub port: String,
+    pub speed_mbps: Option<f64>,
 }
 
 pub struct UsbContentModel<'a> {
@@ -43,7 +37,7 @@ pub fn build_usb_content_with_variant(
 ) -> UsbContentParts {
     let panel = build_usb_inventory_panel_with_variant(
         variant,
-        "USB Inventory",
+        utils::text("USB Inventory"),
         model.summary,
         &["usb-surface-panel"],
     );
@@ -100,7 +94,11 @@ impl UsbPage {
             .css_classes(vec!["page-root".to_string()])
             .build();
 
-        let header = build_shell_header("USB", "USB bridge ready", "status-discovering");
+        let header = build_shell_header(
+            "USB Management",
+            "Reading USB devices…",
+            "status-discovering",
+        );
         root.append(&header.header);
         let top_status_label = header.status_label.clone();
 
@@ -109,14 +107,18 @@ impl UsbPage {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
 
-        let fixture_rows = default_usb_fixture_rows();
         let content_parts = build_usb_content_with_variant(
             ShellVariant::Runtime,
             &UsbContentModel {
-                summary: Some("Attached device inventory"),
-                devices: &fixture_rows,
+                summary: Some(utils::text("Reading USB devices…")),
+                devices: &[],
             },
         );
+        content_parts.widget.set_margin_start(20);
+        content_parts.widget.set_margin_end(20);
+        content_parts.widget.set_margin_top(20);
+        content_parts.widget.set_margin_bottom(24);
+        content_parts.widget.set_valign(gtk::Align::Start);
         scrolled.set_child(Some(&content_parts.widget));
         root.append(&scrolled);
 
@@ -141,14 +143,7 @@ impl UsbPage {
             .spacing(12)
             .build();
 
-        // Icon
-        let icon_name = match device.kind {
-            UsbDeviceKind::AppleTrusted => "phone-symbolic",
-            UsbDeviceKind::Android => "smartphone-symbolic",
-            UsbDeviceKind::Storage => "drive-harddisk-symbolic",
-            UsbDeviceKind::Accessory => "audio-headphones-symbolic",
-        };
-        let icon = gtk::Image::from_icon_name(icon_name);
+        let icon = gtk::Image::from_icon_name("drive-removable-media-symbolic");
         icon.set_pixel_size(32);
         icon.add_css_class("dim-label");
 
@@ -162,9 +157,12 @@ impl UsbPage {
             .xalign(0.0)
             .build();
 
-        let subtitle_text = match &device.route_hint {
-            Some(route) if !route.is_empty() => format!("{} • {}", device.subtitle, route),
-            _ => device.subtitle.clone(),
+        let subtitle_text = match &device.manufacturer {
+            Some(maker) => format!(
+                "{maker} · {:04x}:{:04x}",
+                device.vendor_id, device.product_id
+            ),
+            None => format!("{:04x}:{:04x}", device.vendor_id, device.product_id),
         };
         let subtitle = gtk::Label::builder()
             .label(&subtitle_text)
@@ -181,28 +179,8 @@ impl UsbPage {
         let spacer = gtk::Box::builder().hexpand(true).build();
         header.append(&spacer);
 
-        // MFi Badge equivalent
-        if device.kind == UsbDeviceKind::AppleTrusted {
-            let badge_box = gtk::Box::builder()
-                .orientation(gtk::Orientation::Horizontal)
-                .spacing(4)
-                .css_classes(vec![
-                    "device-card-badge".to_string(),
-                    "badge-green".to_string(),
-                ])
-                .valign(gtk::Align::Center)
-                .build();
-            let badge_icon = gtk::Image::from_icon_name("emblem-ok-symbolic");
-            badge_icon.set_pixel_size(12);
-            let badge_lbl = gtk::Label::builder().label("MFi Certified").build();
-            badge_box.append(&badge_icon);
-            badge_box.append(&badge_lbl);
-            header.append(&badge_box);
-        }
-
         card.append(&header);
 
-        // Let's add a fake properties section just to match the visual density of the Swift card
         let props_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(4)
@@ -226,12 +204,29 @@ impl UsbPage {
             row.append(&lbl_v);
             row
         };
-        props_box.append(&create_prop("Device ID:", "USB-8F92A-11"));
-        props_box.append(&create_prop("Interface:", "High-Speed USB 3.0"));
+        props_box.append(&create_prop(utils::text("USB port"), &device.port));
+        if let Some(speed) = device.speed_mbps {
+            props_box.append(&create_prop(
+                utils::text("Link speed"),
+                &format!("{speed} Mb/s"),
+            ));
+        }
 
         card.append(&props_box);
 
         card
+    }
+
+    pub fn set_unavailable(&self) {
+        while let Some(child) = self.device_list.first_child() {
+            self.device_list.remove(&child);
+        }
+        self.device_list.set_visible(false);
+        self.empty_state.set_visible(false);
+        self.panel_summary
+            .set_text(utils::text("USB inventory unavailable"));
+        self.top_status_label
+            .set_text(utils::text("USB inventory unavailable"));
     }
 
     pub fn set_last_scan(&self, text: &str) {
@@ -250,13 +245,19 @@ impl UsbPage {
         if devices.is_empty() {
             self.empty_state.set_visible(true);
             self.device_list.set_visible(false);
-            self.panel_summary.set_text(utils::text("Empty"));
-            self.top_status_label.set_text("No USB bridge");
+            self.panel_summary.set_text(utils::text("No USB devices"));
+            self.top_status_label
+                .set_text(utils::text("No USB devices"));
         } else {
             self.empty_state.set_visible(false);
             self.device_list.set_visible(true);
-            self.panel_summary.set_text("Attached device inventory");
-            self.top_status_label.set_text("USB bridge ready");
+            self.panel_summary
+                .set_text(utils::text("Attached device inventory"));
+            self.top_status_label.set_text(&format!(
+                "{} · {}",
+                devices.len(),
+                utils::text("Attached devices")
+            ));
         }
     }
 }

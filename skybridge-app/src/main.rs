@@ -901,8 +901,10 @@ async fn dynamic_ice_config(
 mod account_devices;
 mod autostart_linux;
 mod desktop_data;
+mod transfer_activity;
 mod tray;
 mod ui_capture;
+mod usb_inventory;
 
 /// Authentication events for UI updates
 enum AuthUiEvent {
@@ -1741,6 +1743,7 @@ fn spawn_tcp_decoder_worker(
                 receiver,
                 ui_tx,
                 decoder_cancel,
+                RemoteFrameOwner::Tcp(Arc::downgrade(&lifecycle)),
             );
             if let Err(error) = result {
                 if let Err(state_error) = lifecycle.mark_decoder_inactive() {
@@ -1975,12 +1978,89 @@ fn teardown_tcp_connection_runtime_owners(
     drop(connection);
 }
 
+/// A queued frame retains a weak reference to the media owner that admitted it.
+/// Presentation state is never an authorization source, and a dead/revoked owner
+/// cannot be revived by a late frame already in the bounded UI queue.
+#[derive(Clone)]
+enum RemoteFrameOwner {
+    Tcp(std::sync::Weak<TcpConnectionLifecycle>),
+    #[cfg(feature = "webrtc")]
+    WebRtc {
+        closed: std::sync::Weak<AtomicBool>,
+        approval: std::sync::Weak<tokio::sync::Mutex<SessionPermissionApproval>>,
+        confirmation_required_at_admission: bool,
+    },
+}
+impl RemoteFrameOwner {
+    fn can_present(&self, settings: &AppSettings) -> Result<bool, String> {
+        if !settings
+            .device
+            .capabilities
+            .contains(&DeviceCapability::RemoteDesktopView)
+        {
+            return Ok(false);
+        }
+        match self {
+            Self::Tcp(owner) => {
+                let Some(owner) = owner.upgrade() else {
+                    return Ok(false);
+                };
+                let media = owner
+                    .media
+                    .lock()
+                    .map_err(|_| "TCP media lifecycle state was poisoned".to_string())?;
+                Ok(!media.closed
+                    && !media.revoked
+                    && media.decoder_active
+                    && media.approval == TcpRemoteViewApproval::Approved)
+            }
+            #[cfg(feature = "webrtc")]
+            Self::WebRtc {
+                closed,
+                approval,
+                confirmation_required_at_admission,
+            } => {
+                let Some(closed) = closed.upgrade() else {
+                    return Ok(false);
+                };
+                if closed.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if settings.remote_desktop.require_confirmation
+                    && !confirmation_required_at_admission
+                {
+                    return Ok(false);
+                }
+                if *confirmation_required_at_admission {
+                    let Some(approval) = approval.upgrade() else {
+                        return Ok(false);
+                    };
+                    // The UI never blocks on an async policy owner. A busy owner drops
+                    // this stale frame; the next frame must pass the same check.
+                    let Ok(approval) = approval.try_lock() else {
+                        return Ok(false);
+                    };
+                    return Ok(*approval == SessionPermissionApproval::Approved);
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+struct RemotePreviewWindow {
+    window: adw::ApplicationWindow,
+    picture: gtk::Picture,
+    label: gtk::Label,
+    connection_id: String,
+}
+
 #[derive(Clone)]
 struct RemoteDesktopBgraFrame {
     connection_id: String,
     width: u16,
     height: u16,
     bgra: Vec<u8>,
+    owner: RemoteFrameOwner,
 }
 
 impl std::fmt::Debug for RemoteDesktopBgraFrame {
@@ -4937,6 +5017,13 @@ async fn handle_webrtc_app_payload(
                     width: frame.width,
                     height: frame.height,
                     bgra: frame.bgra,
+                    owner: RemoteFrameOwner::WebRtc {
+                        closed: Arc::downgrade(&state.closed),
+                        approval: Arc::downgrade(&state.remote_view_approval),
+                        confirmation_required_at_admission: settings
+                            .remote_desktop
+                            .require_confirmation,
+                    },
                 };
                 match remote_frame_tx.try_send(frame) {
                     Ok(()) => {}
@@ -6337,7 +6424,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let devices_page = Rc::new(DevicesPage::new());
     view_stack.add_titled(&devices_page.widget, Some("devices"), "Device Discovery");
 
-    let transfers_page = TransfersPage::new();
+    let transfers_page = Rc::new(TransfersPage::new());
     view_stack.add_titled(&transfers_page.widget, Some("transfers"), "File Transfer");
 
     let usb_page = Rc::new(UsbPage::new());
@@ -6359,9 +6446,19 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     );
     view_stack.add_titled(&settings_page.widget, Some("settings"), "Settings");
 
-    let desktop_data =
-        desktop_data::Controller::new(runtime.clone(), &dashboard_page, &monitoring_page);
+    let desktop_data = desktop_data::Controller::new(
+        runtime.clone(),
+        &dashboard_page,
+        &monitoring_page,
+        &usb_page,
+    );
     app.connect_shutdown(move |_| desktop_data.stop());
+    let transfer_activity = transfer_activity::Controller::new(
+        runtime.clone(),
+        transfer_engine.clone(),
+        transfers_page.clone(),
+    );
+    app.connect_shutdown(move |_| transfer_activity.stop());
 
     {
         let current_settings = runtime_settings.clone();
@@ -6501,55 +6598,97 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     // Remote desktop preview window (lazy): receives decoded BGRA frames from background tasks.
     let (remote_frame_tx, mut remote_frame_rx) =
         tokio::sync::mpsc::channel::<RemoteDesktopBgraFrame>(2);
-    let remote_window_state: Rc<
-        RefCell<Option<(adw::ApplicationWindow, gtk::Picture, gtk::Label)>>,
-    > = Rc::new(RefCell::new(None));
+    let remote_window_state: Rc<RefCell<Option<RemotePreviewWindow>>> = Rc::new(RefCell::new(None));
+    {
+        let state = remote_window_state.clone();
+        remote_page.open_preview.connect_clicked(move |_| {
+            if let Some(preview) = state.borrow().as_ref() {
+                preview.window.present();
+            }
+        });
+    }
     {
         let remote_window_state = remote_window_state.clone();
+        let remote_preview = remote_page.clone();
+        let remote_sessions = dashboard_page.clone();
+        let remote_settings = runtime_settings.clone();
         let app = app.clone();
         let parent = window.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some(frame) = remote_frame_rx.recv().await {
-                let (win, picture, meta_label) = {
+                let allowed = remote_settings
+                    .require_current()
+                    .and_then(|settings| frame.owner.can_present(&settings));
+                match allowed {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::error!(%error, "Remote frame presentation refused");
+                        continue;
+                    }
+                }
+                if !remote_sessions.is_stream_active(&frame.connection_id) {
+                    remote_sessions.update_connection_status(ConnectionUpdate {
+                        message: "Receiving remote screen".into(),
+                        phase: ConnectionPhase::Connected,
+                        connection_id: Some(frame.connection_id.clone()),
+                        peer_id: None,
+                        peer_name: None,
+                        streaming: Some(StreamingStatus {
+                            active: true,
+                            message: Some(
+                                skybridge_ui::utils::text("Receiving remote screen").into(),
+                            ),
+                        }),
+                    });
+                    remote_preview.update_sessions(&remote_sessions.remote_sessions());
+                }
+                let (picture, meta_label) = {
                     let mut guard = remote_window_state.borrow_mut();
-                    guard
-                        .get_or_insert_with(|| {
-                            let win = adw::ApplicationWindow::builder()
-                                .application(&app)
-                                .title("Remote Desktop")
-                                .default_width(1280)
-                                .default_height(720)
-                                .build();
-                            win.set_transient_for(Some(&parent));
+                    let owned = guard.get_or_insert_with(|| {
+                        let win = adw::ApplicationWindow::builder()
+                            .application(&app)
+                            .title("Remote Desktop")
+                            .default_width(1280)
+                            .default_height(720)
+                            .build();
+                        win.set_transient_for(Some(&parent));
+                        win.set_hide_on_close(true);
 
-                            let root = gtk::Box::builder()
-                                .orientation(gtk::Orientation::Vertical)
-                                .spacing(6)
-                                .margin_top(6)
-                                .margin_bottom(6)
-                                .margin_start(6)
-                                .margin_end(6)
-                                .build();
+                        let root = gtk::Box::builder()
+                            .orientation(gtk::Orientation::Vertical)
+                            .spacing(6)
+                            .margin_top(6)
+                            .margin_bottom(6)
+                            .margin_start(6)
+                            .margin_end(6)
+                            .build();
 
-                            let meta_label = gtk::Label::builder()
-                                .label("Waiting for frames…")
-                                .xalign(0.0)
-                                .css_classes(vec!["dim-label".to_string()])
-                                .build();
-                            root.append(&meta_label);
+                        let meta_label = gtk::Label::builder()
+                            .label("Waiting for frames…")
+                            .xalign(0.0)
+                            .css_classes(vec!["dim-label".to_string()])
+                            .build();
+                        root.append(&meta_label);
 
-                            let picture = gtk::Picture::new();
-                            picture.set_hexpand(true);
-                            picture.set_vexpand(true);
-                            picture.set_content_fit(gtk::ContentFit::Contain);
-                            root.append(&picture);
+                        let picture = gtk::Picture::new();
+                        picture.set_hexpand(true);
+                        picture.set_vexpand(true);
+                        picture.set_content_fit(gtk::ContentFit::Contain);
+                        root.append(&picture);
 
-                            win.set_content(Some(&root));
-                            win.present();
+                        win.set_content(Some(&root));
+                        win.present();
 
-                            (win, picture, meta_label)
-                        })
-                        .clone()
+                        RemotePreviewWindow {
+                            window: win,
+                            picture,
+                            label: meta_label,
+                            connection_id: frame.connection_id.clone(),
+                        }
+                    });
+                    owned.connection_id = frame.connection_id.clone();
+                    (owned.picture.clone(), owned.label.clone())
                 };
 
                 meta_label.set_text(&format!(
@@ -6572,7 +6711,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     stride,
                 );
                 picture.set_paintable(Some(&texture));
-                win.present();
+                remote_preview.set_preview_frame(&frame.connection_id, &texture);
+                // A background stream must not steal focus on every frame.
             }
         });
     }
@@ -7512,6 +7652,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     }
     let dashboard_ui = dashboard_page.clone();
     let discovery_state_ui = devices_page.clone();
+    let remote_sessions_ui = remote_page.clone();
+    let remote_window_lifecycle = remote_window_state.clone();
     glib::MainContext::default().spawn_local(async move {
         while let Some(events) = dashboard_rx.recv().await {
             for event in events {
@@ -7521,7 +7663,21 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         discovery_state_ui.set_discovery_enabled(enabled);
                     }
                     DashboardUiEvent::ConnectionStatus(update) => {
+                        let terminal = update.phase == ConnectionPhase::Failed
+                            || update.streaming.as_ref().is_some_and(|s| !s.active);
+                        let id = update.connection_id.clone();
                         dashboard_ui.update_connection_status(update);
+                        remote_sessions_ui.update_sessions(&dashboard_ui.remote_sessions());
+                        if terminal
+                            && let Some(id) = id
+                            && let Some(preview) = remote_window_lifecycle.borrow().as_ref()
+                            && preview.connection_id == id
+                        {
+                            preview.picture.set_paintable(None::<&gdk::Texture>);
+                            preview
+                                .label
+                                .set_text(skybridge_ui::utils::text("Session ended"));
+                        }
                     }
                     DashboardUiEvent::CrossNetworkCode { code } => {
                         dashboard_ui.set_cross_network_code(&code);
@@ -8604,6 +8760,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let prompt_overlay = prompt_overlay.clone();
         let active_prompt = active_prompt.clone();
         let runtime_settings_for_events = runtime_settings.clone();
+        let transfer_events_ui = transfers_page.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some(event) = ui_rx.recv().await {
                 match event {
@@ -8719,6 +8876,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         }
                     }
                     UiEvent::IncomingTransferCompleted(done) => {
+                        transfer_events_ui.record_completion(&done);
                         let settings = match runtime_settings_for_events.require_current() {
                             Ok(settings) => settings,
                             Err(error) => {
@@ -10536,6 +10694,7 @@ fn run_tcp_control_remote_desktop_decoder(
     mut command_rx: tokio::sync::mpsc::Receiver<TcpDecoderCommand>,
     ui_tx: tokio::sync::mpsc::Sender<RemoteDesktopBgraFrame>,
     cancel: Arc<AtomicBool>,
+    owner: RemoteFrameOwner,
 ) -> Result<(), String> {
     let mut receiver = UltraStreamReceiver::new_with_session_keys(&session_keys)
         .map_err(|error| format!("remote desktop receiver initialization failed: {error}"))?;
@@ -10591,6 +10750,7 @@ fn run_tcp_control_remote_desktop_decoder(
                     width,
                     height,
                     bgra: data,
+                    owner: owner.clone(),
                 }) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -12208,6 +12368,69 @@ mod webrtc_security_tests {
     use super::*;
 
     #[test]
+    fn queued_frames_cannot_outlive_media_authority_or_policy() {
+        let mut settings = AppSettings::default();
+        if !settings
+            .device
+            .capabilities
+            .contains(&DeviceCapability::RemoteDesktopView)
+        {
+            settings
+                .device
+                .capabilities
+                .push(DeviceCapability::RemoteDesktopView);
+        }
+        let tcp = Arc::new(TcpConnectionLifecycle::new("test".into()));
+        let owner = RemoteFrameOwner::Tcp(Arc::downgrade(&tcp));
+        assert!(!owner.can_present(&settings).unwrap());
+        {
+            let mut media = tcp.media.lock().unwrap();
+            media.approval = TcpRemoteViewApproval::Approved;
+            media.decoder_active = true;
+        }
+        assert!(owner.can_present(&settings).unwrap());
+        assert!(!tcp.revoke_remote_view_for_teardown());
+        assert!(!owner.can_present(&settings).unwrap());
+        drop(tcp);
+        assert!(!owner.can_present(&settings).unwrap());
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let approval = Arc::new(tokio::sync::Mutex::new(SessionPermissionApproval::Approved));
+        let rtc = RemoteFrameOwner::WebRtc {
+            closed: Arc::downgrade(&closed),
+            approval: Arc::downgrade(&approval),
+            confirmation_required_at_admission: true,
+        };
+        assert!(rtc.can_present(&settings).unwrap());
+        {
+            let _busy = approval.try_lock().unwrap();
+            assert!(!rtc.can_present(&settings).unwrap());
+        }
+        *approval.try_lock().unwrap() = SessionPermissionApproval::Denied;
+        assert!(!rtc.can_present(&settings).unwrap());
+        *approval.try_lock().unwrap() = SessionPermissionApproval::Approved;
+        closed.store(true, Ordering::Release);
+        assert!(!rtc.can_present(&settings).unwrap());
+        closed.store(false, Ordering::Release);
+        settings.remote_desktop.require_confirmation = true;
+        let admitted_without_confirmation = RemoteFrameOwner::WebRtc {
+            closed: Arc::downgrade(&closed),
+            approval: Arc::downgrade(&approval),
+            confirmation_required_at_admission: false,
+        };
+        assert!(
+            !admitted_without_confirmation
+                .can_present(&settings)
+                .unwrap()
+        );
+        settings
+            .device
+            .capabilities
+            .retain(|c| *c != DeviceCapability::RemoteDesktopView);
+        assert!(!rtc.can_present(&settings).unwrap());
+    }
+
+    #[test]
     fn app_media_and_file_debug_output_redacts_content_and_identifiers() {
         let pixels = b"app-private-remote-pixels".to_vec();
         let frame = RemoteDesktopBgraFrame {
@@ -12215,6 +12438,7 @@ mod webrtc_security_tests {
             width: 1,
             height: 1,
             bgra: pixels.clone(),
+            owner: RemoteFrameOwner::Tcp(std::sync::Weak::new()),
         };
         let frame_debug = format!("{frame:?}");
         assert!(!frame_debug.contains(std::str::from_utf8(&pixels).unwrap()));

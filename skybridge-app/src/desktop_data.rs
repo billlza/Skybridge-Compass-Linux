@@ -2,7 +2,7 @@
 use gtk4::{glib, prelude::*};
 use serde::Deserialize;
 use skybridge_ui::pages::MonitorSnapshot;
-use skybridge_ui::pages::{AmbientSnapshot, DashboardPage, MonitorPage};
+use skybridge_ui::pages::{AmbientSnapshot, DashboardPage, MonitorPage, UsbDeviceSummary, UsbPage};
 use skybridge_ui::utils::text;
 use std::{
     cell::{Cell, RefCell},
@@ -262,6 +262,8 @@ pub(crate) struct Controller {
     runtime: Arc<tokio::runtime::Runtime>,
     dashboard: Weak<DashboardPage>,
     monitor: Rc<MonitorPage>,
+    usb: Rc<UsbPage>,
+    last_usb: RefCell<Option<Result<Vec<UsbDeviceSummary>, String>>>,
     measurements: RefCell<Option<Measurements>>,
     sample_task: RefCell<Option<tokio::task::AbortHandle>>,
     weather_task: RefCell<Option<tokio::task::AbortHandle>>,
@@ -275,11 +277,14 @@ impl Controller {
         runtime: Arc<tokio::runtime::Runtime>,
         dashboard: &Rc<DashboardPage>,
         monitor: &Rc<MonitorPage>,
+        usb: &Rc<UsbPage>,
     ) -> Rc<Self> {
         let controller = Rc::new(Self {
             runtime,
             dashboard: Rc::downgrade(dashboard),
             monitor: monitor.clone(),
+            usb: usb.clone(),
+            last_usb: RefCell::new(None),
             measurements: RefCell::new(Some(Measurements::new())),
             sample_task: RefCell::new(None),
             weather_task: RefCell::new(None),
@@ -327,7 +332,9 @@ impl Controller {
         };
         let task = self.runtime.spawn_blocking(move || {
             let snapshot = state.sample();
-            (state, snapshot)
+            let usb = crate::usb_inventory::scan(std::path::Path::new("/sys/bus/usb/devices"))
+                .map_err(|error| error.to_string());
+            (state, snapshot, usb)
         });
         *self.sample_task.borrow_mut() = Some(task.abort_handle());
         let weak = Rc::downgrade(self);
@@ -338,12 +345,23 @@ impl Controller {
             };
             owner.sample_task.borrow_mut().take();
             let snapshot = match result {
-                Ok((state, snapshot)) => {
+                Ok((state, snapshot, usb)) => {
+                    if owner.last_usb.borrow().as_ref() != Some(&usb) {
+                        match &usb {
+                            Ok(devices) => owner.usb.update_devices(devices),
+                            Err(reason) => {
+                                tracing::warn!(%reason, "USB inventory unavailable");
+                                owner.usb.set_unavailable();
+                            }
+                        }
+                        *owner.last_usb.borrow_mut() = Some(usb);
+                    }
                     *owner.measurements.borrow_mut() = Some(state);
                     snapshot
                 }
                 Err(_) => {
                     tracing::error!("Desktop measurement worker failed");
+                    owner.usb.set_unavailable();
                     MonitorSnapshot {
                         mode_label: text("Measurements unavailable").into(),
                         ..MonitorSnapshot::default()

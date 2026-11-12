@@ -1,0 +1,83 @@
+//! Bounded live projection of the existing transfer engine onto the GTK page.
+use gtk4::glib;
+use skybridge_core::transfer::FileTransferEngine;
+use skybridge_ui::TransfersPage;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+pub(crate) struct Controller {
+    runtime: Arc<tokio::runtime::Runtime>,
+    engine: Arc<FileTransferEngine>,
+    page: Rc<TransfersPage>,
+    timer: RefCell<Option<glib::SourceId>>,
+    task: RefCell<Option<tokio::task::AbortHandle>>,
+    stopped: Cell<bool>,
+}
+impl Controller {
+    pub fn new(
+        runtime: Arc<tokio::runtime::Runtime>,
+        engine: Arc<FileTransferEngine>,
+        page: Rc<TransfersPage>,
+    ) -> Rc<Self> {
+        let owner = Rc::new(Self {
+            runtime,
+            engine,
+            page,
+            timer: RefCell::new(None),
+            task: RefCell::new(None),
+            stopped: Cell::new(false),
+        });
+        let weak = Rc::downgrade(&owner);
+        *owner.timer.borrow_mut() = Some(glib::timeout_add_seconds_local(2, move || {
+            let Some(owner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            owner.refresh();
+            glib::ControlFlow::Continue
+        }));
+        owner.refresh();
+        owner
+    }
+    fn refresh(self: &Rc<Self>) {
+        if self.stopped.get() || self.task.borrow().is_some() {
+            return;
+        }
+        let engine = self.engine.clone();
+        let task = self
+            .runtime
+            .spawn(async move { engine.recent_transfers(128).await });
+        *self.task.borrow_mut() = Some(task.abort_handle());
+        let weak = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let result = task.await;
+            let Some(owner) = weak.upgrade().filter(|owner| !owner.stopped.get()) else {
+                return;
+            };
+            owner.task.borrow_mut().take();
+            match result {
+                Ok((transfers, total)) => owner.page.update_transfers(&transfers, total),
+                Err(error) => {
+                    tracing::error!(%error, "Transfer status worker failed");
+                    owner.page.set_unavailable();
+                }
+            }
+        });
+    }
+    pub fn stop(&self) {
+        self.stopped.set(true);
+        if let Some(timer) = self.timer.borrow_mut().take() {
+            timer.remove();
+        }
+        if let Some(task) = self.task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

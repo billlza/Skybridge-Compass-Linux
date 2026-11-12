@@ -26,6 +26,56 @@ pub fn localized_text<'a>(zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
 /// Localized labels shared by the live desktop pages.
 pub fn text(source: &str) -> &str {
     let zh = match source {
+        "Open preview" => "打开画面",
+        "Receiving remote screen" => "正在接收远程画面",
+        "USB Inventory" => "USB 设备清单",
+        "Reading USB devices…" => "正在读取 USB 设备…",
+        "USB inventory unavailable" => "USB 设备清单不可用",
+        "No USB devices" => "未发现 USB 设备",
+        "USB devices attached to this Linux host appear here" => {
+            "此处显示连接到这台 Linux 主机的 USB 设备"
+        }
+        "Attached device inventory" => "主机实际连接的设备",
+        "Attached devices" => "已连接设备",
+        "USB port" => "USB 端口",
+        "Link speed" => "连接速率",
+        "Transfer Queue" => "传输队列",
+        "No Transfers" => "暂无传输",
+        "No tasks" => "暂无任务",
+        "Completed and in-progress jobs appear here" => "正在进行及已结束的传输显示在这里",
+        "Transfer queue idle" => "传输队列空闲",
+        "Transfers active" => "正在传输",
+        "Transfer status unavailable" => "传输状态不可用",
+        "Recently received files" => "最近接收的文件",
+        "No received files in this session" => "本次运行尚未接收文件",
+        "Received" => "已接收",
+        "Completed" => "已完成",
+        "Failed" => "失败",
+        "Cancelled" => "已取消",
+        "Paused" => "已暂停",
+        "Pending" => "等待中",
+        "Declined" => "已拒绝",
+        "Transfer failed" => "传输失败",
+        "Open containing folder" => "打开所在文件夹",
+        "Could not open folder" => "无法打开文件夹",
+        "No active session" => "无活跃会话",
+        "Choose a device" => "选择设备",
+        "Primary Session" => "当前会话",
+        "Transport" => "传输通道",
+        "Latency" => "延迟",
+        "Transport details appear when measured." => "建立会话后显示可用的通道信息。",
+        "No latency measurement available" => "暂无延迟测量",
+        "Trusted peers will surface here once a verified remote session is established." => {
+            "连接并批准设备后显示远程会话。"
+        }
+        "Preview" => "画面预览",
+        "Waiting for a remote screen" => "等待远程画面",
+        "Choose a device and approve the session to view its screen." => {
+            "选择设备并批准会话后查看远程画面。"
+        }
+        "Choose a device to start a session" => "选择设备以开始会话",
+        "Session ready" => "会话已就绪",
+        "Session ended" => "会话已结束",
         "Main Console" => "主控制台",
         "Device Discovery" => "设备发现",
         "USB Management" => "USB 管理",

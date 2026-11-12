@@ -109,6 +109,26 @@ old three-byte allocation caused the native capture check to fail. Capture outpu
 is normalized to opaque BGRA, and a capture failure closes the worker with its
 cause rather than retrying forever and timing out downstream.
 
+The USB page no longer loads capture-fixture phones or infers trust/MFi certification
+from attachment. A bounded, read-only sysfs inventory reports kernel VID/PID,
+product/manufacturer, port and link speed. Hot-unplug races are excluded; malformed
+attributes, permissions and missing sysfs remain explicit unavailable states.
+The live transfer page reads a bounded projection from the existing engine, and
+records actual incoming completion/failure events independently of notification
+preferences. These receipts are session-local and capped at 64, not a fabricated
+persistent history. Current inbound transports still need progress-event parity.
+
+The remote page routes device selection through native navigation, projects actual
+media-owner state and renders the same decoded texture as the preview window.
+Connection updates preserve peer identity. Queued frames recheck their weak media
+owner and current view policy before presentation; close/revoke cannot resurrect
+a frame after authority expires. Terminal events clear the preview. Video updates
+do not repeatedly raise the window, and the explicit preview button can reopen it.
+Unmeasured transport/latency values remain unknown. The VAAPI sender advertises
+H.264 only, matching its implemented `h264_vaapi` backend rather than driver-level
+HEVC support.
+
+
 ## Required checks and evidence limits
 
 `.github/workflows/linux.yml` runs native x86_64 and ARM64 Ubuntu 24.04 builds,

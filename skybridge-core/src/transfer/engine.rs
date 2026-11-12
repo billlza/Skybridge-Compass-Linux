@@ -186,6 +186,35 @@ impl FileTransferEngine {
         transfers.values().cloned().collect()
     }
 
+    /// Bounded presentation snapshot: pending/active jobs first, then recent terminal jobs.
+    /// Sorting references avoids cloning the entire retained history on each UI refresh.
+    pub async fn recent_transfers(&self, limit: usize) -> (Vec<FileTransfer>, usize) {
+        let limit = limit.min(256);
+        let transfers = self.transfers.read().await;
+        let mut selected: Vec<&FileTransfer> = Vec::with_capacity(limit);
+        for transfer in transfers.values() {
+            let key = |t: &FileTransfer| {
+                (
+                    t.is_complete(),
+                    std::cmp::Reverse(t.completed_at.or(t.started_at)),
+                )
+            };
+            let index = selected.partition_point(|existing| {
+                key(existing)
+                    .cmp(&key(transfer))
+                    .then_with(|| existing.id.cmp(&transfer.id))
+                    .is_le()
+            });
+            if index < limit {
+                selected.insert(index, transfer);
+                if selected.len() > limit {
+                    selected.pop();
+                }
+            }
+        }
+        (selected.into_iter().cloned().collect(), transfers.len())
+    }
+
     /// Get transfer by ID
     pub async fn get_transfer(&self, id: &str) -> Option<FileTransfer> {
         let transfers = self.transfers.read().await;
@@ -1319,6 +1348,45 @@ fn map_aead_error(err: crate::crypto::aead::AeadError) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_snapshot_prioritizes_active_and_orders_terminal_history() {
+        let engine = FileTransferEngine::new();
+        let metadata = crate::transfer::FileMetadata {
+            name: "example.txt".into(),
+            size: 100,
+            mime_type: None,
+            hash: None,
+            created: None,
+            modified: None,
+            is_directory: false,
+            relative_path: None,
+        };
+        let mut jobs = engine.transfers.write().await;
+        for index in 0..300 {
+            let mut transfer = FileTransfer::new_send(
+                format!("job-{index:03}"),
+                "example.txt".into(),
+                metadata.clone(),
+                "peer".into(),
+            );
+            transfer.state = crate::transfer::TransferState::Completed;
+            transfer.completed_at = Some(chrono::DateTime::from_timestamp(index, 0).unwrap());
+            jobs.insert(transfer.id.clone(), transfer);
+        }
+        let active = jobs.get_mut("job-000").unwrap();
+        active.state = crate::transfer::TransferState::InProgress;
+        active.completed_at = None;
+        drop(jobs);
+        let (selected, total) = engine.recent_transfers(2).await;
+        assert_eq!(total, 300);
+        assert_eq!(
+            selected.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["job-000", "job-299"]
+        );
+        assert_eq!(engine.recent_transfers(usize::MAX).await.0.len(), 256);
+        assert!(engine.recent_transfers(0).await.0.is_empty());
+    }
     use tempfile::TempDir;
 
     #[test]

@@ -109,17 +109,22 @@ fn apply_session_update(
                 .clone()
                 .or(update.peer_id.clone())
                 .unwrap_or_else(|| connection_id.clone());
-            sessions.insert(
-                connection_id.clone(),
-                SessionInfo {
+            let session = sessions
+                .entry(connection_id.clone())
+                .or_insert_with(|| SessionInfo {
                     name,
                     peer_id: update.peer_id.clone(),
-                    streaming: update.streaming.clone().unwrap_or(StreamingStatus {
+                    streaming: StreamingStatus {
                         active: false,
                         message: None,
-                    }),
-                },
-            );
+                    },
+                });
+            if let Some(name) = &update.peer_name {
+                session.name = name.clone();
+            }
+            if let Some(peer_id) = &update.peer_id {
+                session.peer_id = Some(peer_id.clone());
+            }
             true
         }
         ConnectionPhase::Failed => sessions.remove(connection_id).is_some(),
@@ -902,6 +907,34 @@ impl DashboardPage {
         if refresh_sessions {
             self.refresh_sessions();
         }
+    }
+
+    /// Project only sessions whose existing media owner has activated streaming.
+    pub fn remote_sessions(&self) -> Vec<super::RemoteSessionSummary> {
+        let sessions = self.active_sessions.borrow();
+        let mut result: Vec<_> = sessions
+            .iter()
+            .filter(|(_, info)| info.streaming.active)
+            .map(|(id, info)| super::RemoteSessionSummary {
+                connection_id: id.clone(),
+                title: info.name.clone(),
+                subtitle: info.peer_id.clone().unwrap_or_else(|| id.clone()),
+                state: info
+                    .streaming
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| utils::text("Session ready").into()),
+            })
+            .collect();
+        result.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        result
+    }
+
+    pub fn is_stream_active(&self, id: &str) -> bool {
+        self.active_sessions
+            .borrow()
+            .get(id)
+            .is_some_and(|info| info.streaming.active)
     }
 
     /// Both discovery surfaces share the same presentation and route availability.

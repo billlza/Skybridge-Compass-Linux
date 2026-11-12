@@ -81,7 +81,7 @@
 }
 
 .page-header-action {
-    color: rgba(244, 247, 255, 0.9);
+    color: @window_fg_color;
     background-color: rgba(69, 86, 124, 0.28);
     border: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -237,7 +237,7 @@
 }
 
 .nav-settings .nav-icon {
-    color: rgba(244, 247, 255, 0.7);
+    color: @sb-text-secondary;
 }
 
 .user-profile {
@@ -514,13 +514,13 @@ scrolledwindow {
 }
 
 .device-row-subtitle {
-    color: rgba(236, 241, 255, 0.58);
+    color: @sb-text-secondary;
     font-size: 0.84em;
     font-weight: 500;
 }
 
 .device-row-arrow {
-    color: rgba(236, 241, 255, 0.62);
+    color: @sb-text-secondary;
 }
 
 .transfer-row {
@@ -562,7 +562,7 @@ scrolledwindow {
 }
 
 .settings-account-subtitle {
-    color: rgba(236, 241, 255, 0.58);
+    color: @sb-text-secondary;
     font-size: 0.84em;
     font-weight: 500;
 }
@@ -1966,3 +1966,7 @@ preferencesgroup {
 .sidebar-avatar-button { padding: 0; min-width: 36px; min-height: 36px; }
 
 .nav-settings.selected .nav-label, .nav-settings.selected .nav-icon { color: @window_fg_color; }
+
+/* Device metadata uses the same readable foreground in both desktop themes. */
+.device-card-subtitle { color: @sb-text-secondary; }
+.device-card-row { padding: 16px; border-radius: 12px; background-color: alpha(@window_fg_color, 0.04); border: 1px solid @sb-border; }

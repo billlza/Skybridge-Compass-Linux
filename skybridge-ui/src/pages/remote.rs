@@ -6,59 +6,30 @@ use gtk4::{self as gtk};
 use crate::components::build_shell_header;
 use crate::utils;
 
-/// Summary for the remote desktop overview cards.
-#[derive(Debug, Clone)]
-pub struct RemoteSnapshot {
-    /// Active sessions count.
-    pub active_sessions: u32,
-    /// Verified peers count.
-    pub trusted_peers: u32,
-    /// Average RTT / first-frame latency.
-    pub avg_latency_ms: u32,
-    /// Preferred transport label.
-    pub transport: String,
-}
-
-impl Default for RemoteSnapshot {
-    fn default() -> Self {
-        Self {
-            active_sessions: 0,
-            trusted_peers: 0,
-            avg_latency_ms: 0,
-            transport: "Awaiting session".to_string(),
-        }
-    }
-}
-
 /// Row model for active remote sessions.
 #[derive(Debug, Clone)]
 pub struct RemoteSessionSummary {
-    /// Remote peer display name.
+    pub connection_id: String,
     pub title: String,
-    /// Secondary identity line.
     pub subtitle: String,
-    /// Transport chip.
-    pub transport: String,
-    /// Current session state.
     pub state: String,
-    /// Resolution / quality hint.
-    pub quality: String,
 }
 
 /// Remote desktop page skeleton.
 pub struct RemotePage {
     /// Root widget.
     pub widget: gtk::Box,
+    pub open_preview: gtk::Button,
     top_status_label: gtk::Label,
     sessions_summary: gtk::Label,
     primary_session_value: gtk::Label,
     primary_session_note: gtk::Label,
-    transport_value: gtk::Label,
-    transport_note: gtk::Label,
-    latency_value: gtk::Label,
-    latency_note: gtk::Label,
     preview_title: gtk::Label,
     preview_body: gtk::Label,
+    preview_picture: gtk::Picture,
+    preview_placeholder: gtk::Box,
+    preview_connection: std::cell::RefCell<Option<String>>,
+    session_list: gtk::Box,
 }
 
 impl RemotePage {
@@ -70,12 +41,18 @@ impl RemotePage {
             .css_classes(vec!["page-root".to_string()])
             .build();
 
-        let header = build_shell_header("Remote", "No active session", "status-discovering");
+        let header =
+            build_shell_header("Remote Desktop", "No active session", "status-discovering");
         let top_status_label = header.status_label.clone();
         let action = utils::button_from_icon_name("video-display-symbolic");
-        action.set_tooltip_text(Some("Start trusted remote session"));
+        action.set_tooltip_text(Some(utils::text("Choose a device")));
+        action.set_action_name(Some("app.navigate"));
+        action.set_action_target_value(Some(&"devices".to_variant()));
         action.add_css_class("page-header-action");
         header.actions_box.prepend(&action);
+        let open_preview = gtk::Button::with_label(utils::text("Open preview"));
+        open_preview.set_sensitive(false);
+        header.actions_box.prepend(&open_preview);
         root.append(&header.header);
 
         let scrolled = gtk::ScrolledWindow::builder()
@@ -107,13 +84,13 @@ impl RemotePage {
             .spacing(8)
             .build();
         let sessions_title = gtk::Label::builder()
-            .label("Trusted Active Sessions")
+            .label(utils::text("Remote Sessions"))
             .css_classes(vec!["panel-title".to_string()])
             .hexpand(true)
             .xalign(0.0)
             .build();
         let sessions_summary = gtk::Label::builder()
-            .label("No active session")
+            .label(utils::text("No active session"))
             .css_classes(vec!["caption".to_string(), "page-status".to_string()])
             .build();
         sessions_header.append(&sessions_title);
@@ -130,17 +107,19 @@ impl RemotePage {
             "No active session",
             "Trusted peers will surface here once a verified remote session is established.",
         );
-        let (transport_card, transport_value, transport_note) = Self::create_summary_tile(
-            "Transport",
-            "Awaiting peer",
-            "Mirrors the Apple smart-code flow.",
-        );
-        let (latency_card, latency_value, latency_note) =
-            Self::create_summary_tile("Latency", "Idle", "Mirrors the Apple smart-code flow.");
+        let (transport_card, _, _) =
+            Self::create_summary_tile("Transport", "—", "Transport details appear when measured.");
+        let (latency_card, _, _) =
+            Self::create_summary_tile("Latency", "—", "No latency measurement available");
         cards.append(&primary_card);
         cards.append(&transport_card);
         cards.append(&latency_card);
         sessions_panel.append(&cards);
+        let session_list = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        sessions_panel.append(&session_list);
         content.append(&sessions_panel);
 
         let preview_panel = gtk::Box::builder()
@@ -158,7 +137,7 @@ impl RemotePage {
             .spacing(8)
             .build();
         let preview_header_title = gtk::Label::builder()
-            .label("Preview")
+            .label(utils::text("Preview"))
             .css_classes(vec!["panel-title".to_string()])
             .xalign(0.0)
             .hexpand(true)
@@ -177,7 +156,7 @@ impl RemotePage {
         preview_icon.set_pixel_size(56);
         preview.append(&preview_icon);
         let preview_title = gtk::Label::builder()
-            .label("Streaming with verified input")
+            .label(utils::text("Waiting for a remote screen"))
             .css_classes(vec![
                 "panel-title".to_string(),
                 "remote-preview-title".to_string(),
@@ -187,7 +166,9 @@ impl RemotePage {
             .build();
         preview.append(&preview_title);
         let preview_body = gtk::Label::builder()
-            .label("Session quality, transport choice, and clipboard/input policy surface here once a peer connects.")
+            .label(utils::text(
+                "Choose a device and approve the session to view its screen.",
+            ))
             .css_classes(vec![
                 "dim-label".to_string(),
                 "remote-preview-body".to_string(),
@@ -198,6 +179,13 @@ impl RemotePage {
             .build();
         preview.append(&preview_body);
         preview_panel.append(&preview);
+        let preview_picture = gtk::Picture::builder()
+            .can_shrink(true)
+            .content_fit(gtk::ContentFit::Contain)
+            .height_request(250)
+            .visible(false)
+            .build();
+        preview_panel.append(&preview_picture);
         content.append(&preview_panel);
 
         scrolled.set_child(Some(&content));
@@ -205,16 +193,17 @@ impl RemotePage {
 
         Self {
             widget: root,
+            open_preview,
             top_status_label,
             sessions_summary,
             primary_session_value,
             primary_session_note,
-            transport_value,
-            transport_note,
-            latency_value,
-            latency_note,
             preview_title,
             preview_body,
+            preview_picture,
+            preview_placeholder: preview,
+            preview_connection: std::cell::RefCell::new(None),
+            session_list,
         }
     }
 
@@ -234,12 +223,12 @@ impl RemotePage {
             .build();
 
         let title_label = gtk::Label::builder()
-            .label(title)
+            .label(utils::text(title))
             .css_classes(vec!["card-title".to_string()])
             .xalign(0.0)
             .build();
         let value_label = gtk::Label::builder()
-            .label(value)
+            .label(utils::text(value))
             .css_classes(vec![
                 "card-value".to_string(),
                 "remote-summary-value".to_string(),
@@ -248,7 +237,7 @@ impl RemotePage {
             .wrap(true)
             .build();
         let note_label = gtk::Label::builder()
-            .label(note)
+            .label(utils::text(note))
             .css_classes(vec![
                 "dim-label".to_string(),
                 "remote-summary-note".to_string(),
@@ -264,43 +253,60 @@ impl RemotePage {
         (card, value_label, note_label)
     }
 
-    /// Update overview cards.
-    pub fn update_snapshot(&self, snapshot: &RemoteSnapshot) {
-        self.transport_value.set_text(&snapshot.transport);
-        self.transport_note
-            .set_text("Mirrors the Apple smart-code flow.");
-        self.latency_value
-            .set_text(&format!("{} ms", snapshot.avg_latency_ms));
-        self.latency_note
-            .set_text("Mirrors the Apple smart-code flow.");
-
-        if snapshot.active_sessions == 0 {
-            self.sessions_summary.set_text("No active session");
-            self.top_status_label.set_text("No active session");
+    /// Update the projection of actual media owners; a paired peer alone is not a stream.
+    pub fn update_sessions(&self, sessions: &[RemoteSessionSummary]) {
+        while let Some(child) = self.session_list.first_child() {
+            self.session_list.remove(&child);
+        }
+        for session in sessions {
+            let row = gtk::Label::builder()
+                .label(format!("{} · {}", session.title, session.state))
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            row.set_tooltip_text(Some(&session.subtitle));
+            self.session_list.append(&row);
+        }
+        if let Some(primary) = sessions.first() {
+            self.primary_session_value.set_text(&primary.title);
+            self.primary_session_note.set_text(&primary.state);
+            self.top_status_label.set_text(utils::text("Session ready"));
+            self.sessions_summary.set_text(&sessions.len().to_string());
         } else {
-            let text = format!("{} active", snapshot.active_sessions);
-            self.sessions_summary.set_text(&text);
-            self.top_status_label.set_text("Verified active sessions");
+            self.primary_session_value
+                .set_text(utils::text("No active session"));
+            self.primary_session_note
+                .set_text(utils::text("Choose a device to start a session"));
+            self.top_status_label
+                .set_text(utils::text("No active session"));
+            self.sessions_summary
+                .set_text(utils::text("No active session"));
+        }
+        if self
+            .preview_connection
+            .borrow()
+            .as_ref()
+            .is_some_and(|id| !sessions.iter().any(|session| &session.connection_id == id))
+        {
+            self.preview_picture
+                .set_paintable(None::<&gtk::gdk::Texture>);
+            self.preview_picture.set_visible(false);
+            self.open_preview.set_sensitive(false);
+            self.preview_placeholder.set_visible(true);
+            self.preview_connection.borrow_mut().take();
+            self.set_preview_status(
+                utils::text("Session ended"),
+                utils::text("Choose a device to start a session"),
+            );
         }
     }
 
-    /// Update active sessions.
-    pub fn update_sessions(&self, sessions: &[RemoteSessionSummary]) {
-        if let Some(primary) = sessions.first() {
-            self.primary_session_value.set_text(&primary.title);
-            self.primary_session_note
-                .set_text(&format!("{} • {}", primary.transport, primary.quality));
-            self.top_status_label.set_text("Verified active sessions");
-            self.sessions_summary
-                .set_text(&format!("{} active", sessions.len()));
-        } else {
-            self.primary_session_value.set_text("No active session");
-            self.primary_session_note.set_text(
-                "Trusted peers will surface here once a verified remote session is established.",
-            );
-            self.top_status_label.set_text("No active session");
-            self.sessions_summary.set_text("No active session");
-        }
+    pub fn set_preview_frame(&self, connection_id: &str, texture: &gtk::gdk::MemoryTexture) {
+        self.preview_picture.set_paintable(Some(texture));
+        self.preview_picture.set_visible(true);
+        self.open_preview.set_sensitive(true);
+        self.preview_placeholder.set_visible(false);
+        *self.preview_connection.borrow_mut() = Some(connection_id.to_owned());
     }
 
     /// Update preview text block.

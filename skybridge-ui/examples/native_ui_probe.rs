@@ -3,7 +3,11 @@ use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use skybridge_core::discovery::{DiscoveredDevice, Platform};
 use skybridge_ui::{
-    pages::{DevicesPage, SettingsChange, SettingsPage},
+    ConnectionPhase, ConnectionUpdate, StreamingStatus,
+    pages::{
+        DashboardPage, DevicesPage, RemotePage, SettingsChange, SettingsPage, TransfersPage,
+        UsbDeviceSummary, UsbPage,
+    },
     settings::AppSettings,
 };
 use std::{
@@ -120,8 +124,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         applied.borrow().device.name,
         "An unrelated concurrent update"
     );
+    let labels = |root: &gtk::Widget| {
+        descendants(root)
+            .iter()
+            .filter_map(|widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .map(|label| label.text().to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let usb = UsbPage::new();
+    let initial = labels(usb.widget.upcast_ref()).join(" ");
+    assert!(
+        !initial.contains("iPhone 16 Pro") && !initial.contains("Nebula Secure Key"),
+        "runtime USB must not load fixtures"
+    );
+    usb.update_devices(&[UsbDeviceSummary {
+        name: "Kernel USB device".into(),
+        manufacturer: None,
+        vendor_id: 0x05ac,
+        product_id: 0x1234,
+        port: "1-2".into(),
+        speed_mbps: Some(480.0),
+    }]);
+    let populated = labels(usb.widget.upcast_ref()).join(" ");
+    assert!(populated.contains("05ac:1234") && populated.contains("480 Mb/s"));
+    assert!(!populated.contains("MFi Certified") && !populated.contains("USB-8F92A-11"));
+    usb.update_devices(&[]);
+    assert!(
+        !labels(usb.widget.upcast_ref())
+            .join(" ")
+            .contains("Kernel USB device")
+    );
+    usb.set_unavailable();
+    assert!(
+        labels(usb.widget.upcast_ref())
+            .contains(&skybridge_ui::utils::text("USB inventory unavailable").to_owned())
+    );
+
+    let dashboard = DashboardPage::new();
+    let remote = RemotePage::new();
+    let update = |streaming, phase| ConnectionUpdate {
+        message: "test session".into(),
+        phase,
+        connection_id: Some("test-remote".into()),
+        peer_id: Some("peer".into()),
+        peer_name: None,
+        streaming,
+    };
+    let mut connected = update(None, ConnectionPhase::Connected);
+    connected.peer_name = Some("Actual peer name".into());
+    dashboard.update_connection_status(connected);
+    assert!(
+        dashboard.remote_sessions().is_empty(),
+        "paired connection is not active streaming"
+    );
+    dashboard.update_connection_status(update(
+        Some(StreamingStatus {
+            active: true,
+            message: Some("Receiving".into()),
+        }),
+        ConnectionPhase::Connected,
+    ));
+    assert_eq!(
+        dashboard.remote_sessions()[0].title,
+        "Actual peer name",
+        "stream updates preserve peer metadata"
+    );
+    remote.update_sessions(&dashboard.remote_sessions());
+    let texture = gtk::gdk::MemoryTexture::new(
+        1,
+        1,
+        gtk::gdk::MemoryFormat::B8g8r8a8,
+        &gtk::glib::Bytes::from_owned(vec![0u8, 0, 0, 255]),
+        4,
+    );
+    remote.set_preview_frame("test-remote", &texture);
+    let picture = descendants(remote.widget.upcast_ref())
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::Picture>().ok())
+        .expect("live preview");
+    assert!(picture.paintable().is_some());
+    dashboard.update_connection_status(update(None, ConnectionPhase::Failed));
+    remote.update_sessions(&dashboard.remote_sessions());
+    assert!(
+        picture.paintable().is_none(),
+        "terminal update clears stale remote pixels"
+    );
+    assert!(!dashboard.is_stream_active("test-remote"));
+    let transfer_page = TransfersPage::new();
+    transfer_page.record_completion(&skybridge_core::transfer::IncomingTransferCompleted {
+        source: skybridge_core::transfer::IncomingTransferSource::MacLanJson,
+        transfer_id: "receipt".into(),
+        file_name: "received.txt".into(),
+        save_path: None,
+        success: false,
+        received_bytes: 17,
+        error: Some("hash mismatch".into()),
+        sender_device_id: Some("peer".into()),
+        sender_device_name: None,
+    });
+    let transfer_labels = labels(transfer_page.widget.upcast_ref()).join(" ");
+    assert!(transfer_labels.contains("received.txt") && transfer_labels.contains("hash mismatch"));
+    assert!(!transfer_labels.contains("Quantum transfer in progress"));
     println!(
-        "NATIVE_UI_VERIFIED: real GTK device filtering, clear-search, settings dispatch and failure rollback"
+        "NATIVE_UI_VERIFIED: GTK discovery filtering, settings rollback, live USB model, transfer failure receipt, remote session identity and terminal preview cleanup"
     );
     Ok(())
 }
