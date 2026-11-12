@@ -2,7 +2,7 @@ name: Linux native client
 
 on:
   push:
-    branches: [main, 'feat/**', 'fix/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -38,7 +38,7 @@ jobs:
             build-essential clang cmake pkg-config libclang-dev libssl-dev \
             libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
-            xvfb xauth dbus-x11 gnome-keyring libsecret-tools xdotool
+            xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool
       - name: Record pinned compiler and native libraries
         run: |
           rustup show active-toolchain

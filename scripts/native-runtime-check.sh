@@ -16,9 +16,13 @@ if [[ ${1:-} != --session ]]; then
     export XDG_SESSION_TYPE=x11
     export GSK_RENDERER=cairo
     unset WAYLAND_DISPLAY
-    xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
-        dbus-run-session -- bash "$0" --session
-    exit
+    status=0
+    xvfb-run -a -e "$probe_dir/xvfb.log" -s '-screen 0 1280x800x24 -nolisten tcp' \
+        dbus-run-session -- bash "$0" --session || status=$?
+    if [[ -s "$probe_dir/xvfb.log" ]]; then
+        cat "$probe_dir/xvfb.log" >&2
+    fi
+    exit "$status"
 fi
 
 keyring_pid=
