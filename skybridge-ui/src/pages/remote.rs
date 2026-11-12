@@ -26,7 +26,8 @@ pub struct RemotePage {
     primary_session_note: gtk::Label,
     preview_title: gtk::Label,
     preview_body: gtk::Label,
-    preview_picture: gtk::Picture,
+    pub preview_picture: gtk::Picture,
+    pub session_controls: gtk::Box,
     preview_placeholder: gtk::Box,
     preview_connection: std::cell::RefCell<Option<String>>,
     session_list: gtk::Box,
@@ -120,6 +121,9 @@ impl RemotePage {
             .spacing(8)
             .build();
         sessions_panel.append(&session_list);
+        let session_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        session_controls.set_visible(false);
+        sessions_panel.append(&session_controls);
         content.append(&sessions_panel);
 
         let preview_panel = gtk::Box::builder()
@@ -201,10 +205,16 @@ impl RemotePage {
             preview_title,
             preview_body,
             preview_picture,
+            session_controls,
             preview_placeholder: preview,
             preview_connection: std::cell::RefCell::new(None),
             session_list,
         }
+    }
+
+    /// Exact owner of the frame currently shown in the inline preview.
+    pub fn preview_connection_id(&self) -> Option<String> {
+        self.preview_connection.borrow().clone()
     }
 
     fn create_summary_tile(
@@ -307,6 +317,23 @@ impl RemotePage {
         self.open_preview.set_sensitive(true);
         self.preview_placeholder.set_visible(false);
         *self.preview_connection.borrow_mut() = Some(connection_id.to_owned());
+    }
+
+    /// Clear only the retired stream's visible pixels and input target.
+    pub fn clear_preview(&self, connection_id: &str) {
+        if self.preview_connection.borrow().as_deref() != Some(connection_id) {
+            return;
+        }
+        self.preview_picture
+            .set_paintable(None::<&gtk::gdk::Texture>);
+        self.preview_picture.set_visible(false);
+        self.open_preview.set_sensitive(false);
+        self.preview_placeholder.set_visible(true);
+        self.preview_connection.borrow_mut().take();
+        self.set_preview_status(
+            utils::text("Session ended"),
+            utils::text("Choose a device to start a session"),
+        );
     }
 
     /// Update preview text block.

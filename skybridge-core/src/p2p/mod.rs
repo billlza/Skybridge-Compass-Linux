@@ -4,6 +4,7 @@
 //! and secure channel establishment.
 
 mod admission;
+mod authenticated_route;
 mod business;
 mod connection;
 mod cross_network;
@@ -30,11 +31,14 @@ pub(crate) use admission::{
     INBOUND_FIRST_FRAME_DEADLINE, INBOUND_HANDSHAKE_DEADLINE, InboundAdmissionLease,
     InboundAdmissionStage,
 };
+#[cfg(feature = "webrtc")]
+pub(crate) use authenticated_route::RouteBindingContext;
+pub use authenticated_route::{AuthenticatedRouteBindingPayload, AuthenticatedRouteKind};
 pub use business::{
     AUTHENTICATED_HEARTBEAT_INTERVAL, AUTHENTICATED_LIVENESS_TIMEOUT, AppMessage, ClipboardPayload,
     HeartbeatPayload, KemPublicKeyInfo, KemRefreshFailurePayload, KemRefreshRequestPayload,
-    PairingIdentityExchangePayload, PingPayload, PongPayload, SignedKemRefreshPayload,
-    SwiftDateSeconds,
+    PairingIdentityExchangePayload, PingPayload, PongPayload, ProtocolIdentityPublicKeyInfo,
+    SignedKemRefreshPayload, SwiftDateSeconds,
 };
 pub(crate) use business::{BusinessEnvelope, BusinessEnvelopeKind};
 pub use connection::{P2PConnection, P2PConnectionManager};

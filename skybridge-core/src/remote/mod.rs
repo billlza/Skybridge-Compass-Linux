@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 pub mod capture;
 pub mod encoder;
 pub mod input;
+pub mod keyboard;
 pub mod mac_remote;
 pub mod mac_remote_server;
 mod manager;
@@ -29,8 +30,8 @@ pub use encoder::{
     VaapiEncoder, VideoCodec, VideoEncoder,
 };
 pub use input::{
-    InputError, InputHandler, KeyEvent, KeyEventType, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventType, UnifiedInputHandler, WaylandInputHandler, X11InputHandler, keysym,
+    InputError, InputHandler, KeyCode, KeyEvent, KeyEventType, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventType, UnifiedInputHandler, WaylandInputHandler, X11InputHandler, keysym,
 };
 pub use mac_remote::{
     MacRemoteControlClient, MacRemoteControlError, RemoteKeyboardEvent, RemoteMessage,

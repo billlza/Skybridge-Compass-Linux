@@ -1253,6 +1253,7 @@ fn build_pairing_identity_exchange(
         .collect();
 
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id.clone(),
         kem_public_keys,
         device_name: None,
@@ -2338,6 +2339,12 @@ async fn run_tcp_control_connection(
                                                 .to_string(),
                                         ));
                                     }
+                                    AppMessage::AuthenticatedRouteBinding(_) => {
+                                        return Err(P2PError::InvalidMessage(
+                                            "current-path route binding is restricted to WebRTC"
+                                                .to_string(),
+                                        ));
+                                    }
                                     AppMessage::KemRefreshRequest(_)
                                     | AppMessage::SignedKemRefresh(_)
                                     | AppMessage::KemRefreshFailure(_) => {
@@ -3378,6 +3385,7 @@ mod tests {
             transcript_hash: vec![7; 32],
         };
         let payload = PairingIdentityExchangePayload {
+            protocol_identity_public_keys: None,
             device_id: "peer-00000000001".to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
                 suite_wire_id: CryptoSuiteId::MlKem768Aes256GcmMlDsa65.wire_id(),

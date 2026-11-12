@@ -13,6 +13,8 @@ use std::collections::VecDeque;
 pub struct TransfersPage {
     /// Root widget
     pub widget: gtk::Box,
+    /// Native outbound controls installed by the authenticated session controller.
+    pub outgoing_controls: gtk::Box,
     /// Transfer list
     transfer_list: gtk::ListBox,
     /// Stack for empty/list states
@@ -76,6 +78,9 @@ impl TransfersPage {
         panel_header.append(&panel_title);
         panel_header.append(&summary_label);
         panel.append(&panel_header);
+        let outgoing_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        outgoing_controls.set_visible(false);
+        panel.append(&outgoing_controls);
 
         // Stack for empty/list states
         let stack = gtk::Stack::builder().vexpand(true).build();
@@ -158,6 +163,7 @@ impl TransfersPage {
 
         Self {
             widget: root,
+            outgoing_controls,
             transfer_list,
             stack,
             summary_label,

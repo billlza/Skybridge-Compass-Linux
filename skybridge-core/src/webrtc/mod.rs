@@ -6,6 +6,8 @@
 mod app_secure_envelope;
 mod application_payload;
 mod file_transfer_wire;
+#[cfg(feature = "webrtc")]
+mod join_bootstrap;
 mod remote_wire;
 #[cfg(feature = "webrtc")]
 mod screen_channel;
@@ -42,7 +44,9 @@ pub use app_secure_envelope::{
 pub use application_payload::{
     ApplicationPayloadError, DecodedApplicationPayload, decode_application_payload,
 };
-pub use file_transfer_wire::{CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp};
+pub use file_transfer_wire::{
+    CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, FileResponseExpectation,
+};
 pub use remote_wire::{
     KeyboardEventTypeWire, KeyboardEventWire, MouseEventTypeWire, MouseEventWire,
     RemoteMessageTypeWire, RemoteMessageWire, ScreenDataWire,
@@ -91,3 +95,9 @@ pub use signaling_ws::{
 pub use turn_uri::{
     TurnUriSelectionError, preferred_turn_uri_for_webrtc_rs, preferred_turn_uri_with_override,
 };
+
+/// Bounded remote clipboard schema and byte budget.
+pub use remote_wire::{MAX_CLIPBOARD_BYTES, RemoteClipboardWire, decode_clipboard_base64};
+
+#[cfg(feature = "webrtc")]
+pub use signaling_rest::{MediaRelayLease, MediaRelayRole};

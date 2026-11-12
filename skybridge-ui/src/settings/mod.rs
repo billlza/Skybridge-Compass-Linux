@@ -5,6 +5,7 @@
 mod state;
 
 pub use state::{
-    AppSettings, AppearanceMode, AppearanceSettings, DeveloperSettings, LogLevel, NetworkSettings,
-    RemoteDesktopSettings, SecuritySettings, TransferSettings,
+    AppSettings, AppearanceMode, AppearanceSettings, ClipboardPolicy, DeploymentProfile,
+    DeveloperSettings, LogLevel, NetworkSettings, RemoteDesktopSettings, SecuritySettings,
+    TransferSettings,
 };

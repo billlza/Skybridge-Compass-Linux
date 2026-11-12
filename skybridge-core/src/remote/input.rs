@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::capture::DisplayServer;
+use super::keyboard::HidKey;
 
 /// Input handling errors
 #[derive(Debug, Error)]
@@ -256,15 +257,23 @@ pub enum KeyEventType {
     KeyTyped,
 }
 
-/// Keyboard event
+/// The namespace of an OS input request is explicit at the injection boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "namespace", content = "value", rename_all = "kebab-case")]
+pub enum KeyCode {
+    /// Logical XKB symbol used by the existing VNC and local text helpers.
+    Keysym(u32),
+    /// Negotiated physical key, resolved through the receiving desktop's keymap.
+    UsbHid(HidKey),
+}
+
+/// Keyboard event. This local model is not a network wire representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyEvent {
     /// Event type
     pub event_type: KeyEventType,
-    /// Key code (platform-specific)
-    pub keycode: u32,
-    /// X11 keysym
-    pub keysym: u32,
+    /// Explicit logical or physical key identity.
+    pub keycode: KeyCode,
     /// Unicode character (if applicable)
     pub unicode: Option<char>,
     /// Current modifiers
@@ -278,8 +287,7 @@ impl KeyEvent {
     pub fn key_down(keysym: u32, modifiers: KeyModifiers) -> Self {
         Self {
             event_type: KeyEventType::KeyDown,
-            keycode: 0,
-            keysym,
+            keycode: KeyCode::Keysym(keysym),
             unicode: None,
             modifiers,
             timestamp: Self::now(),
@@ -290,8 +298,7 @@ impl KeyEvent {
     pub fn key_up(keysym: u32, modifiers: KeyModifiers) -> Self {
         Self {
             event_type: KeyEventType::KeyUp,
-            keycode: 0,
-            keysym,
+            keycode: KeyCode::Keysym(keysym),
             unicode: None,
             modifiers,
             timestamp: Self::now(),
@@ -302,9 +309,23 @@ impl KeyEvent {
     pub fn from_char(c: char, event_type: KeyEventType) -> Self {
         Self {
             event_type,
-            keycode: 0,
-            keysym: c as u32,
+            keycode: KeyCode::Keysym(if u32::from(c) <= 0xff {
+                u32::from(c)
+            } else {
+                0x0100_0000 | u32::from(c)
+            }),
             unicode: Some(c),
+            modifiers: KeyModifiers::default(),
+            timestamp: Self::now(),
+        }
+    }
+
+    /// Construct an admitted physical key press/release.
+    pub fn physical(key: HidKey, event_type: KeyEventType) -> Self {
+        Self {
+            event_type,
+            keycode: KeyCode::UsbHid(key),
+            unicode: None,
             modifiers: KeyModifiers::default(),
             timestamp: Self::now(),
         }

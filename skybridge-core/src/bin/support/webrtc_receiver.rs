@@ -268,6 +268,7 @@ mod tests {
 
     fn pairing_payload(device_id: &str) -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            protocol_identity_public_keys: None,
             device_id: device_id.to_string(),
             kem_public_keys: Vec::new(),
             device_name: None,

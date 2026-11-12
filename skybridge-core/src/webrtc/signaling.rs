@@ -235,13 +235,29 @@ pub(crate) enum WebRtcSignalingType {
 ///
 /// Mirrors the macOS/iOS `WebRTCSignalingEnvelope.Payload`.
 #[cfg(feature = "webrtc")]
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WebRtcSignalingPayload {
     pub(crate) sdp: Option<String>,
     pub(crate) candidate: Option<String>,
     pub(crate) sdp_mid: Option<String>,
     pub(crate) sdp_m_line_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) protocol_signing_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) protocol_public_key_fingerprint: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::serde_bytes_flex::opt_canonical_base64"
+    )]
+    pub(crate) protocol_public_key_bytes: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kem_public_keys: Option<Vec<crate::p2p::KemPublicKeyInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) os_version: Option<String>,
 }
 
 #[cfg(feature = "webrtc")]
@@ -265,6 +281,7 @@ impl WebRtcSignalingPayload {
             candidate: None,
             sdp_mid: None,
             sdp_m_line_index: None,
+            ..Self::default()
         }
     }
 
@@ -278,6 +295,7 @@ impl WebRtcSignalingPayload {
             candidate: Some(candidate),
             sdp_mid,
             sdp_m_line_index,
+            ..Self::default()
         }
     }
 }

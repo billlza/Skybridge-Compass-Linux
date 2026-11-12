@@ -4,14 +4,17 @@
 
 use std::sync::Arc;
 use x11rb::connection::Connection;
+use x11rb::protocol::xkb::{self, ConnectionExt as XkbExt};
 use x11rb::protocol::xproto::{self, ConnectionExt, Keycode};
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
 
 use crate::remote::capture::DisplayServer;
 use crate::remote::input::{
-    InputError, InputHandler, KeyEvent, KeyEventType, MouseButton, MouseEvent, MouseEventType,
+    InputError, InputHandler, KeyCode, KeyEvent, KeyEventType, MouseButton, MouseEvent,
+    MouseEventType,
 };
+use crate::remote::keyboard::HidKey;
 
 /// X11 input handler using XTest extension
 pub struct X11InputHandler {
@@ -31,33 +34,76 @@ impl X11InputHandler {
     }
 
     /// Convert keysym to keycode
-    fn keysym_to_keycode(&self, keysym: u32) -> Option<Keycode> {
-        let conn = self.connection.as_ref()?;
+    fn keysym_to_keycode(&self, keysym: u32) -> Result<Keycode, InputError> {
+        if keysym == 0 {
+            return Err(InputError::X11("NoSymbol is not an injectable key".into()));
+        }
+        let conn = self.connection.as_ref().ok_or(InputError::NotInitialized)?;
         let setup = conn.setup();
         let min_keycode = setup.min_keycode;
         let max_keycode = setup.max_keycode;
 
-        // Get keyboard mapping
-        if let Ok(mapping) = conn.get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)
-            && let Ok(reply) = mapping.reply()
-        {
-            let keysyms_per_keycode = reply.keysyms_per_keycode as usize;
-            for (idx, chunk) in reply.keysyms.chunks(keysyms_per_keycode).enumerate() {
-                for ks in chunk {
-                    if *ks == keysym {
-                        return Some((min_keycode + idx as u8) as Keycode);
-                    }
-                }
+        let count = max_keycode
+            .checked_sub(min_keycode)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| InputError::X11("invalid keyboard mapping range".into()))?;
+        let reply = conn
+            .get_keyboard_mapping(min_keycode, count)
+            .map_err(|error| InputError::X11(error.to_string()))?
+            .reply()
+            .map_err(|error| InputError::X11(error.to_string()))?;
+        let stride = usize::from(reply.keysyms_per_keycode);
+        if stride == 0 || reply.keysyms.len() != usize::from(count) * stride {
+            return Err(InputError::X11("invalid keyboard mapping length".into()));
+        }
+        for (index, symbols) in reply.keysyms.chunks_exact(stride).enumerate() {
+            if symbols.contains(&keysym) {
+                return u8::try_from(index)
+                    .ok()
+                    .and_then(|offset| min_keycode.checked_add(offset))
+                    .ok_or_else(|| InputError::X11("keycode exceeds X11 range".into()));
             }
         }
+        Err(InputError::X11(format!(
+            "keysym {keysym:#x} is absent from the active keymap"
+        )))
+    }
 
-        // For ASCII characters, try direct mapping
-        if (0x20..=0x7e).contains(&keysym) {
-            // Simple ASCII mapping - lookup from keyboard
-            return Some((keysym as u8 + 8) as Keycode);
+    fn physical_keycode(&self, key: HidKey) -> Result<Keycode, InputError> {
+        let conn = self.connection.as_ref().ok_or(InputError::NotInitialized)?;
+        let reply = conn
+            .xkb_get_names(u16::from(xkb::ID::USE_CORE_KBD), xkb::NameDetail::KEY_NAMES)
+            .map_err(|error| InputError::X11(error.to_string()))?
+            .reply()
+            .map_err(|error| InputError::X11(error.to_string()))?;
+        let names = reply
+            .value_list
+            .key_names
+            .ok_or_else(|| InputError::X11("XKB did not return physical key names".into()))?;
+        if names.len() != usize::from(reply.n_keys) {
+            return Err(InputError::X11(
+                "XKB returned an inconsistent key-name count".into(),
+            ));
         }
-
-        None
+        let mut matches = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.name == key.xkb_name());
+        let (index, _) = matches.next().ok_or_else(|| {
+            InputError::X11(format!(
+                "physical HID key {:#x} is absent from the active keymap",
+                key.usage()
+            ))
+        })?;
+        if matches.next().is_some() {
+            return Err(InputError::X11("physical key name is ambiguous".into()));
+        }
+        let code = u8::try_from(index)
+            .ok()
+            .and_then(|offset| reply.first_key.checked_add(offset))
+            .filter(|code| *code >= reply.min_key_code && *code <= reply.max_key_code)
+            .ok_or_else(|| InputError::X11("physical keycode exceeds the XKB range".into()))?;
+        Ok(code)
     }
 }
 
@@ -90,6 +136,17 @@ impl InputHandler for X11InputHandler {
             xtest_version.major_version,
             xtest_version.minor_version
         );
+
+        let xkb = conn
+            .xkb_use_extension(1, 0)
+            .map_err(|error| InputError::X11(error.to_string()))?
+            .reply()
+            .map_err(|error| InputError::X11(error.to_string()))?;
+        if !xkb.supported {
+            return Err(InputError::X11(
+                "XKB physical keyboard mapping is unavailable".into(),
+            ));
+        }
 
         let setup = conn.setup();
         let screen = &setup.roots[screen_num];
@@ -274,10 +331,10 @@ impl InputHandler for X11InputHandler {
 
         let conn = self.connection.as_ref().ok_or(InputError::NotInitialized)?;
 
-        // Convert keysym to keycode
-        let keycode = self
-            .keysym_to_keycode(event.keysym)
-            .unwrap_or(event.keysym as u8);
+        let keycode = match event.keycode {
+            KeyCode::Keysym(symbol) => self.keysym_to_keycode(symbol)?,
+            KeyCode::UsbHid(key) => self.physical_keycode(key)?,
+        };
 
         let event_type = match event.event_type {
             KeyEventType::KeyDown => xproto::KEY_PRESS_EVENT,
@@ -293,6 +350,8 @@ impl InputHandler for X11InputHandler {
                     0,
                     0,
                 )
+                .map_err(|e| InputError::X11(e.to_string()))?
+                .check()
                 .map_err(|e| InputError::X11(e.to_string()))?;
                 xproto::KEY_RELEASE_EVENT
             }
@@ -307,6 +366,8 @@ impl InputHandler for X11InputHandler {
             0,
             0,
         )
+        .map_err(|e| InputError::X11(e.to_string()))?
+        .check()
         .map_err(|e| InputError::X11(e.to_string()))?;
 
         conn.flush().map_err(|e| InputError::X11(e.to_string()))?;

@@ -29,6 +29,8 @@ const MAX_LEASE_SECONDS: i32 = 24 * 60 * 60;
 const CONNECTION_CODE_ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const REDACTED: &str = "<redacted>";
 mod account_devices;
+mod media;
+pub use media::{MediaRelayLease, MediaRelayRole};
 
 /// Locally asserted current-path identity binding used for signaling control
 /// plane requests.

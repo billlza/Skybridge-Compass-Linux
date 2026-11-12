@@ -425,18 +425,13 @@ impl CrossNetworkChannel {
         encode_outbound_handshake_message(&msg)
     }
 
-    /// Restrict this initiator-owned session to an exact, non-empty suite allowlist.
+    /// Restrict either handshake role to an exact, non-empty suite allowlist.
     ///
     /// The allowlist applies to the initial MessageA and every later inbound or outbound rekey.
     /// The persistent identity and its key material are not modified. It must be configured before
     /// [`Self::start_handshake`].
     #[cfg(any(feature = "webrtc", test))]
     pub fn set_exact_session_suites(&mut self, suites: Vec<CryptoSuiteId>) -> Result<(), P2PError> {
-        if !self.initial_handshake_initiator {
-            return Err(P2PError::Protocol(
-                "exact session suites require an initial-handshake initiator".to_string(),
-            ));
-        }
         if self.exact_session_suites.is_some() {
             return Err(P2PError::Protocol(
                 "exact session suites are already configured".to_string(),
@@ -460,7 +455,10 @@ impl CrossNetworkChannel {
                     .to_string(),
             ));
         }
-        self.driver.set_explicit_offered_suites(suites.clone());
+        self.driver.constrain_session_suites(suites.clone())?;
+        if self.initial_handshake_initiator {
+            self.driver.set_explicit_offered_suites(suites.clone());
+        }
         self.peer_kem_public_keys
             .retain(|suite, _| suites.contains(suite));
         self.driver
@@ -1649,7 +1647,15 @@ mod tests {
         assert!(
             responder
                 .set_exact_session_suites(CryptoSuiteId::classic().to_vec())
-                .is_err()
+                .is_ok()
+        );
+        assert!(responder.advertised_pqc_kem_public_keys().is_empty());
+        assert!(
+            responder
+                .driver
+                .ordered_locally_allowed_suites()
+                .iter()
+                .all(|suite| CryptoSuiteId::classic().contains(suite))
         );
     }
 

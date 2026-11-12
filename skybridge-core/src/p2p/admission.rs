@@ -54,6 +54,9 @@ pub enum PairingAdmissionError {
     /// The advertised signing fingerprint does not match the authenticated public key.
     #[error("authenticated signing key fingerprint is invalid")]
     InvalidSigningFingerprint,
+    /// Advertised protocol keys are malformed or omit the authenticated key.
+    #[error("pairing protocol identity keys do not match the authenticated authority")]
+    ProtocolIdentityMismatch,
     /// The pairing timestamp is malformed, stale, or too far in the future.
     #[error("pairing payload timestamp is invalid or stale")]
     InvalidTimestamp,
@@ -187,6 +190,40 @@ impl PairingAdmissionCoordinator {
             .eq_ignore_ascii_case(authenticated_peer.public_key_fingerprint.trim())
         {
             return Err(PairingAdmissionError::InvalidSigningFingerprint);
+        }
+        if let Some(protocol_keys) = &payload.protocol_identity_public_keys {
+            use crate::crypto::signature::SignatureAlgorithm;
+            if protocol_keys.is_empty() || protocol_keys.len() > 2 {
+                return Err(PairingAdmissionError::ProtocolIdentityMismatch);
+            }
+            let mut algorithms = HashSet::new();
+            let mut authenticated_key_present = false;
+            for key in protocol_keys {
+                let algorithm =
+                    SignatureAlgorithm::from_protocol_name(&key.protocol_signing_algorithm)
+                        .filter(|algorithm| {
+                            matches!(
+                                algorithm,
+                                SignatureAlgorithm::Ed25519 | SignatureAlgorithm::MlDsa65
+                            )
+                        })
+                        .ok_or(PairingAdmissionError::ProtocolIdentityMismatch)?;
+                if key.protocol_signing_algorithm != algorithm.protocol_name()
+                    || key.public_key.len() != algorithm.public_key_size()
+                    || !algorithms.insert(algorithm)
+                {
+                    return Err(PairingAdmissionError::ProtocolIdentityMismatch);
+                }
+                if algorithm == authenticated_peer.signing_algorithm {
+                    if key.public_key != authenticated_peer.signing_public_key {
+                        return Err(PairingAdmissionError::ProtocolIdentityMismatch);
+                    }
+                    authenticated_key_present = true;
+                }
+            }
+            if !authenticated_key_present {
+                return Err(PairingAdmissionError::ProtocolIdentityMismatch);
+            }
         }
 
         let now = std::time::SystemTime::now()
@@ -601,6 +638,7 @@ mod tests {
 
     fn pairing_payload() -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            protocol_identity_public_keys: None,
             device_id: TEST_PEER_DEVICE_ID.to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
                 suite_wire_id: CryptoSuiteId::MlKem768Aes256GcmMlDsa65.wire_id(),
@@ -613,6 +651,38 @@ mod tests {
             chip: None,
             remote_video_formats: None,
             sent_at: SwiftDateSeconds::now(),
+        }
+    }
+
+    #[test]
+    fn advertised_protocol_keys_must_include_the_exact_authenticated_authority() {
+        let peer = authenticated_peer();
+        let keys = session_keys();
+        let mut payload = pairing_payload();
+        let advertised = super::super::ProtocolIdentityPublicKeyInfo {
+            protocol_signing_algorithm: peer.signing_algorithm.protocol_name().into(),
+            public_key: peer.signing_public_key.clone(),
+        };
+        payload.protocol_identity_public_keys = Some(vec![advertised.clone()]);
+        assert!(
+            PairingAdmissionCoordinator::bind_authenticated_payload(&peer, &keys, &payload).is_ok()
+        );
+        let mut substituted = advertised.clone();
+        substituted.public_key[0] ^= 1;
+        let mut wrong_algorithm = advertised.clone();
+        wrong_algorithm.protocol_signing_algorithm = "ML-DSA-65".into();
+        for invalid in [
+            vec![],
+            vec![substituted],
+            vec![wrong_algorithm],
+            vec![advertised.clone(), advertised],
+        ] {
+            payload.protocol_identity_public_keys = Some(invalid);
+            assert_eq!(
+                PairingAdmissionCoordinator::bind_authenticated_payload(&peer, &keys, &payload)
+                    .unwrap_err(),
+                PairingAdmissionError::ProtocolIdentityMismatch
+            );
         }
     }
 

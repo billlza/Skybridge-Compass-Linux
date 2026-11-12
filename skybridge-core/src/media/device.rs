@@ -17,12 +17,12 @@
 //!   reported as an explicit error rather than silently producing pitch-shifted
 //!   audio that the peer would hear as a fault in the codec.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
+use crossbeam_queue::ArrayQueue;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -36,7 +36,7 @@ use super::profile::AudioProfile;
 const CAPTURE_QUEUE_FRAMES: usize = 200;
 
 /// Interleaved samples buffered ahead of the playback callback.
-const PLAYBACK_QUEUE_SAMPLES: usize = 48_000 * 2 * 2;
+const PLAYBACK_QUEUE_FRAMES: usize = 4_800; // 100 ms of stereo at 48 kHz.
 
 /// Failures raised by the device layer.
 #[derive(Debug, Error)]
@@ -332,180 +332,271 @@ impl std::fmt::Debug for AudioCaptureStream {
     }
 }
 
-/// Speaker playback fed with decoded interleaved 16-bit PCM.
+/// Speaker playback fed with negotiated stereo PCM. The realtime callback only
+/// pops fixed-size stereo frames and writes the device buffer; it never allocates.
 pub struct AudioPlaybackStream {
-    queue: Arc<Mutex<VecDeque<i16>>>,
+    queue: Arc<ArrayQueue<[i16; 2]>>,
     device_name: String,
     underruns: Arc<AtomicU64>,
-    _thread: DeviceThread,
+    dropped_frames: Arc<AtomicU64>,
+    error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicU64>,
+    worker: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
 impl AudioPlaybackStream {
-    /// Opens the default output device at the negotiated profile.
-    pub fn open_default(profile: AudioProfile) -> Result<Self, AudioDeviceError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(AudioDeviceError::NoDefaultDevice {
-                direction: "output",
-            })?;
-        let device_name = describe(&device, "unknown output");
-        let supported = device
-            .default_output_config()
-            .map_err(AudioDeviceError::host("default_output_config"))?;
-        let (config, format, device_channels) =
-            resolve_config(&supported, &profile, "output", &device_name)?;
-
-        let queue: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let underruns = Arc::new(AtomicU64::new(0));
-        let shutdown = Arc::new(AtomicU64::new(0));
-
-        let thread_queue = Arc::clone(&queue);
-        let thread_underruns = Arc::clone(&underruns);
-        let thread_shutdown = Arc::clone(&shutdown);
-        let target_channels = usize::from(profile.channels);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), AudioDeviceError>>();
-
-        let handle = std::thread::Builder::new()
-            .name("skybridge-audio-playback".to_string())
-            .spawn(move || {
-                let fill = move |wanted_samples: usize| -> Vec<i16> {
-                    let frames = wanted_samples / device_channels.max(1);
-                    let source_wanted = frames * target_channels;
-                    // try_lock keeps the realtime callback lock-free: a
-                    // contended queue plays silence rather than stalling.
-                    let mut taken = Vec::with_capacity(source_wanted);
-                    if let Some(mut queue) = thread_queue.try_lock() {
-                        for _ in 0..source_wanted {
-                            match queue.pop_front() {
-                                Some(sample) => taken.push(sample),
-                                None => break,
-                            }
-                        }
-                    }
-                    if taken.len() < source_wanted {
-                        thread_underruns.fetch_add(1, Ordering::Relaxed);
-                        taken.resize(source_wanted, 0);
-                    }
-                    remap_channels(&taken, target_channels, device_channels)
-                };
-
-                let error_callback = |error: cpal::Error| {
-                    tracing::warn!(%error, "audio playback stream error");
-                };
-
-                let stream = match format {
-                    SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
-                        config,
-                        move |data: &mut [f32], _| {
-                            let samples = fill(data.len());
-                            for (slot, sample) in data.iter_mut().zip(samples) {
-                                *slot = f32::from(sample) / f32::from(i16::MAX);
-                            }
-                        },
-                        error_callback,
-                        None,
-                    ),
-                    _ => device.build_output_stream::<i16, _, _>(
-                        config,
-                        move |data: &mut [i16], _| {
-                            let samples = fill(data.len());
-                            for (slot, sample) in data.iter_mut().zip(samples) {
-                                *slot = sample;
-                            }
-                        },
-                        error_callback,
-                        None,
-                    ),
-                };
-
-                let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(AudioDeviceError::Host {
-                            operation: "build_output_stream",
-                            message: error.to_string(),
-                        }));
-                        return;
-                    }
-                };
-                if let Err(error) = stream.play() {
-                    let _ = ready_tx.send(Err(AudioDeviceError::Host {
-                        operation: "play_output_stream",
-                        message: error.to_string(),
-                    }));
-                    return;
-                }
-                let _ = ready_tx.send(Ok(()));
-
-                while thread_shutdown.load(Ordering::Acquire) == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                drop(stream);
-            })
-            .map_err(|error| AudioDeviceError::Host {
-                operation: "spawn_playback_thread",
-                message: error.to_string(),
-            })?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                shutdown.store(1, Ordering::Release);
-                let _ = handle.join();
-                return Err(error);
-            }
-            Err(error) => {
-                return Err(AudioDeviceError::Host {
-                    operation: "playback_thread_start",
-                    message: error.to_string(),
-                });
-            }
+    /// Open the actual default output on an owned native thread, with a bounded
+    /// readiness wait. An absent or incompatible output is an explicit failure.
+    pub async fn open_default(profile: AudioProfile) -> Result<Self, AudioDeviceError> {
+        if profile.channels != 2 || profile.sample_rate != 48_000 {
+            return Err(playback_error("unsupported playback profile"));
         }
-
-        Ok(Self {
+        let queue = Arc::new(ArrayQueue::new(PLAYBACK_QUEUE_FRAMES));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let error = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicU64::new(0));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let thread_queue = queue.clone();
+        let thread_underruns = underruns.clone();
+        let thread_error = error.clone();
+        let thread_stop = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("skybridge-audio-playback".into())
+            .spawn(move || {
+                let result = playback_loop(
+                    profile,
+                    thread_queue,
+                    thread_underruns,
+                    thread_error.clone(),
+                    thread_stop,
+                    ready_tx,
+                );
+                if let Err(reason) = &result {
+                    *thread_error.lock() = Some(reason.clone());
+                }
+                result
+            })
+            .map_err(|error| playback_error(&format!("worker start failed: {error}")))?;
+        let mut stream = Self {
             queue,
-            device_name,
+            device_name: String::new(),
             underruns,
-            _thread: DeviceThread {
-                shutdown,
-                handle: Some(handle),
-            },
-        })
+            dropped_frames,
+            error,
+            stop,
+            worker: Some(worker),
+        };
+        let reason = match tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await {
+            Ok(Ok(name)) => {
+                stream.device_name = name;
+                return Ok(stream);
+            }
+            Ok(Err(_)) => stream
+                .error
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "playback worker ended before readiness".into()),
+            Err(_) => "playback device readiness timed out".into(),
+        };
+        match stream.close().await {
+            Ok(()) => Err(playback_error(&reason)),
+            Err(cleanup) => Err(playback_error(&format!(
+                "{reason}; cleanup failed: {cleanup}"
+            ))),
+        }
     }
 
-    /// Name of the device audio is being played to.
+    /// Name of the output that actually opened.
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
-
-    /// Callbacks that ran short of buffered audio.
+    /// Callbacks with insufficient buffered audio.
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
-
-    /// Samples currently queued for playback.
-    pub fn queued_samples(&self) -> usize {
-        self.queue.lock().len()
+    /// Whole stereo frames discarded because the bounded queue was full.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
+    /// Interleaved samples waiting for playback.
+    pub fn queued_samples(&self) -> usize {
+        self.queue.len() * 2
+    }
+    /// Surface native stream failures even while the network is idle.
+    pub fn check_health(&self) -> Result<(), AudioDeviceError> {
+        if let Some(error) = self.error.lock().as_ref() {
+            return Err(playback_error(error));
+        }
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return Err(playback_error("playback worker stopped"));
+        }
+        Ok(())
+    }
+    /// Queue complete stereo frames; malformed PCM is not partially applied.
+    pub fn submit(&self, pcm: &[i16]) -> Result<(), AudioDeviceError> {
+        self.check_health()?;
+        if !pcm.len().is_multiple_of(2) {
+            return Err(playback_error("unaligned stereo PCM"));
+        }
+        for frame in pcm.as_chunks::<2>().0 {
+            if self.queue.push([frame[0], frame[1]]).is_err() {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+    /// Stop and join; on timeout retain the native owner for an explicit retry.
+    pub async fn close(&mut self) -> Result<(), AudioDeviceError> {
+        self.stop.store(1, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(playback_error("cleanup timed out"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| playback_error("worker panicked"))?
+                .map_err(|error| playback_error(&error))?;
+        }
+        Ok(())
+    }
+}
 
-    /// Queues one decoded frame.
-    ///
-    /// The queue is bounded; when it overflows the oldest audio is discarded,
-    /// because playing stale audio late is worse than skipping it.
-    pub fn submit(&self, pcm16_interleaved: &[i16]) {
-        let mut queue = self.queue.lock();
-        queue.extend(pcm16_interleaved.iter().copied());
-        while queue.len() > PLAYBACK_QUEUE_SAMPLES {
-            queue.pop_front();
+impl Drop for AudioPlaybackStream {
+    fn drop(&mut self) {
+        self.stop.store(1, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            if worker.is_finished() {
+                match worker.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "playback owner dropped after native failure")
+                    }
+                    Err(_) => tracing::error!("playback worker panicked before drop"),
+                }
+            } else {
+                tracing::error!("playback owner dropped before explicit cleanup completed");
+            }
+        }
+    }
+}
+
+fn playback_error(message: &str) -> AudioDeviceError {
+    AudioDeviceError::Host {
+        operation: "playback",
+        message: message.into(),
+    }
+}
+
+fn playback_loop(
+    profile: AudioProfile,
+    queue: Arc<ArrayQueue<[i16; 2]>>,
+    underruns: Arc<AtomicU64>,
+    error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicU64>,
+    ready: tokio::sync::oneshot::Sender<String>,
+) -> Result<(), String> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or("no default audio output device")?;
+    let name = describe(&device, "unknown output");
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let (config, format, channels) =
+        resolve_config(&supported, &profile, "output", &name).map_err(|e| e.to_string())?;
+    if channels == 0 || channels > 32 {
+        return Err("unsupported output channel layout".into());
+    }
+    let callback_error = error.clone();
+    let error_callback = move |e: cpal::Error| {
+        *callback_error.lock() = Some(e.to_string());
+    };
+    let fill = move |mut output: PlaybackBuffer<'_>| {
+        let mut shortage = false;
+        for index in 0..output.len() / channels {
+            let frame = queue.pop().unwrap_or_else(|| {
+                shortage = true;
+                [0, 0]
+            });
+            for channel in 0..channels {
+                let sample = if channels == 1 {
+                    ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16
+                } else {
+                    frame[channel.min(1)]
+                };
+                output.set(index * channels + channel, sample);
+            }
+        }
+        if shortage {
+            underruns.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let stream = match format {
+        SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
+            config,
+            move |data, _| fill(PlaybackBuffer::Float(data)),
+            error_callback,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
+            config,
+            move |data, _| fill(PlaybackBuffer::Integer(data)),
+            error_callback,
+            None,
+        ),
+        _ => return Err("unsupported output sample format".into()),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    if ready.send(name).is_err() {
+        return Ok(());
+    }
+    let result = loop {
+        if let Some(reason) = error.lock().clone() {
+            break Err(reason);
+        }
+        if stop.load(Ordering::Acquire) != 0 {
+            break Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    drop(stream);
+    result
+}
+
+enum PlaybackBuffer<'a> {
+    Float(&'a mut [f32]),
+    Integer(&'a mut [i16]),
+}
+impl PlaybackBuffer<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Float(v) => v.len(),
+            Self::Integer(v) => v.len(),
+        }
+    }
+    fn set(&mut self, index: usize, sample: i16) {
+        match self {
+            Self::Float(v) => v[index] = f32::from(sample) / 32768.0,
+            Self::Integer(v) => v[index] = sample,
         }
     }
 }
 
 impl std::fmt::Debug for AudioPlaybackStream {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AudioPlaybackStream")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioPlaybackStream")
             .field("device_name", &self.device_name)
             .field("underruns", &self.underruns())
             .finish_non_exhaustive()

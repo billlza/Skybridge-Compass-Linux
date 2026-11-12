@@ -1367,8 +1367,16 @@ impl Default for DashboardPage {
 
 impl DashboardPage {
     pub fn set_cross_network_code(&self, code: &str) {
-        self.cross_network_code
-            .set_text(&format!("Connection code: {code}"));
+        if code.is_empty() {
+            self.cross_network_code
+                .set_text(utils::text("No active connection code"));
+            self.cross_network_peer.set_text("");
+            self.cross_network_status
+                .set_text(utils::text("Session ended"));
+        } else {
+            self.cross_network_code
+                .set_text(&format!("Connection code: {code}"));
+        }
     }
     pub fn set_cross_network_peer_hint(
         &self,
@@ -1396,6 +1404,12 @@ impl DashboardPage {
         F: Fn(String) + 'static,
     {
         *self.on_webrtc_join.borrow_mut() = Some(Rc::new(callback));
+    }
+    /// Invoke the same session owner as the dashboard's Host button.
+    pub fn trigger_webrtc_host(&self) {
+        if let Some(callback) = self.on_webrtc_host.borrow().as_ref() {
+            callback();
+        }
     }
     pub fn trigger_webrtc_join(&self, code: impl Into<String>) {
         if let Some(callback) = self.on_webrtc_join.borrow().as_ref() {

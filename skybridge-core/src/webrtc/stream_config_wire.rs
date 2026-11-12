@@ -191,6 +191,9 @@ pub struct StreamConfigurationWire {
     pub enable_apple_silicon_optimization: bool,
     /// Whether clipboard synchronisation is requested.
     pub clipboard_sync_enabled: bool,
+    /// Physical keyboard namespace requested by the viewer; absence keeps control unnegotiated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_code_namespace: Option<String>,
     /// Whether the sender should report damage regions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage_tracking_enabled: Option<bool>,
@@ -281,6 +284,54 @@ pub struct StreamConfigurationWire {
 }
 
 impl StreamConfigurationWire {
+    /// Build a transaction for the native viewer's implemented data-channel path.
+    pub fn viewer(frame_rate: u32, clipboard: bool, sent_at: f64) -> Self {
+        Self {
+            width: None,
+            height: None,
+            preferred_codec: Some("h264".into()),
+            supported_video_formats: vec!["h264".into(), "jpeg".into()],
+            quality_preset: Some("balanced".into()),
+            video_compression_level: None,
+            adaptive_resolution_enabled: Some(true),
+            target_frame_rate: frame_rate.clamp(1, 60) as i32,
+            key_frame_interval: 60,
+            low_latency_mode: true,
+            enable_hardware_acceleration: true,
+            enable_apple_silicon_optimization: false,
+            clipboard_sync_enabled: clipboard,
+            keyboard_code_namespace: Some(crate::remote::keyboard::KEYBOARD_NAMESPACE.into()),
+            damage_tracking_enabled: Some(false),
+            separate_cursor_channel_enabled: Some(false),
+            interaction_overlay_channel_enabled: Some(false),
+            refresh_strategy: Some("instant".into()),
+            jitter_buffer_frames: Some(1),
+            loss_recovery_mode: None,
+            screen_frame_transport: Some("webrtc".into()),
+            screen_data_channel_enabled: Some(true),
+            screen_channel_wire_format: Some(SCREEN_CHANNEL_WIRE_FORMAT_SBC2_CHUNKED_V1.into()),
+            native_video_track_ready: Some(false),
+            native_audio_track_enabled: Some(false),
+            audio_redirection_enabled: Some(false),
+            audio_transport: Some("disabled".into()),
+            audio_mode: None,
+            media_session_id: None,
+            media_audio_endpoint: None,
+            compatibility_audio_fallback_enabled: Some(false),
+            preferred_audio_encoding: Some("opus".into()),
+            audio_sample_rate: Some(48_000),
+            audio_channel_count: Some(2),
+            performance_validation_mode: None,
+            media_fallback_policy: Some("fail-fast".into()),
+            stream_refresh_token: None,
+            remote_control_security_identity: None,
+            frame_presentation_ack_version: None,
+            stream_configuration_transaction: Some(StreamConfigurationTransactionWire::new()),
+            capture_display_id: None,
+            sent_at,
+        }
+    }
+
     /// Whether this configuration asks the sender to stop streaming.
     pub fn is_stop_request(&self) -> bool {
         if normalized(self.screen_frame_transport.as_deref()).as_deref() == Some("stopped") {
@@ -338,6 +389,20 @@ impl StreamConfigurationWire {
     }
 }
 
+/// Optional host-issued input grant. Receipts can grant observation without input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteControlAccessWire {
+    /// Supported grant schema, currently one.
+    pub version: u32,
+    /// Monotonic nonzero grant revision.
+    pub revision: u64,
+    /// `controller` or `observer`.
+    pub role: String,
+    /// A controller has one exact UUID lease; observers have no lease.
+    pub lease: Option<Uuid>,
+}
+
 /// Acknowledgement returned for an accepted stream configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -357,9 +422,49 @@ pub struct StreamConfigurationAckWire {
     /// Frame-presentation acknowledgement version the responder accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_presentation_ack_version: Option<i32>,
+    /// Exact physical keyboard namespace admitted by the responder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_code_namespace: Option<String>,
+    /// Optional explicit input grant issued by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_access: Option<RemoteControlAccessWire>,
 }
 
 impl StreamConfigurationAckWire {
+    /// Validate the complete pending transaction before allowing any side effect.
+    /// The result grants canonical input only when the host explicitly confirms
+    /// that namespace and has not selected an observer-only grant.
+    pub fn validate_request(&self, config: &StreamConfigurationWire) -> Result<bool, &'static str> {
+        if !self.accepted_at.is_finite()
+            || config.stream_configuration_transaction != Some(self.transaction)
+            || config.stream_refresh_token != self.stream_refresh_token
+            || config.media_audio_endpoint.is_some() != self.audio_endpoint_present
+            || config.screen_frame_transport != self.screen_frame_transport
+            || self.keyboard_code_namespace.as_deref().is_some_and(|ns| {
+                ns != crate::remote::keyboard::KEYBOARD_NAMESPACE
+                    || config.keyboard_code_namespace.as_deref() != Some(ns)
+            })
+        {
+            return Err("stream acknowledgement does not match the pending request");
+        }
+        let controller = if let Some(access) = &self.control_access {
+            if access.version != 1
+                || access.revision == 0
+                || access.revision > i64::MAX as u64
+                || !matches!(access.role.as_str(), "controller" | "observer")
+                || (access.role == "controller") != access.lease.is_some()
+            {
+                return Err("invalid input grant in stream acknowledgement");
+            }
+            access.role == "controller"
+        } else {
+            true
+        };
+        Ok(controller
+            && self.keyboard_code_namespace.as_deref()
+                == Some(crate::remote::keyboard::KEYBOARD_NAMESPACE))
+    }
+
     /// Builds the acknowledgement for a configuration this peer accepted.
     pub fn accepting(
         configuration: &StreamConfigurationWire,
@@ -373,6 +478,8 @@ impl StreamConfigurationAckWire {
             audio_endpoint_present: configuration.media_audio_endpoint.is_some(),
             screen_frame_transport: configuration.screen_frame_transport.clone(),
             frame_presentation_ack_version: configuration.frame_presentation_ack_version,
+            keyboard_code_namespace: configuration.keyboard_code_namespace.clone(),
+            control_access: None,
         }
     }
 }
@@ -492,6 +599,10 @@ pub enum StreamConfigurationRejection {
     UnsupportedAudioTransport,
     /// Realtime audio was requested without the endpoint to send it to.
     MissingAudioEndpoint,
+    /// The requested keyboard code space has no local implementation.
+    UnsupportedKeyboardNamespace,
+    /// Requested Opus mode, rate or channel count is not a supported profile.
+    UnsupportedAudioFormat,
 }
 
 impl std::fmt::Display for StreamConfigurationRejection {
@@ -521,6 +632,10 @@ impl std::fmt::Display for StreamConfigurationRejection {
                     "realtime audio requested without a media endpoint"
                 )
             }
+            Self::UnsupportedKeyboardNamespace => {
+                write!(formatter, "unsupported physical keyboard namespace")
+            }
+            Self::UnsupportedAudioFormat => write!(formatter, "unsupported realtime audio profile"),
         }
     }
 }
@@ -546,7 +661,7 @@ pub enum AudioDecision {
 /// It owns the "last accepted transaction" that makes configuration ingest
 /// idempotent, so a retried configuration is acknowledged rather than applied
 /// twice, and a reused identifier carrying new settings is refused.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct StreamConfigurationNegotiator {
     last_accepted: Option<StreamConfigurationTransactionWire>,
     last_payload: Option<StreamConfigurationWire>,
@@ -565,6 +680,8 @@ impl StreamConfigurationNegotiator {
     }
 
     /// Ingests one configuration and returns what the session should do.
+    /// The runtime stages this on a clone and replaces its committed negotiator
+    /// only after resource setup and acknowledgement delivery both succeed.
     ///
     /// `accepted_at` is the local timestamp to stamp into the acknowledgement;
     /// it is a parameter rather than a clock read so the decision stays testable.
@@ -576,6 +693,15 @@ impl StreamConfigurationNegotiator {
         accepted_at: f64,
         audio_supported: bool,
     ) -> StreamConfigurationOutcome {
+        if configuration
+            .keyboard_code_namespace
+            .as_deref()
+            .is_some_and(|namespace| namespace != crate::remote::keyboard::KEYBOARD_NAMESPACE)
+        {
+            return StreamConfigurationOutcome::Rejected {
+                reason: StreamConfigurationRejection::UnsupportedKeyboardNamespace,
+            };
+        }
         if let Some(identity) = configuration.remote_control_security_identity.as_ref()
             && let Some(field) = identity.oversized_field()
         {
@@ -638,18 +764,33 @@ impl StreamConfigurationNegotiator {
 
     /// Resolves the audio the configuration asks for.
     ///
-    /// A configuration that asks only for the legacy chunked path is accepted
-    /// with audio disabled rather than refused: video is still useful, and the
-    /// peer is told exactly what it got through the acknowledgement.
+    /// Requested audio is either implemented exactly or explicitly refused.
     fn audio_decision(
         configuration: &StreamConfigurationWire,
         audio_supported: bool,
     ) -> Result<AudioDecision, StreamConfigurationRejection> {
-        if !configuration.requests_realtime_media_audio() {
+        if configuration.audio_redirection_enabled != Some(true) {
             return Ok(AudioDecision::Disabled);
         }
-        if !audio_supported {
+        if !configuration.requests_realtime_media_audio() || !audio_supported {
             return Err(StreamConfigurationRejection::UnsupportedAudioTransport);
+        }
+        if configuration
+            .audio_mode
+            .as_deref()
+            .is_some_and(|mode| AudioMode::from_wire_name(mode).is_none())
+            || configuration
+                .preferred_audio_encoding
+                .as_deref()
+                .is_some_and(|encoding| encoding != "opus")
+            || configuration
+                .audio_sample_rate
+                .is_some_and(|rate| rate != 48_000)
+            || configuration
+                .audio_channel_count
+                .is_some_and(|channels| channels != 2)
+        {
+            return Err(StreamConfigurationRejection::UnsupportedAudioFormat);
         }
         let endpoint = configuration
             .media_audio_endpoint
@@ -733,6 +874,33 @@ mod tests {
         StreamConfigurationTransactionWire {
             id: Uuid::parse_str(APPLE_TRANSACTION_ID).expect("uuid"),
         }
+    }
+
+    #[test]
+    fn viewer_receipt_cannot_enable_foreign_transactions_or_observer_input() {
+        let config = StreamConfigurationWire::viewer(30, true, 123.0);
+        let tx = config.stream_configuration_transaction.unwrap();
+        let mut ack = super::StreamConfigurationAckWire::accepting(&config, tx, 124.0);
+        assert_eq!(ack.validate_request(&config), Ok(true));
+        ack.control_access = Some(super::RemoteControlAccessWire {
+            version: 1,
+            revision: 1,
+            role: "observer".into(),
+            lease: None,
+        });
+        assert_eq!(ack.validate_request(&config), Ok(false));
+        ack.control_access.as_mut().unwrap().role = "controller".into();
+        assert!(ack.validate_request(&config).is_err());
+        ack.control_access.as_mut().unwrap().lease = Some(uuid::Uuid::new_v4());
+        assert_eq!(ack.validate_request(&config), Ok(true));
+        ack.transaction = super::StreamConfigurationTransactionWire::new();
+        assert!(ack.validate_request(&config).is_err());
+        ack.transaction = tx;
+        ack.audio_endpoint_present = true;
+        assert!(ack.validate_request(&config).is_err());
+        ack.audio_endpoint_present = false;
+        ack.keyboard_code_namespace = None;
+        assert_eq!(ack.validate_request(&config), Ok(false));
     }
 
     #[test]
@@ -1046,6 +1214,69 @@ mod tests {
     }
 
     #[test]
+    fn an_uncommitted_preparation_does_not_authorize_effects_or_duplicate_acknowledgements() {
+        let mut committed = super::StreamConfigurationNegotiator::new();
+        let mut config: StreamConfigurationWire =
+            serde_json::from_str(APPLE_FULL_CONFIGURATION).unwrap();
+        config.keyboard_code_namespace = Some(crate::remote::keyboard::KEYBOARD_NAMESPACE.into());
+        let mut staged = committed.clone();
+        let outcome = staged.ingest(config.clone(), 1_700_000_001.25, true);
+        let super::StreamConfigurationOutcome::Accepted {
+            acknowledgement, ..
+        } = outcome
+        else {
+            panic!("valid physical keyboard configuration must prepare");
+        };
+        assert_eq!(
+            acknowledgement.keyboard_code_namespace.as_deref(),
+            Some(crate::remote::keyboard::KEYBOARD_NAMESPACE)
+        );
+        assert!(
+            committed.current().is_none(),
+            "failed resource setup or ACK send must leave effects uncommitted"
+        );
+        assert!(matches!(
+            committed
+                .clone()
+                .ingest(config.clone(), 1_700_000_002.0, true),
+            super::StreamConfigurationOutcome::Accepted { .. }
+        ));
+        committed = staged;
+        assert!(matches!(
+            committed.ingest(config, 1_700_000_002.0, true),
+            super::StreamConfigurationOutcome::Duplicate { .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_keyboard_namespaces_and_audio_profiles_cannot_be_silently_accepted() {
+        let base: StreamConfigurationWire = serde_json::from_str(APPLE_FULL_CONFIGURATION).unwrap();
+        let mut keyboard = base.clone();
+        keyboard.keyboard_code_namespace = Some("native-linux-code".into());
+        assert!(matches!(
+            super::StreamConfigurationNegotiator::new().ingest(keyboard, 0.0, true),
+            super::StreamConfigurationOutcome::Rejected {
+                reason: super::StreamConfigurationRejection::UnsupportedKeyboardNamespace
+            }
+        ));
+        for field in 0..4 {
+            let mut invalid = base.clone();
+            match field {
+                0 => invalid.audio_mode = Some("unknown-mode".into()),
+                1 => invalid.preferred_audio_encoding = Some("unknown-codec".into()),
+                2 => invalid.audio_sample_rate = Some(96_000),
+                _ => invalid.audio_channel_count = Some(8),
+            }
+            assert!(matches!(
+                super::StreamConfigurationNegotiator::new().ingest(invalid, 0.0, true),
+                super::StreamConfigurationOutcome::Rejected {
+                    reason: super::StreamConfigurationRejection::UnsupportedAudioFormat
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn the_negotiator_refuses_a_configuration_without_a_transaction() {
         let mut negotiator = super::StreamConfigurationNegotiator::new();
         let config: StreamConfigurationWire =
@@ -1095,17 +1326,20 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_only_audio_request_still_accepts_video_with_audio_off() {
+    fn a_legacy_only_audio_request_is_explicitly_refused() {
         let mut negotiator = super::StreamConfigurationNegotiator::new();
         let mut config: StreamConfigurationWire =
             serde_json::from_str(APPLE_FULL_CONFIGURATION).expect("decode");
         config.audio_transport = Some("legacy-chunk-v1".to_string());
 
         match negotiator.ingest(config, 0.0, true) {
-            super::StreamConfigurationOutcome::Accepted { audio, .. } => {
-                assert_eq!(audio, super::AudioDecision::Disabled);
+            super::StreamConfigurationOutcome::Rejected { reason } => {
+                assert_eq!(
+                    reason,
+                    super::StreamConfigurationRejection::UnsupportedAudioTransport
+                );
             }
-            other => panic!("expected acceptance, got {other:?}"),
+            other => panic!("expected explicit audio rejection, got {other:?}"),
         }
     }
 

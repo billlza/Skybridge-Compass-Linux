@@ -18,7 +18,11 @@ use tracing_subscriber::FmtSubscriber;
 mod account_avatar;
 mod decoder_worker;
 #[cfg(feature = "webrtc")]
+mod outbound_transfer;
+#[cfg(feature = "webrtc")]
 mod remote_json_video;
+#[cfg(feature = "webrtc")]
+mod remote_session;
 
 #[cfg(feature = "webrtc")]
 use skybridge_core::p2p::local_ubuntu_version_id;
@@ -75,7 +79,7 @@ use skybridge_core::p2p::{
 use skybridge_core::transfer::IncomingTransferSource;
 
 #[cfg(feature = "webrtc")]
-use skybridge_core::remote::{MouseButton, MouseEvent, UnifiedInputHandler};
+use skybridge_core::remote::UnifiedInputHandler;
 
 #[cfg(feature = "webrtc")]
 use remote_json_video::RemoteJsonVideoWorker;
@@ -90,12 +94,14 @@ use skybridge_ui::{
 #[cfg(feature = "webrtc")]
 use skybridge_core::webrtc::{
     CrossNetworkEvent, CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, IceConfig,
-    KeyboardEventWire, MouseEventTypeWire, MouseEventWire, ProtocolIdentityBinding,
-    RemoteMessageTypeWire, SignalingControlClient, SignalingControlError, SignalingUserAuthContext,
-    SignalingVersionInfo, TurnCredentialResponse, WebRtcCrossNetworkManager,
-    WebRtcSignalingClientConfig, WebRtcStartParams, preferred_turn_uri_with_override,
-    should_initiate_pqc_rekey, signaling_websocket_url,
+    KeyboardEventWire, MouseEventWire, ProtocolIdentityBinding, RemoteMessageTypeWire,
+    SignalingControlClient, SignalingControlError, SignalingUserAuthContext, SignalingVersionInfo,
+    TurnCredentialResponse, WebRtcCrossNetworkManager, WebRtcSignalingClientConfig,
+    WebRtcStartParams, preferred_turn_uri_with_override, should_initiate_pqc_rekey,
+    signaling_websocket_url,
 };
+#[cfg(feature = "webrtc")]
+use std::time::Duration;
 #[cfg(feature = "webrtc")]
 use url::Url;
 
@@ -919,8 +925,12 @@ enum DashboardUiEvent {
         enabled: bool,
     },
     ConnectionStatus(ConnectionUpdate),
+    #[cfg(feature = "webrtc")]
     CrossNetworkCode {
+        owner: String,
         code: String,
+        opened_at: tokio::time::Instant,
+        active: bool,
     },
     #[cfg(feature = "webrtc")]
     CrossNetworkPeerHint {
@@ -938,6 +948,7 @@ enum DashboardUiEvent {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DashboardEventKey {
     DiscoveryState,
+    #[cfg(feature = "webrtc")]
     CrossNetworkCode(String),
     #[cfg(feature = "webrtc")]
     CrossNetworkPeerHint(String),
@@ -956,7 +967,10 @@ impl DashboardEventKey {
                     .clone()
                     .unwrap_or_else(|| "application".to_string()),
             ),
-            DashboardUiEvent::CrossNetworkCode { code } => Self::CrossNetworkCode(code.clone()),
+            #[cfg(feature = "webrtc")]
+            DashboardUiEvent::CrossNetworkCode { owner, .. } => {
+                Self::CrossNetworkCode(owner.clone())
+            }
             #[cfg(feature = "webrtc")]
             DashboardUiEvent::CrossNetworkPeerHint { code, .. } => {
                 Self::CrossNetworkPeerHint(code.clone())
@@ -1081,13 +1095,23 @@ impl DashboardUiSender {
 }
 
 fn dashboard_event_is_terminal(event: &DashboardUiEvent) -> bool {
-    matches!(
+    if matches!(
         event,
         DashboardUiEvent::ConnectionStatus(ConnectionUpdate {
             phase: ConnectionPhase::Failed,
             ..
         })
-    )
+    ) {
+        return true;
+    }
+    #[cfg(feature = "webrtc")]
+    if matches!(
+        event,
+        DashboardUiEvent::CrossNetworkCode { active: false, .. }
+    ) {
+        return true;
+    }
+    false
 }
 
 fn dashboard_event_is_evictable_progress(event: &DashboardUiEvent) -> bool {
@@ -1097,7 +1121,89 @@ fn dashboard_event_is_evictable_progress(event: &DashboardUiEvent) -> bool {
         #[cfg(feature = "webrtc")]
         DashboardUiEvent::CrossNetworkPeerHint { .. }
         | DashboardUiEvent::CrossNetworkRoomStatus { .. } => true,
-        DashboardUiEvent::CrossNetworkCode { .. } => true,
+        #[cfg(feature = "webrtc")]
+        DashboardUiEvent::CrossNetworkCode { active, .. } => *active,
+    }
+}
+
+#[cfg(feature = "webrtc")]
+#[derive(Default)]
+struct ConnectionCodeDisplay {
+    newest: Option<tokio::time::Instant>,
+    owner: Option<String>,
+    code: Option<String>,
+}
+
+#[cfg(feature = "webrtc")]
+impl ConnectionCodeDisplay {
+    fn update(
+        &mut self,
+        owner: String,
+        code: String,
+        opened_at: tokio::time::Instant,
+        active: bool,
+    ) -> bool {
+        if active {
+            if self.newest.is_some_and(|newest| opened_at < newest) {
+                return false;
+            }
+            self.newest = Some(opened_at);
+            self.owner = Some(owner);
+            self.code = Some(code);
+            true
+        } else if self.owner.as_deref() == Some(owner.as_str()) {
+            self.owner = None;
+            self.code = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(feature = "webrtc")]
+struct ConnectionCodeDisplayOwner {
+    owner: String,
+    code: String,
+    opened_at: tokio::time::Instant,
+    dashboard: DashboardUiSender,
+}
+
+#[cfg(feature = "webrtc")]
+impl ConnectionCodeDisplayOwner {
+    fn publish(owner: String, code: String, dashboard: DashboardUiSender) -> Result<Self, String> {
+        let opened_at = tokio::time::Instant::now();
+        dashboard
+            .try_send(DashboardUiEvent::CrossNetworkCode {
+                owner: owner.clone(),
+                code: code.clone(),
+                opened_at,
+                active: true,
+            })
+            .map_err(|error| format!("connection-code display rejected its owner: {error:?}"))?;
+        Ok(Self {
+            owner,
+            code,
+            opened_at,
+            dashboard,
+        })
+    }
+}
+
+#[cfg(feature = "webrtc")]
+impl Drop for ConnectionCodeDisplayOwner {
+    fn drop(&mut self) {
+        if let Err(error) = self.dashboard.try_send(DashboardUiEvent::CrossNetworkCode {
+            owner: self.owner.clone(),
+            code: self.code.clone(),
+            opened_at: self.opened_at,
+            active: false,
+        }) {
+            tracing::warn!(
+                ?error,
+                "connection-code owner ended but its display could not be cleared"
+            );
+        }
     }
 }
 
@@ -1987,6 +2093,7 @@ enum RemoteFrameOwner {
     #[cfg(feature = "webrtc")]
     WebRtc {
         closed: std::sync::Weak<AtomicBool>,
+        stream_closed: std::sync::Weak<AtomicBool>,
         approval: std::sync::Weak<tokio::sync::Mutex<SessionPermissionApproval>>,
         confirmation_required_at_admission: bool,
         terminal: tokio::sync::watch::Receiver<Option<String>>,
@@ -2018,6 +2125,7 @@ impl RemoteFrameOwner {
             #[cfg(feature = "webrtc")]
             Self::WebRtc {
                 closed,
+                stream_closed,
                 approval,
                 confirmation_required_at_admission,
                 terminal,
@@ -2028,7 +2136,11 @@ impl RemoteFrameOwner {
                 let Some(closed) = closed.upgrade() else {
                     return Ok(false);
                 };
-                if closed.load(Ordering::Acquire) {
+                if closed.load(Ordering::Acquire)
+                    || stream_closed
+                        .upgrade()
+                        .is_none_or(|stream| stream.load(Ordering::Acquire))
+                {
                     return Ok(false);
                 }
                 if settings.remote_desktop.require_confirmation
@@ -2057,6 +2169,7 @@ struct RemotePreviewWindow {
     picture: gtk::Picture,
     label: gtk::Label,
     connection_id: String,
+    owner: RemoteFrameOwner,
 }
 
 #[derive(Clone)]
@@ -2430,7 +2543,62 @@ where
 #[cfg(feature = "webrtc")]
 enum WebRtcRouterEvent {
     AppPayload(skybridge_core::webrtc::AppSecurePacketType, Vec<u8>),
+    TransportReady(tokio::time::Instant),
     HandshakeEstablished,
+}
+
+#[cfg(feature = "webrtc")]
+struct WebRtcNegotiationBudget {
+    deadline: tokio::time::Instant,
+    transport_ready: bool,
+}
+
+#[cfg(feature = "webrtc")]
+impl WebRtcNegotiationBudget {
+    fn from_lease(
+        requested_at: tokio::time::Instant,
+        expires_in: i32,
+        local_wait_limit: Duration,
+    ) -> Result<Self, String> {
+        let seconds = u64::try_from(expires_in)
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .ok_or_else(|| "WebRTC connection lease has no remaining lifetime".to_string())?;
+        let lifetime = Duration::from_secs(seconds).min(local_wait_limit);
+        if lifetime.is_zero() {
+            return Err("WebRTC transport wait budget must be positive".to_string());
+        }
+        Ok(Self {
+            deadline: requested_at + lifetime,
+            transport_ready: false,
+        })
+    }
+
+    fn start_handshake(&mut self, ready_at: tokio::time::Instant) -> Result<(), String> {
+        if self.transport_ready {
+            return Err("duplicate WebRTC transport-ready event".to_string());
+        }
+        if ready_at >= self.deadline {
+            return Err(
+                "WebRTC transport became ready after the connection lease expired".to_string(),
+            );
+        }
+        self.transport_ready = true;
+        self.deadline = ready_at + WEBRTC_HANDSHAKE_GRACE;
+        Ok(())
+    }
+
+    fn expired(&self, now: tokio::time::Instant) -> bool {
+        now >= self.deadline
+    }
+
+    fn failure_message(&self) -> &'static str {
+        if self.transport_ready {
+            "WebRTC protocol handshake exceeded the 30 second grace period"
+        } else {
+            "WebRTC peer transport did not become ready within the connection lease"
+        }
+    }
 }
 
 #[cfg(feature = "webrtc")]
@@ -2622,6 +2790,15 @@ impl WebRtcEventAdapter {
 
         match event {
             CrossNetworkEvent::TransportReady { .. } => {
+                submit_webrtc_router_event(
+                    &self.router_tx,
+                    &self.router_terminal_tx,
+                    WebRtcRouterEvent::TransportReady(tokio::time::Instant::now()),
+                );
+                if self.router_terminal_tx.borrow().is_some() {
+                    *terminal = true;
+                    return;
+                }
                 self.submit_dashboard(
                     DashboardUiEvent::CrossNetworkRoomStatus {
                         code: self.display_code.clone(),
@@ -2849,6 +3026,7 @@ fn build_pairing_identity_exchange(
     kem_public_keys: Vec<KemPublicKeyInfo>,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys,
         device_name: None,
@@ -3590,84 +3768,6 @@ async fn exact_trusted_webrtc_peer(
         return Ok(peer);
     }
     Err("trust authority changed repeatedly during capability validation".to_string())
-}
-
-#[cfg(feature = "webrtc")]
-async fn remote_control_is_approved(
-    handle: &Arc<skybridge_core::webrtc::WebRtcCrossNetworkHandle>,
-    state: &WebRtcSessionState,
-) -> Result<bool, String> {
-    if state.closed.load(Ordering::Acquire) {
-        return Ok(false);
-    }
-    let mut approval = state.remote_approval.lock().await;
-    match *approval {
-        SessionPermissionApproval::Approved => Ok(true),
-        SessionPermissionApproval::Denied | SessionPermissionApproval::Pending => Ok(false),
-        SessionPermissionApproval::Unknown => {
-            *approval = SessionPermissionApproval::Pending;
-            drop(approval);
-            let peer_identity = exact_trusted_webrtc_peer(handle, state).await?;
-            let ui_tx = state.ui_tx.clone();
-            let approval_state = Arc::clone(&state.remote_approval);
-            let closed = Arc::clone(&state.closed);
-            let mut shutdown = state.shutdown.subscribe();
-            let runtime_settings = state.runtime_settings.clone();
-            let prompt_id = new_local_prompt_id();
-            let prompt_id_for_dismissal = prompt_id.clone();
-            let sender_device_id = peer_identity.device_id;
-            let spawn_result = spawn_webrtc_session_task(state, async move {
-                if closed.load(Ordering::Acquire) {
-                    *approval_state.lock().await = SessionPermissionApproval::Denied;
-                    return;
-                }
-                let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-                if ui_tx
-                    .try_send(UiEvent::RemoteControlPrompt {
-                        prompt_id,
-                        sender_device_id: Some(sender_device_id),
-                        sender_device_name: None,
-                        decision_tx: tx,
-                    })
-                    .is_err()
-                {
-                    *approval_state.lock().await = SessionPermissionApproval::Denied;
-                    return;
-                }
-                let allow = await_local_binary_approval(
-                    rx,
-                    Some(&mut shutdown),
-                    &runtime_settings,
-                    tokio::time::Instant::now() + INBOUND_APPROVAL_DEADLINE,
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::error!(%error, "remote-control approval was invalidated");
-                    false
-                });
-                let _ = ui_tx.try_send(UiEvent::RemoteControlDismissed {
-                    prompt_id: prompt_id_for_dismissal,
-                });
-                let mut approval = approval_state.lock().await;
-                *approval = if allow
-                    && !closed.load(Ordering::Acquire)
-                    && runtime_settings.require_current().is_ok()
-                {
-                    SessionPermissionApproval::Approved
-                } else {
-                    SessionPermissionApproval::Denied
-                };
-            })
-            .await;
-            if let Err(reason) = spawn_result {
-                *state.remote_approval.lock().await = SessionPermissionApproval::Denied;
-                return Err(format!(
-                    "failed to start WebRTC remote-control approval task: {reason}"
-                ));
-            }
-            Ok(false)
-        }
-    }
 }
 
 #[cfg(feature = "webrtc")]
@@ -4767,10 +4867,9 @@ async fn handle_webrtc_file_transfer_message(
             }
         }
         ValidatedWebRtcFileOperation::Response { op } => {
-            tracing::debug!(
-                operation = ?op,
-                "ignoring file-transfer response because Ubuntu outbound WebRTC transfer is not enabled"
-            );
+            return Err(format!(
+                "file response has no active outbound owner: {op:?}"
+            ));
         }
     }
     Ok(())
@@ -4815,7 +4914,8 @@ struct WebRtcPayloadContext<'a> {
     remote_video_state: &'a mut Option<RemoteJsonVideoWorker>,
     liveness_deadline: tokio::time::Instant,
     services_shutdown: &'a mut tokio::sync::watch::Receiver<bool>,
-    input: &'a mut Option<UnifiedInputHandler>,
+    outbound: &'a outbound_transfer::SessionFiles,
+    remote: &'a mut remote_session::SessionRemote,
 }
 
 #[cfg(feature = "webrtc")]
@@ -4835,7 +4935,8 @@ async fn handle_webrtc_app_payload(
         remote_video_state,
         liveness_deadline,
         services_shutdown,
-        input,
+        outbound,
+        remote,
     } = context;
     if state.closed.load(Ordering::Acquire) {
         return Err("WebRTC session is already closed".to_string());
@@ -4935,6 +5036,13 @@ async fn handle_webrtc_app_payload(
                     }
                 }
             }
+            AppMessage::AuthenticatedRouteBinding(payload) => {
+                let kind = handle
+                    .validate_authenticated_route_binding(&payload)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                info!(?kind, "Authenticated peer endpoint advertisement verified");
+            }
             AppMessage::Heartbeat(heartbeat) => {
                 if let Some(claimed_device_id) = heartbeat.device_id.as_deref() {
                     let peer = handle.peer_identity().await.ok_or_else(|| {
@@ -4954,10 +5062,19 @@ async fn handle_webrtc_app_payload(
                 )?;
             }
             AppMessage::Pong(pong) => return Ok(WebRtcPayloadOutcome::Pong(pong.id)),
-            AppMessage::Clipboard(_) => {
-                return Err(
-                    "authenticated WebRTC clipboard sync is not supported on Ubuntu".to_string(),
-                );
+            AppMessage::Clipboard(payload) => {
+                exact_trusted_webrtc_peer(handle, state).await?;
+                let data = skybridge_core::webrtc::decode_clipboard_base64(&payload.data_base64)?;
+                remote
+                    .receive_clipboard(
+                        skybridge_core::webrtc::RemoteClipboardWire {
+                            mime_type: payload.mime_type,
+                            data,
+                            sent_at: payload.sent_at.to_unix_seconds(),
+                        },
+                        state,
+                    )
+                    .await?;
             }
             AppMessage::KemRefreshRequest(_)
             | AppMessage::SignedKemRefresh(_)
@@ -4973,12 +5090,26 @@ async fn handle_webrtc_app_payload(
 
     // 1) Cross-network file transfer (macOS/iOS JSON wire)
     if let skybridge_core::webrtc::DecodedApplicationPayload::FileTransfer(message) = decoded {
+        if matches!(
+            message.op,
+            CrossNetworkFileTransferOp::MetadataAck
+                | CrossNetworkFileTransferOp::ChunkAck
+                | CrossNetworkFileTransferOp::CompleteAck
+                | CrossNetworkFileTransferOp::Error
+                | CrossNetworkFileTransferOp::Cancel
+        ) && outbound.deliver(&message)?
+        {
+            return Ok(WebRtcPayloadOutcome::Activity);
+        }
         handle_webrtc_file_transfer_message(handle, settings, state, message, payload.len())
             .await?;
         return Ok(WebRtcPayloadOutcome::Activity);
     }
 
     if let skybridge_core::webrtc::DecodedApplicationPayload::Screen(screen) = decoded {
+        if !remote.can_present() {
+            return Ok(WebRtcPayloadOutcome::Activity);
+        }
         if !settings
             .device
             .capabilities
@@ -5028,6 +5159,7 @@ async fn handle_webrtc_app_payload(
                     bgra: frame.bgra,
                     owner: RemoteFrameOwner::WebRtc {
                         closed: Arc::downgrade(&state.closed),
+                        stream_closed: remote.presentation_owner(),
                         approval: Arc::downgrade(&state.remote_view_approval),
                         confirmation_required_at_admission: settings
                             .remote_desktop
@@ -5060,99 +5192,41 @@ async fn handle_webrtc_app_payload(
                 );
             }
             RemoteMessageTypeWire::MouseEvent => {
-                if !settings.remote_desktop.allow_control {
-                    report_remote_control_failure(session_id, state, "remote control is disabled");
-                    return Err("remote control is disabled".to_string());
-                }
                 exact_trusted_webrtc_peer(handle, state).await?;
-                if settings.remote_desktop.require_confirmation
-                    && !remote_control_is_approved(handle, state).await?
-                {
-                    return Ok(WebRtcPayloadOutcome::Activity);
-                }
-                let handler = match ensure_input_handler(input).await {
-                    Ok(handler) => handler,
-                    Err(error) => {
-                        *state.remote_approval.lock().await = SessionPermissionApproval::Denied;
-                        return Err(error);
-                    }
-                };
                 let event = serde_json::from_slice::<MouseEventWire>(&msg.payload)
-                    .map_err(|error| format!("invalid mouse event wire: {error}"))?;
-                if !event.x.is_finite()
-                    || !event.y.is_finite()
-                    || !event.timestamp.is_finite()
-                    || event.x < i32::MIN as f64
-                    || event.x > i32::MAX as f64
-                    || event.y < i32::MIN as f64
-                    || event.y > i32::MAX as f64
-                {
-                    *state.remote_approval.lock().await = SessionPermissionApproval::Denied;
-                    return Err("invalid mouse coordinates".to_string());
-                }
-                let x = event.x as i32;
-                let y = event.y as i32;
-                let send_result = match event.event_type {
-                    MouseEventTypeWire::MouseMoved => {
-                        handler.send_mouse(&MouseEvent::move_to(x, y)).await
-                    }
-                    MouseEventTypeWire::LeftMouseDown => {
-                        handler
-                            .send_mouse(&MouseEvent::button_down(MouseButton::Left, x, y))
-                            .await
-                    }
-                    MouseEventTypeWire::LeftMouseUp => {
-                        handler
-                            .send_mouse(&MouseEvent::button_up(MouseButton::Left, x, y))
-                            .await
-                    }
-                    MouseEventTypeWire::RightMouseDown => {
-                        handler
-                            .send_mouse(&MouseEvent::button_down(MouseButton::Right, x, y))
-                            .await
-                    }
-                    MouseEventTypeWire::RightMouseUp => {
-                        handler
-                            .send_mouse(&MouseEvent::button_up(MouseButton::Right, x, y))
-                            .await
-                    }
-                    MouseEventTypeWire::ScrollUp => {
-                        handler.send_mouse(&MouseEvent::scroll(0, -1, x, y)).await
-                    }
-                    MouseEventTypeWire::ScrollDown => {
-                        handler.send_mouse(&MouseEvent::scroll(0, 1, x, y)).await
-                    }
-                };
-                if let Err(error) = send_result {
-                    *state.remote_approval.lock().await = SessionPermissionApproval::Denied;
-                    return Err(format!("local mouse injection failed: {error}"));
+                    .map_err(|_| "invalid pointer event")?;
+                if let Err(reason) = remote.receive_mouse(event).await {
+                    report_remote_control_failure(session_id, state, &reason);
+                    return Err(reason);
                 }
             }
             RemoteMessageTypeWire::KeyboardEvent => {
-                if !settings.remote_desktop.allow_control {
-                    report_remote_control_failure(session_id, state, "remote control is disabled");
-                    return Err("remote control is disabled".to_string());
-                }
                 exact_trusted_webrtc_peer(handle, state).await?;
                 let event = serde_json::from_slice::<KeyboardEventWire>(&msg.payload)
-                    .map_err(|error| format!("invalid keyboard event wire: {error}"))?;
-                if event.key_code < 0 || !event.timestamp.is_finite() {
-                    return Err("invalid keyboard event".to_string());
+                    .map_err(|_| "invalid keyboard event")?;
+                if let Err(reason) = remote.receive_key(event).await {
+                    report_remote_control_failure(session_id, state, &reason);
+                    return Err(reason);
                 }
-                // Apple currently transmits a platform-local virtual key code without a
-                // modifier/layout namespace. Treating it as a Linux keysym produces incorrect
-                // input, so Ubuntu rejects keyboard control until a canonical wire is negotiated.
-                report_remote_control_failure(
-                    session_id,
-                    state,
-                    "keyboard wire lacks a negotiated Linux key mapping",
-                );
-                return Err("keyboard wire lacks a negotiated Linux key mapping".to_string());
             }
-            RemoteMessageTypeWire::Clipboard
-            | RemoteMessageTypeWire::StreamConfiguration
-            | RemoteMessageTypeWire::StreamConfigurationAck
-            | RemoteMessageTypeWire::DamageReport
+            RemoteMessageTypeWire::Clipboard => {
+                exact_trusted_webrtc_peer(handle, state).await?;
+                let payload = serde_json::from_slice(&msg.payload)
+                    .map_err(|_| "invalid clipboard payload")?;
+                remote.receive_clipboard(payload, state).await?;
+            }
+            RemoteMessageTypeWire::StreamConfigurationAck => {
+                exact_trusted_webrtc_peer(handle, state).await?;
+                let acknowledgement = serde_json::from_slice(&msg.payload)
+                    .map_err(|_| "invalid stream acknowledgement")?;
+                remote.accept_ack(acknowledgement)?;
+            }
+            RemoteMessageTypeWire::StreamConfiguration => {
+                let config = serde_json::from_slice(&msg.payload)
+                    .map_err(|_| "invalid stream configuration")?;
+                remote.receive_configuration(config, handle, state).await?;
+            }
+            RemoteMessageTypeWire::DamageReport
             | RemoteMessageTypeWire::CursorUpdate
             | RemoteMessageTypeWire::OverlayUpdate => {
                 return Err(format!(
@@ -5179,6 +5253,11 @@ struct WebRtcRouterContext<'a> {
     services_shutdown: tokio::sync::watch::Receiver<bool>,
     remote_frame_tx: &'a tokio::sync::mpsc::Sender<RemoteDesktopBgraFrame>,
     runtime_settings: RuntimeSettings,
+    negotiation_budget: WebRtcNegotiationBudget,
+    outbound_registry: Arc<outbound_transfer::Registry>,
+    remote_registry: Arc<remote_session::Registry>,
+    #[cfg(feature = "audio")]
+    media_access: remote_session::MediaAccess,
 }
 
 #[cfg(feature = "webrtc")]
@@ -5194,6 +5273,11 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
         mut services_shutdown,
         remote_frame_tx,
         runtime_settings,
+        mut negotiation_budget,
+        outbound_registry,
+        remote_registry,
+        #[cfg(feature = "audio")]
+        media_access,
     } = context;
     let (pairing_decision_tx, mut pairing_decision_rx) =
         tokio::sync::mpsc::channel::<WebRtcPairingDecision>(1);
@@ -5201,11 +5285,22 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     let mut cancellation_guard = WebRtcRouterCancellationGuard::new(&state);
     let remote_video_formats = supported_remote_video_formats();
     let mut remote_video_state = None;
-    let mut input: Option<UnifiedInputHandler> = None;
+    let outbound = Arc::new(outbound_transfer::SessionFiles::default());
+    let (file_commands, mut file_requests) =
+        tokio::sync::mpsc::channel::<outbound_transfer::Request>(4);
+    let mut outbound_registration = None;
+    let (mut remote, mut remote_commands) = remote_session::SessionRemote::new(
+        session_id,
+        state.closed.clone(),
+        remote_registry,
+        #[cfg(feature = "audio")]
+        media_access,
+    );
+    let mut remote_registration = None;
+    let mut remote_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    remote_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let started_at = tokio::time::Instant::now();
-    let mut handshake_deadline = Box::pin(tokio::time::sleep_until(
-        started_at + WEBRTC_HANDSHAKE_GRACE,
-    ));
+    let mut handshake_deadline = Box::pin(tokio::time::sleep_until(negotiation_budget.deadline));
     let mut heartbeat = tokio::time::interval_at(
         started_at + AUTHENTICATED_HEARTBEAT_INTERVAL,
         AUTHENTICATED_HEARTBEAT_INTERVAL,
@@ -5229,8 +5324,38 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
         if handle.is_closed() || state.closed.load(Ordering::Acquire) {
             break 'router None;
         }
+        if outbound_registration.is_none()
+            && handshake_established
+            && matches!(
+                *state.pairing_trust.lock().await,
+                PairingTrustStatus::Trusted
+            )
+        {
+            match exact_trusted_webrtc_peer(handle, &state).await {
+                Ok(peer) => {
+                    remote_registration = Some(remote.register());
+                    outbound_registration = Some(outbound_registry.register(
+                        session_id,
+                        peer.device_id,
+                        file_commands.clone(),
+                        &state.closed,
+                    ))
+                }
+                Err(error) => break 'router Some(error),
+            }
+        }
         tokio::select! {
             biased;
+            _ = remote_tick.tick() => {
+                if let Err(reason) = remote.tick(handle, &state).await { break 'router Some(reason); }
+            }
+            Some(command) = remote_commands.recv(), if remote_registration.is_some() => {
+                if let Err(reason) = remote.command(command, handle, &state).await {
+                    remote.entry.snapshot.lock().status = reason.clone();
+                    break 'router Some(reason);
+                }
+            }
+
             shutdown = services_shutdown.changed() => {
                 if shutdown.is_err() || *services_shutdown.borrow() {
                     break 'router None;
@@ -5258,9 +5383,9 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                 }
             }
             _ = &mut handshake_deadline, if !handshake_established => {
-                break 'router Some(
-                    "WebRTC protocol handshake exceeded the 30 second grace period".to_string(),
-                );
+                if negotiation_budget.expired(tokio::time::Instant::now()) {
+                    break 'router Some(negotiation_budget.failure_message().to_string());
+                }
             }
             _ = async {
                 match liveness.deadline() {
@@ -5368,8 +5493,25 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                     }
                 }
             }
+            request = file_requests.recv(), if outbound_registration.is_some() => {
+                let Some(request) = request else { break 'router Some("file command owner closed".into()); };
+                let outbound = outbound.clone();
+                let handle = handle.clone();
+                let owned_state = state.clone();
+                let engine = outbound_registry.engine.clone();
+                let local_device = identity.device_id().to_string();
+                if let Err(error) = spawn_webrtc_session_task(&state, async move {
+                    outbound.execute(request, handle, owned_state, engine, local_device).await;
+                }).await { break 'router Some(error); }
+            }
             event = router_rx.recv() => {
                 match event {
+                    Some(WebRtcRouterEvent::TransportReady(ready_at)) => {
+                        if let Err(reason) = negotiation_budget.start_handshake(ready_at) {
+                            break 'router Some(reason);
+                        }
+                        handshake_deadline.as_mut().reset(negotiation_budget.deadline);
+                    }
                     Some(WebRtcRouterEvent::HandshakeEstablished) => {
                         if handshake_established {
                             break 'router Some(
@@ -5436,7 +5578,8 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                                 remote_video_state: &mut remote_video_state,
                                 liveness_deadline,
                                 services_shutdown: &mut services_shutdown,
-                                input: &mut input,
+                                outbound: &outbound,
+                                remote: &mut remote,
                             },
                         )
                         .await;
@@ -5472,6 +5615,13 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     };
 
     let teardown_deadline = tokio::time::Instant::now() + WEBRTC_ROUTER_TEARDOWN_TIMEOUT;
+    // Revoke effects and wake owned operations before transport teardown can
+    // suspend. A pending file receipt must not outlive the session's authority.
+    state.closed.store(true, Ordering::Release);
+    state.shutdown.send_replace(true);
+    remote.revoke();
+    drop(remote_registration);
+    drop(outbound_registration);
     if let Some(decoder) = &mut remote_video_state {
         decoder.request_stop();
     }
@@ -5479,7 +5629,18 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
         Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => Err("WebRTC transport close exceeded the router teardown deadline".to_string()),
     };
-    let cleanup_result = cleanup_webrtc_session_state_until(&state, teardown_deadline).await;
+    let cleanup_result = {
+        let mut failures = FailureSummary::default();
+        if let Err(error) = cleanup_webrtc_session_state_until(&state, teardown_deadline).await {
+            failures.record(error);
+        }
+        match tokio::time::timeout_at(teardown_deadline, remote.close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.record(error),
+            Err(_) => failures.record("remote media cleanup exceeded the router deadline"),
+        }
+        failures.into_result("WebRTC owned-resource cleanup failed")
+    };
     let decoder_result = match remote_video_state {
         Some(decoder) => decoder.shutdown(teardown_deadline).await,
         None => Ok(()),
@@ -6283,6 +6444,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         }
     };
     let transfer_engine = Arc::new(FileTransferEngine::new());
+    #[cfg(feature = "webrtc")]
+    let outbound_registry = outbound_transfer::Registry::new(transfer_engine.clone());
+    #[cfg(feature = "webrtc")]
+    let remote_registry = {
+        let (registry, clipboard_ui) = remote_session::Registry::new();
+        glib::MainContext::default().spawn_local(clipboard_ui);
+        registry
+    };
     let transfer_keys = Arc::new(TransferKeyStore::new());
     p2p_manager.set_transfer_key_store(Arc::clone(&transfer_keys));
     p2p_manager.set_inbound_admission_controller(Arc::clone(&inbound_admission));
@@ -6471,6 +6640,10 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         &dashboard_page,
     );
     app.connect_shutdown(move |_| transfer_activity.stop());
+    #[cfg(feature = "webrtc")]
+    outbound_transfer::install_ui(outbound_registry.clone(), app, &window, &transfers_page);
+    #[cfg(feature = "webrtc")]
+    remote_session::install_ui(remote_registry.clone(), app, &remote_page);
 
     {
         let current_settings = runtime_settings.clone();
@@ -6587,6 +6760,41 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     }
     app.add_action(&show_account_devices);
 
+    let connection_status =
+        gio::SimpleAction::new_stateful("connection-status", None, &"Idle".to_variant());
+    connection_status.set_enabled(false);
+    app.add_action(&connection_status);
+    #[cfg(feature = "webrtc")]
+    let connection_code = {
+        let action = gio::SimpleAction::new_stateful("connection-code", None, &"".to_variant());
+        action.set_enabled(false);
+        app.add_action(&action);
+        action
+    };
+    #[cfg(feature = "webrtc")]
+    {
+        // Native actions and dashboard controls share the same bounded session
+        // supervisor, authentication checks and pairing approval flow.
+        let host = gio::SimpleAction::new("create-connection-code", None);
+        let dashboard = Rc::downgrade(&dashboard_page);
+        host.connect_activate(move |_, _| {
+            if let Some(dashboard) = dashboard.upgrade() {
+                dashboard.trigger_webrtc_host();
+            }
+        });
+        app.add_action(&host);
+        let join = gio::SimpleAction::new("join-connection-code", Some(glib::VariantTy::STRING));
+        let dashboard = Rc::downgrade(&dashboard_page);
+        join.connect_activate(move |_, parameter| {
+            if let (Some(dashboard), Some(code)) =
+                (dashboard.upgrade(), parameter.and_then(glib::Variant::str))
+            {
+                dashboard.trigger_webrtc_join(code);
+            }
+        });
+        app.add_action(&join);
+    }
+
     // Wire sidebar navigation
     for (id, button) in &sidebar.nav_buttons {
         let view_stack = view_stack.clone();
@@ -6611,6 +6819,43 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let (remote_frame_tx, mut remote_frame_rx) =
         tokio::sync::mpsc::channel::<RemoteDesktopBgraFrame>(2);
     let remote_window_state: Rc<RefCell<Option<RemotePreviewWindow>>> = Rc::new(RefCell::new(None));
+    #[cfg(feature = "webrtc")]
+    {
+        let page = Rc::downgrade(&remote_page);
+        remote_session::install_input(
+            &remote_page.preview_picture,
+            remote_registry.clone(),
+            Rc::new(move || page.upgrade().and_then(|page| page.preview_connection_id())),
+        );
+    }
+    {
+        let windows = remote_window_state.clone();
+        let page = remote_page.clone();
+        let settings = runtime_settings.clone();
+        let stopped = services_shutdown_rx.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            if service_shutdown_requested(&stopped) {
+                return glib::ControlFlow::Break;
+            }
+            if let Some(preview) = windows.borrow().as_ref() {
+                match settings
+                    .require_current()
+                    .and_then(|settings| preview.owner.can_present(&settings))
+                {
+                    Ok(true) => {}
+                    result => {
+                        if let Err(error) = result {
+                            tracing::error!(%error, "remote preview authority failed");
+                        }
+                        preview.picture.set_paintable(None::<&gdk::Texture>);
+                        preview.label.set_text("远程屏幕已停止");
+                        page.clear_preview(&preview.connection_id);
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     {
         let state = remote_window_state.clone();
         remote_page.open_preview.connect_clicked(move |_| {
@@ -6621,6 +6866,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     }
     {
         let remote_window_state = remote_window_state.clone();
+        #[cfg(feature = "webrtc")]
+        let remote_input_registry = remote_registry.clone();
         let remote_preview = remote_page.clone();
         let remote_sessions = dashboard_page.clone();
         let remote_settings = runtime_settings.clone();
@@ -6688,6 +6935,22 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         picture.set_vexpand(true);
                         picture.set_content_fit(gtk::ContentFit::Contain);
                         root.append(&picture);
+                        #[cfg(feature = "webrtc")]
+                        {
+                            let weak = Rc::downgrade(&remote_window_state);
+                            remote_session::install_input(
+                                &picture,
+                                remote_input_registry.clone(),
+                                Rc::new(move || {
+                                    weak.upgrade().and_then(|state| {
+                                        state
+                                            .borrow()
+                                            .as_ref()
+                                            .map(|preview| preview.connection_id.clone())
+                                    })
+                                }),
+                            );
+                        }
 
                         win.set_content(Some(&root));
                         win.present();
@@ -6697,9 +6960,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             picture,
                             label: meta_label,
                             connection_id: frame.connection_id.clone(),
+                            owner: frame.owner.clone(),
                         }
                     });
                     owned.connection_id = frame.connection_id.clone();
+                    owned.owner = frame.owner.clone();
                     (owned.picture.clone(), owned.label.clone())
                 };
 
@@ -7667,6 +7932,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let remote_sessions_ui = remote_page.clone();
     let remote_window_lifecycle = remote_window_state.clone();
     glib::MainContext::default().spawn_local(async move {
+        #[cfg(feature = "webrtc")]
+        let mut code_display = ConnectionCodeDisplay::default();
         while let Some(events) = dashboard_rx.recv().await {
             for event in events {
                 match event {
@@ -7675,6 +7942,10 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         discovery_state_ui.set_discovery_enabled(enabled);
                     }
                     DashboardUiEvent::ConnectionStatus(update) => {
+                        if update.connection_id.is_some() || update.phase == ConnectionPhase::Failed
+                        {
+                            connection_status.set_state(&update.message.to_variant());
+                        }
                         let terminal = update.phase == ConnectionPhase::Failed
                             || update.streaming.as_ref().is_some_and(|s| !s.active);
                         let id = update.connection_id.clone();
@@ -7691,8 +7962,18 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 .set_text(skybridge_ui::utils::text("Session ended"));
                         }
                     }
-                    DashboardUiEvent::CrossNetworkCode { code } => {
-                        dashboard_ui.set_cross_network_code(&code);
+                    #[cfg(feature = "webrtc")]
+                    DashboardUiEvent::CrossNetworkCode {
+                        owner,
+                        code,
+                        opened_at,
+                        active,
+                    } => {
+                        if code_display.update(owner, code, opened_at, active) {
+                            let code = code_display.code.as_deref().unwrap_or("");
+                            connection_code.set_state(&code.to_variant());
+                            dashboard_ui.set_cross_network_code(code);
+                        }
                     }
                     #[cfg(feature = "webrtc")]
                     DashboardUiEvent::CrossNetworkPeerHint {
@@ -7783,6 +8064,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let runtime_settings_webrtc_host = runtime_settings.clone();
         #[cfg(feature = "webrtc")]
         let signaling_version_webrtc_host = signaling_version_info.clone();
+        #[cfg(feature = "webrtc")]
+        let outbound_registry_host = outbound_registry.clone();
+        let remote_registry_host = remote_registry.clone();
 
         dashboard_page.set_on_webrtc_host(move || {
             let dashboard_tx = dashboard_tx_webrtc.clone();
@@ -7796,6 +8080,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 let services_shutdown = services_shutdown_webrtc_host.clone();
                 let runtime_settings = runtime_settings_webrtc_host.clone();
                 let signaling_version_info = signaling_version_webrtc_host.clone();
+                let outbound_registry = outbound_registry_host.clone();
+                let remote_registry = remote_registry_host.clone();
                 let dashboard_tx_failure = dashboard_tx.clone();
                 let task = WebRtcServiceTask {
                     key: "host".to_string(),
@@ -7870,6 +8156,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         }
                     };
 
+                    let registration_started_at = tokio::time::Instant::now();
                     let lease = match control
                         .register_connection_code(&binding, &identity, &settings.device.name, 600)
                         .await
@@ -7890,9 +8177,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         }
                     };
 
-                    let _ = dashboard_tx.try_send(DashboardUiEvent::CrossNetworkCode {
-                        code: lease.code.clone(),
-                    });
+                    let negotiation_budget = WebRtcNegotiationBudget::from_lease(
+                        registration_started_at,
+                        lease.expires_in,
+                        Duration::from_secs(600),
+                    )?;
 
                     let url = match signaling_websocket_url(
                         &settings.network.webrtc_signaling_url,
@@ -8055,6 +8344,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
                     let handle = Arc::new(handle);
 
+                    let _display_owner = ConnectionCodeDisplayOwner::publish(
+                        sid.clone(), lease.code.clone(), dashboard_tx.clone(),
+                    )?;
                     run_webrtc_session_router(WebRtcRouterContext {
                         session_id: &sid,
                         handle: &handle,
@@ -8066,6 +8358,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         services_shutdown,
                         remote_frame_tx: &remote_frame_tx,
                         runtime_settings,
+                        negotiation_budget,
+                        outbound_registry,
+                        remote_registry,
+                        #[cfg(feature = "audio")]
+                        media_access: remote_session::MediaAccess::new(Arc::new(control), sid.clone(), lease.initiator_token, skybridge_core::webrtc::MediaRelayRole::Initiator),
                     })
                     .await
                     }),
@@ -8117,6 +8414,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let runtime_settings_webrtc_join = runtime_settings.clone();
         #[cfg(feature = "webrtc")]
         let signaling_version_webrtc_join = signaling_version_info.clone();
+        #[cfg(feature = "webrtc")]
+        let outbound_registry_join = outbound_registry.clone();
+        let remote_registry_join = remote_registry.clone();
         dashboard_page.set_on_webrtc_join(move |raw_code| {
             let dashboard_tx = dashboard_tx_webrtc.clone();
 
@@ -8133,9 +8433,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 ));
                 return;
             };
-            let _ = dashboard_tx
-                .try_send(DashboardUiEvent::CrossNetworkCode { code: code.clone() });
-
             #[cfg(feature = "webrtc")]
             {
                 let identity = identity_webrtc.clone();
@@ -8145,6 +8442,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 let services_shutdown = services_shutdown_webrtc_join.clone();
                 let runtime_settings = runtime_settings_webrtc_join.clone();
                 let signaling_version_info = signaling_version_webrtc_join.clone();
+                let outbound_registry = outbound_registry_join.clone();
+                let remote_registry = remote_registry_join.clone();
                 let dashboard_tx_failure = dashboard_tx.clone();
                 let failure_code = code.clone();
                 let task =
@@ -8224,6 +8523,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 }
                             };
 
+                            let lookup_started_at = tokio::time::Instant::now();
                             let lookup = match control
                                 .lookup_connection_code(&code, &binding, &identity)
                                 .await
@@ -8245,6 +8545,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             };
                             let session_id = lookup.session_id.clone();
                             let current_path_remote_authority = lookup.remote_authority();
+                            let negotiation_budget = WebRtcNegotiationBudget::from_lease(
+                                lookup_started_at,
+                                lookup.expires_in,
+                                WEBRTC_HANDSHAKE_GRACE,
+                            )?;
 
                             let url = match signaling_websocket_url(
                                 &settings.network.webrtc_signaling_url,
@@ -8420,6 +8725,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
                             let handle = Arc::new(handle);
 
+                            let _display_owner = ConnectionCodeDisplayOwner::publish(
+                                session_id.clone(), code.clone(), dashboard_tx.clone(),
+                            )?;
                             run_webrtc_session_router(WebRtcRouterContext {
                                 session_id: &session_id,
                                 handle: &handle,
@@ -8431,6 +8739,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 services_shutdown,
                                 remote_frame_tx: &remote_frame_tx,
                                 runtime_settings,
+                                negotiation_budget,
+                        outbound_registry,
+                        remote_registry,
+                        #[cfg(feature = "audio")]
+                        media_access: remote_session::MediaAccess::new(Arc::new(control), session_id.clone(), lookup.responder_token, skybridge_core::webrtc::MediaRelayRole::Responder),
                             })
                             .await
                         }),
@@ -12380,6 +12693,44 @@ mod webrtc_security_tests {
     use super::*;
 
     #[test]
+    fn restarting_a_viewer_cannot_present_frames_queued_by_its_previous_stream() {
+        let mut settings = AppSettings::default();
+        if !settings
+            .device
+            .capabilities
+            .contains(&DeviceCapability::RemoteDesktopView)
+        {
+            settings
+                .device
+                .capabilities
+                .push(DeviceCapability::RemoteDesktopView);
+        }
+        let session_closed = Arc::new(AtomicBool::new(false));
+        let old_stream_closed = Arc::new(AtomicBool::new(false));
+        let new_stream_closed = Arc::new(AtomicBool::new(false));
+        let approval = Arc::new(tokio::sync::Mutex::new(SessionPermissionApproval::Approved));
+        let (_terminal_tx, terminal) = tokio::sync::watch::channel(None::<String>);
+        let owner = |stream: &Arc<AtomicBool>| RemoteFrameOwner::WebRtc {
+            closed: Arc::downgrade(&session_closed),
+            stream_closed: Arc::downgrade(stream),
+            approval: Arc::downgrade(&approval),
+            confirmation_required_at_admission: true,
+            terminal: terminal.clone(),
+        };
+        let queued_old_frame = owner(&old_stream_closed);
+        assert!(queued_old_frame.can_present(&settings).unwrap());
+        old_stream_closed.store(true, Ordering::Release);
+        let current_frame = owner(&new_stream_closed);
+        assert!(!session_closed.load(Ordering::Acquire));
+        assert!(current_frame.can_present(&settings).unwrap());
+        assert!(!queued_old_frame.can_present(&settings).unwrap());
+        drop(old_stream_closed);
+        assert!(!queued_old_frame.can_present(&settings).unwrap());
+        drop(new_stream_closed);
+        assert!(!current_frame.can_present(&settings).unwrap());
+    }
+
+    #[test]
     fn queued_frames_cannot_outlive_media_authority_or_policy() {
         let mut settings = AppSettings::default();
         if !settings
@@ -12411,6 +12762,7 @@ mod webrtc_security_tests {
         let approval = Arc::new(tokio::sync::Mutex::new(SessionPermissionApproval::Approved));
         let rtc = RemoteFrameOwner::WebRtc {
             closed: Arc::downgrade(&closed),
+            stream_closed: Arc::downgrade(&closed),
             approval: Arc::downgrade(&approval),
             confirmation_required_at_admission: true,
             terminal: terminal.clone(),
@@ -12429,6 +12781,7 @@ mod webrtc_security_tests {
         settings.remote_desktop.require_confirmation = true;
         let admitted_without_confirmation = RemoteFrameOwner::WebRtc {
             closed: Arc::downgrade(&closed),
+            stream_closed: Arc::downgrade(&closed),
             approval: Arc::downgrade(&approval),
             confirmation_required_at_admission: false,
             terminal: terminal.clone(),
@@ -12752,7 +13105,10 @@ mod webrtc_security_tests {
         assert!(
             sender
                 .try_send(DashboardUiEvent::CrossNetworkCode {
+                    owner: "bounded-code-owner".to_string(),
                     code: "bounded-non-connection-filler".to_string(),
+                    opened_at: tokio::time::Instant::now(),
+                    active: true,
                 })
                 .is_ok(),
             "a non-connection progress event should fill the bounded mailbox"
@@ -14254,6 +14610,7 @@ mod webrtc_security_tests {
 
     fn pairing_payload(device_id: &str) -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            protocol_identity_public_keys: None,
             device_id: device_id.to_string(),
             kem_public_keys: Vec::new(),
             device_name: None,
@@ -14779,6 +15136,82 @@ mod webrtc_security_tests {
         );
         assert!(ultrastream_codec_from_encoder(VideoCodec::Auto).is_err());
         assert!(ultrastream_codec_from_encoder(VideoCodec::Av1).is_err());
+    }
+
+    #[test]
+    fn an_old_code_owner_cannot_clear_or_restore_a_replacement() {
+        let now = tokio::time::Instant::now();
+        let mut view = ConnectionCodeDisplay::default();
+        assert!(view.update("old".into(), "OLD123".into(), now, true));
+        let later = now + Duration::from_secs(1);
+        assert!(view.update("new".into(), "NEW123".into(), later, true));
+        assert!(!view.update("old".into(), "OLD123".into(), now, false));
+        assert_eq!(view.code.as_deref(), Some("NEW123"));
+        assert!(view.update("new".into(), "NEW123".into(), later, false));
+        assert!(view.code.is_none());
+        assert!(!view.update("old".into(), "OLD123".into(), now, true));
+        assert!(view.code.is_none());
+    }
+
+    #[test]
+    fn dropping_a_code_owner_revokes_even_an_unrendered_code() {
+        let (sender, receiver) = dashboard_ui_channel();
+        let owner =
+            ConnectionCodeDisplayOwner::publish("session".into(), "ABC123".into(), sender).unwrap();
+        drop(owner);
+        let events = receiver.drain().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], DashboardUiEvent::CrossNetworkCode { owner, active: false, .. } if owner == "session")
+        );
+        assert!(dashboard_event_is_terminal(&events[0]));
+        assert!(!dashboard_event_is_evictable_progress(&events[0]));
+    }
+
+    #[test]
+    fn hosting_a_code_does_not_start_the_protocol_handshake_clock() {
+        let started = tokio::time::Instant::now();
+        let mut budget =
+            WebRtcNegotiationBudget::from_lease(started, 600, Duration::from_secs(600)).unwrap();
+        assert!(!budget.expired(started + Duration::from_secs(90)));
+        assert!(budget.failure_message().contains("peer transport"));
+        let ready = started + Duration::from_secs(90);
+        budget.start_handshake(ready).unwrap();
+        assert!(!budget.expired(ready + Duration::from_secs(29)));
+        assert!(budget.expired(ready + Duration::from_secs(30)));
+        assert!(budget.failure_message().contains("protocol handshake"));
+    }
+
+    #[test]
+    fn transport_readiness_never_extends_an_expired_or_started_budget() {
+        let started = tokio::time::Instant::now();
+        for seconds in [0, -1] {
+            assert!(
+                WebRtcNegotiationBudget::from_lease(started, seconds, Duration::from_secs(600))
+                    .is_err()
+            );
+        }
+        let mut expired =
+            WebRtcNegotiationBudget::from_lease(started, 10, Duration::from_secs(600)).unwrap();
+        assert!(
+            expired
+                .start_handshake(started + Duration::from_secs(10))
+                .is_err()
+        );
+        let mut budget =
+            WebRtcNegotiationBudget::from_lease(started, 86_400, Duration::from_secs(600)).unwrap();
+        assert!(budget.expired(started + Duration::from_secs(600)));
+        let ready = started + Duration::from_secs(10);
+        budget.start_handshake(ready).unwrap();
+        assert!(
+            budget
+                .start_handshake(ready + Duration::from_secs(20))
+                .is_err()
+        );
+        assert!(budget.expired(ready + Duration::from_secs(30)));
+        let join =
+            WebRtcNegotiationBudget::from_lease(started, 600, WEBRTC_HANDSHAKE_GRACE).unwrap();
+        assert!(join.expired(started + Duration::from_secs(30)));
     }
 
     #[test]

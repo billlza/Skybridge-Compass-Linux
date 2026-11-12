@@ -21,7 +21,9 @@ use zbus::{
 };
 
 use crate::crypto::aead::{AeadProvider, AesGcmProvider, EncryptedData};
-use crate::remote::input::{KeyEvent, KeyEventType, MouseButton, MouseEvent, MouseEventType};
+use crate::remote::input::{
+    KeyCode, KeyEvent, KeyEventType, MouseButton, MouseEvent, MouseEventType,
+};
 
 const PORTAL_STATE_FILENAME: &str = "portal_state.json.enc";
 const PORTAL_STATE_AAD: &[u8] = b"skybridge.portal-state.v1";
@@ -207,6 +209,14 @@ trait RemoteDesktop {
         session_handle: &ObjectPath<'_>,
         options: HashMap<&str, Variant<'_>>,
         keysym: i32,
+        state: u32,
+    ) -> zbus::Result<()>;
+
+    fn notify_keyboard_keycode(
+        &self,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
+        keycode: i32,
         state: u32,
     ) -> zbus::Result<()>;
 }
@@ -595,15 +605,34 @@ pub(crate) async fn send_keyboard_event(event: &KeyEvent) -> Result<(), PortalEr
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let session_path = ObjectPath::try_from(context.session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let options: HashMap<&str, Variant<'_>> = HashMap::new();
-    let state = match event.event_type {
-        KeyEventType::KeyDown | KeyEventType::KeyTyped => 1,
-        KeyEventType::KeyUp => 0,
+    let states: &[u32] = match event.event_type {
+        KeyEventType::KeyDown => &[1],
+        KeyEventType::KeyUp => &[0],
+        KeyEventType::KeyTyped => &[1, 0],
     };
-    proxy
-        .notify_keyboard_keysym(&session_path, options, event.keysym as i32, state)
-        .await
-        .map_err(|err| PortalError::Portal(err.to_string()))
+    for state in states {
+        match event.keycode {
+            KeyCode::Keysym(keysym) => {
+                let keysym = i32::try_from(keysym)
+                    .map_err(|_| PortalError::Portal("keysym exceeds portal range".into()))?;
+                proxy
+                    .notify_keyboard_keysym(&session_path, HashMap::new(), keysym, *state)
+                    .await
+            }
+            KeyCode::UsbHid(key) => {
+                proxy
+                    .notify_keyboard_keycode(
+                        &session_path,
+                        HashMap::new(),
+                        i32::from(key.evdev_code()),
+                        *state,
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| PortalError::Portal(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Closes the shared runtime portal session without discarding a failed owner.

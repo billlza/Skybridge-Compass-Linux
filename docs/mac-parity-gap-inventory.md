@@ -1,5 +1,9 @@
 # Ubuntu vs macOS/iOS Current Gap Inventory — 2026-08-11
 
+This is a historical source audit. The November implementation and its separate
+runtime qualification boundaries are recorded in `linux-validation.md`; the
+tables below must not be read as the current completion status.
+
 ## Evidence boundary
 
 - The Ubuntu source directory is not a Git checkout. Every statement below is bound to the live workspace and its final `Cargo.lock`, not to a commit.

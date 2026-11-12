@@ -322,6 +322,54 @@ impl FileTransferEngine {
         Ok(id)
     }
 
+    /// Register a source whose descriptor and metadata were prepared together.
+    pub async fn register_prepared_send(
+        &self,
+        id: String,
+        path: PathBuf,
+        metadata: FileMetadata,
+        remote_device_id: String,
+    ) -> Result<(), String> {
+        let mut transfers = self.transfers.write().await;
+        if transfers.contains_key(&id) {
+            return Err("outbound transfer ID is already registered".into());
+        }
+        let mut transfer = FileTransfer::new_send(id.clone(), path, metadata, remote_device_id);
+        transfer.progress.total_bytes = transfer.metadata.size;
+        transfer.state = TransferState::InProgress;
+        transfer.started_at = Some(Utc::now());
+        transfers.insert(id, transfer);
+        Ok(())
+    }
+
+    /// Project peer-confirmed progress. Reaching the byte count alone never marks
+    /// a cross-network transfer complete; its full-file receipt is separate.
+    pub async fn record_outbound_receipt(
+        &self,
+        id: &str,
+        bytes: u64,
+        complete: bool,
+    ) -> Result<(), String> {
+        let mut transfers = self.transfers.write().await;
+        let transfer = transfers
+            .get_mut(id)
+            .ok_or("outbound transfer is not registered")?;
+        if transfer.direction != TransferDirection::Send
+            || transfer.state != TransferState::InProgress
+            || bytes < transfer.progress.bytes_transferred
+            || bytes > transfer.metadata.size
+            || (complete && bytes != transfer.metadata.size)
+        {
+            return Err("outbound receipt does not match the active transfer".into());
+        }
+        transfer.progress.bytes_transferred = bytes;
+        if complete {
+            transfer.state = TransferState::Completed;
+            transfer.completed_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+
     /// Accept an incoming file transfer
     pub async fn accept_receive(
         &self,

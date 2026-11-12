@@ -176,9 +176,146 @@ impl CrossNetworkFileTransferMessage {
     }
 }
 
+/// The exact peer receipt needed before an outbound transaction can advance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileResponseExpectation {
+    /// The receiver accepted the selected file metadata.
+    Metadata,
+    /// The receiver committed an exact chunk and cumulative byte count.
+    Chunk {
+        /// Zero-based chunk index.
+        index: i32,
+        /// Cumulative bytes through this chunk.
+        received_bytes: i64,
+    },
+    /// The receiver committed the complete file and verified its digest.
+    Complete {
+        /// Exact file size.
+        size: i64,
+        /// Digest of the selected source contents.
+        sha256: [u8; 32],
+    },
+}
+
+impl FileResponseExpectation {
+    /// Validate all response fields before reporting progress or completion.
+    /// Remote error text is not included in the returned diagnostic.
+    pub fn validate(
+        &self,
+        transfer_id: &str,
+        message: &CrossNetworkFileTransferMessage,
+    ) -> Result<(), &'static str> {
+        if message.version != 1 || message.transfer_id != transfer_id {
+            return Err("file receipt belongs to a different transaction or wire version");
+        }
+        if message.sender_device_id.is_some()
+            || message.sender_device_name.is_some()
+            || message.file_name.is_some()
+            || message.file_size.is_some()
+            || message.chunk_size.is_some()
+            || message.total_chunks.is_some()
+            || message.mime_type.is_some()
+            || message.chunk_data.is_some()
+            || message.chunk_sha256.is_some()
+            || message.nonce.is_some()
+            || message.raw_size.is_some()
+            || message.encryption.is_some()
+            || message.merkle_root.is_some()
+            || message.merkle_root_signature.is_some()
+            || message.merkle_root_signature_alg.is_some()
+            || message.missing_chunks.is_some()
+            || message.batch_id.is_some()
+            || message.batch_index.is_some()
+            || message.batch_total.is_some()
+            || message.relative_path.is_some()
+        {
+            return Err("file receipt contains fields outside its operation");
+        }
+        if matches!(
+            message.op,
+            CrossNetworkFileTransferOp::Error | CrossNetworkFileTransferOp::Cancel
+        ) {
+            return Err("peer rejected or cancelled the file transfer");
+        }
+        if message.message.is_some() {
+            return Err("successful file receipt contains an error field");
+        }
+        let valid = match self {
+            Self::Metadata => {
+                message.op == CrossNetworkFileTransferOp::MetadataAck
+                    && message.chunk_index.is_none()
+                    && message.received_bytes.is_none()
+                    && message.file_sha256.is_none()
+            }
+            Self::Chunk {
+                index,
+                received_bytes,
+            } => {
+                *index >= 0
+                    && *received_bytes >= 0
+                    && message.op == CrossNetworkFileTransferOp::ChunkAck
+                    && message.chunk_index == Some(*index)
+                    && message.received_bytes == Some(*received_bytes)
+                    && message.file_sha256.is_none()
+            }
+            Self::Complete { size, sha256 } => {
+                *size >= 0
+                    && message.op == CrossNetworkFileTransferOp::CompleteAck
+                    && message.chunk_index.is_none()
+                    && message.received_bytes == Some(*size)
+                    && message.file_sha256.as_deref() == Some(sha256.as_slice())
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("file receipt does not confirm the exact pending operation")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_requires_exact_receipts_before_advancing_or_completing() {
+        let id = "file-receipt-test";
+        let mut ack =
+            CrossNetworkFileTransferMessage::new(CrossNetworkFileTransferOp::ChunkAck, id.into());
+        ack.chunk_index = Some(3);
+        ack.received_bytes = Some(4096);
+        let expected = FileResponseExpectation::Chunk {
+            index: 3,
+            received_bytes: 4096,
+        };
+        assert!(expected.validate(id, &ack).is_ok());
+        for index in [2, 4, -1] {
+            ack.chunk_index = Some(index);
+            assert!(expected.validate(id, &ack).is_err());
+        }
+        ack.chunk_index = Some(3);
+        ack.received_bytes = Some(4097);
+        assert!(expected.validate(id, &ack).is_err());
+        let expected = FileResponseExpectation::Complete {
+            size: 4096,
+            sha256: [7; 32],
+        };
+        assert!(expected.validate(id, &ack).is_err());
+        ack = CrossNetworkFileTransferMessage::new(
+            CrossNetworkFileTransferOp::CompleteAck,
+            id.into(),
+        );
+        ack.received_bytes = Some(4096);
+        ack.file_sha256 = Some(vec![7; 32]);
+        assert!(expected.validate(id, &ack).is_ok());
+        assert!(expected.validate("other-transfer", &ack).is_err());
+        ack.file_sha256 = Some(vec![8; 32]);
+        assert!(expected.validate(id, &ack).is_err());
+        ack.file_sha256 = Some(vec![7; 32]);
+        ack.file_name = Some("unexpected".into());
+        assert!(expected.validate(id, &ack).is_err());
+    }
 
     #[test]
     fn chunk_data_serializes_as_base64_string() {

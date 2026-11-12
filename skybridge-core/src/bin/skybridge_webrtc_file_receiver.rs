@@ -276,6 +276,9 @@ async fn main() -> Result<()> {
                     if let skybridge_core::webrtc::DecodedApplicationPayload::Control(app_msg) =
                         decoded
                     {
+                        if let AppMessage::AuthenticatedRouteBinding(payload) = &app_msg {
+                            handle.validate_authenticated_route_binding(payload).await?;
+                        }
                         if let AppMessage::PairingIdentityExchange(payload) = app_msg {
                             require_pairing_matches_authenticated_peer(handle.as_ref(), &payload)
                                 .await?;
@@ -757,6 +760,7 @@ async fn build_pairing_identity_exchange(
     device_name: &str,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys: handle.advertised_pqc_kem_public_keys().await,
         device_name: Some(device_name.to_string()),

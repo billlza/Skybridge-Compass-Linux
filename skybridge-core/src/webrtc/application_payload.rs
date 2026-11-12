@@ -43,6 +43,44 @@ impl RemoteMessageWire {
     }
 }
 
+// Only fixed protocol labels may enter diagnostics. Serde error text can contain
+// peer-supplied values, including clipboard contents or identity material.
+fn control_message_diagnostic_kind(bytes: &[u8]) -> &'static str {
+    const KINDS: &[&str] = &[
+        "clipboard",
+        "textMessage",
+        "textMessageReceipt",
+        "pairingIdentityExchange",
+        "kemRefreshRequest",
+        "signedKEMRefresh",
+        "kemRefreshFailure",
+        "protocolIdentityBindingRequest",
+        "signedProtocolIdentityBinding",
+        "protocolIdentityBindingConfirm",
+        "signedProtocolIdentityBindingFinalAck",
+        "usbPeerDiscoveryRequest",
+        "usbPeerDiscoveryResponse",
+        "handshakeConfigurationRequest",
+        "handshakeConfigurationResponse",
+        "heartbeat",
+        "authenticatedRouteBinding",
+        "peerDisconnecting",
+        "ping",
+        "pong",
+    ];
+    let Ok(serde_json::Value::Object(envelope)) = serde_json::from_slice(bytes) else {
+        return "invalid-envelope";
+    };
+    if envelope.len() != 1 {
+        return "invalid-envelope";
+    }
+    KINDS
+        .iter()
+        .copied()
+        .find(|kind| envelope.contains_key(*kind))
+        .unwrap_or("unknown-message")
+}
+
 /// Parse only the schema admitted by the authenticated packet type.
 ///
 /// Authentication and replay admission must run before this function. It never
@@ -54,7 +92,16 @@ pub fn decode_application_payload(
     match packet_type {
         AppSecurePacketType::AppControl => serde_json::from_slice(bytes)
             .map(DecodedApplicationPayload::Control)
-            .map_err(|_| ApplicationPayloadError::Malformed),
+            .map_err(|error| {
+                tracing::warn!(
+                    packet_type = ?packet_type,
+                    message_kind = control_message_diagnostic_kind(bytes),
+                    category = ?error.classify(),
+                    payload_bytes = bytes.len(),
+                    "Authenticated control payload rejected by its schema"
+                );
+                ApplicationPayloadError::Malformed
+            }),
         AppSecurePacketType::FileTransfer => serde_json::from_slice(bytes)
             .map(DecodedApplicationPayload::FileTransfer)
             .map_err(|_| ApplicationPayloadError::Malformed),
@@ -86,6 +133,23 @@ pub fn decode_application_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_control_diagnostics_never_echo_peer_values() {
+        assert_eq!(
+            control_message_diagnostic_kind(br#"{"authenticatedRouteBinding":{"nonce":"secret"}}"#),
+            "authenticatedRouteBinding"
+        );
+        for bytes in [
+            br#"{"secret-clipboard-text":{"data":"secret"}}"#.as_slice(),
+            br#"{"ping":{},"secret-key":{}}"#,
+            br#"["secret"]"#,
+            br#"{"ping":"secret""#,
+        ] {
+            let kind = control_message_diagnostic_kind(bytes);
+            assert!(matches!(kind, "unknown-message" | "invalid-envelope"));
+        }
+    }
 
     #[test]
     fn authenticated_packet_type_cannot_be_reinterpreted_by_json_shape() {

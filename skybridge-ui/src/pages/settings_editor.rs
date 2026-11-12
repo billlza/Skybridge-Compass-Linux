@@ -24,6 +24,10 @@ pub enum SettingsChange {
     ParallelTransfers(usize),
     VideoBitrate(u32),
     VideoFramerate(u32),
+    ClipboardSync(bool),
+    AudioRedirection(bool),
+    ScreenSharing(bool),
+    RemoteControl(bool),
 }
 impl SettingsChange {
     /// Change only the selected preference, preserving unrelated concurrent updates.
@@ -59,6 +63,27 @@ impl SettingsChange {
             Self::ParallelTransfers(v) => settings.transfer.max_concurrent = *v,
             Self::VideoBitrate(v) => settings.remote_desktop.bitrate_mbps = *v,
             Self::VideoFramerate(v) => settings.remote_desktop.framerate = *v,
+            Self::AudioRedirection(v) => settings.remote_desktop.audio_redirection = *v,
+            Self::ScreenSharing(v) => settings.remote_desktop.allow_screen_sharing = *v,
+            Self::RemoteControl(v) => settings.remote_desktop.allow_control = *v,
+            Self::ClipboardSync(v) => {
+                use skybridge_core::discovery::DeviceCapability;
+                settings
+                    .device
+                    .capabilities
+                    .retain(|capability| *capability != DeviceCapability::Clipboard);
+                if *v {
+                    settings
+                        .device
+                        .capabilities
+                        .push(DeviceCapability::Clipboard);
+                }
+                settings.deployment.clipboard_policy = if *v {
+                    crate::settings::ClipboardPolicy::Enabled
+                } else {
+                    crate::settings::ClipboardPolicy::Disabled
+                };
+            }
         }
         Ok(())
     }
@@ -421,19 +446,57 @@ pub(super) fn build(
         handler,
         &status,
     );
-    let unavailable = adw::ActionRow::builder()
-        .title(tr(
-            "剪贴板与音频转发",
-            "Clipboard and audio forwarding",
-            "クリップボードと音声転送",
-        ))
-        .subtitle(tr(
-            "当前客户端尚未接通这些会话功能",
-            "These session features are not available in this client yet",
-            "現在のクライアントでは未対応です",
-        ))
-        .build();
-    g.add(&unavailable);
+    toggle(
+        &g,
+        tr(
+            "允许会话剪贴板同步",
+            "Allow session clipboard synchronization",
+            "セッションのクリップボード同期を許可",
+        ),
+        settings
+            .device
+            .capabilities
+            .contains(&skybridge_core::discovery::DeviceCapability::Clipboard),
+        SettingsChange::ClipboardSync,
+        handler,
+        &status,
+    );
+    toggle(
+        &g,
+        tr(
+            "允许远程系统声音",
+            "Allow remote system audio",
+            "リモートシステム音声を許可",
+        ),
+        settings.remote_desktop.audio_redirection,
+        SettingsChange::AudioRedirection,
+        handler,
+        &status,
+    );
+    toggle(
+        &g,
+        tr(
+            "允许共享本机屏幕（仍需确认）",
+            "Allow sharing this screen (confirmation required)",
+            "画面共有を許可（確認が必要）",
+        ),
+        settings.remote_desktop.allow_screen_sharing,
+        SettingsChange::ScreenSharing,
+        handler,
+        &status,
+    );
+    toggle(
+        &g,
+        tr(
+            "允许对端控制本机（仍需确认）",
+            "Allow remote input (confirmation required)",
+            "リモート入力を許可（確認が必要）",
+        ),
+        settings.remote_desktop.allow_control,
+        SettingsChange::RemoteControl,
+        handler,
+        &status,
+    );
     let monitoring = page(
         &stack,
         "monitoring",
