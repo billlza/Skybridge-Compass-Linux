@@ -1673,6 +1673,7 @@ async fn run_tcp_control_connection(
                 handshake_policy,
                 local_crypto_suite_policy,
                 max_frame_size,
+                crate::p2p::ApplicationTransport::TcpControl,
             )
         }
         ConnectionRole::Initiator => {
@@ -1681,6 +1682,7 @@ async fn run_tcp_control_connection(
                 handshake_policy,
                 local_crypto_suite_policy,
                 max_frame_size,
+                crate::p2p::ApplicationTransport::TcpControl,
             )
         }
     }?;
@@ -2187,7 +2189,10 @@ async fn run_tcp_control_connection(
                                 "TCP rekey was rejected before transport key activation; preserving committed session"
                             );
                         }
-                        CrossNetworkInbound::AppPayload(plaintext) => {
+                        CrossNetworkInbound::AppPayload(_) => {
+                            return Err(P2PError::Protocol("WebRTC payload routed to TCP control".to_string()));
+                        }
+                        CrossNetworkInbound::TcpAppPayload(plaintext) => {
                             last_authenticated_rx = tokio::time::Instant::now();
                             // Business envelope first (binary).
                             if let Some(env) = BusinessEnvelope::decode(&plaintext)
@@ -2392,11 +2397,21 @@ fn soa_established_owners() -> &'static StdMutex<HashMap<[u8; 64], u64>> {
 
 fn next_soa_established_generation() -> Result<u64, P2PError> {
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-    NEXT_GENERATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
-            generation.checked_add(1)
-        })
-        .map_err(|_| P2PError::ResourceLimit("SOA established generation exhausted".to_string()))
+    let mut generation = NEXT_GENERATION.load(Ordering::Relaxed);
+    loop {
+        let next = generation.checked_add(1).ok_or_else(|| {
+            P2PError::ResourceLimit("SOA established generation exhausted".to_string())
+        })?;
+        match NEXT_GENERATION.compare_exchange_weak(
+            generation,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(previous) => return Ok(previous),
+            Err(current) => generation = current,
+        }
+    }
 }
 
 struct SoaEstablishedLease {
@@ -2799,6 +2814,7 @@ mod tests {
             wire_policy,
             crate::p2p::LocalCryptoSuitePolicy::ClassicOnly,
             DEFAULT_MAX_CONTROL_FRAME_SIZE,
+            crate::p2p::ApplicationTransport::TcpControl,
         )
         .expect("classic-only channel");
         let advertised = channel.advertised_pqc_kem_public_keys();

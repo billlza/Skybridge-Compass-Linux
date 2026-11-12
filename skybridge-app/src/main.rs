@@ -91,8 +91,8 @@ use skybridge_ui::{
 use skybridge_core::webrtc::{
     CrossNetworkEvent, CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, IceConfig,
     KeyboardEventWire, MouseEventTypeWire, MouseEventWire, ProtocolIdentityBinding,
-    RemoteMessageTypeWire, RemoteMessageWire, ScreenDataWire, SignalingControlClient,
-    SignalingControlError, SignalingUserAuthContext, SignalingVersionInfo, TurnCredentialResponse,
+    RemoteMessageTypeWire, ScreenDataWire, SignalingControlClient, SignalingControlError,
+    SignalingUserAuthContext, SignalingVersionInfo, TurnCredentialResponse,
     WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
     preferred_turn_uri_with_override, should_initiate_pqc_rekey, signaling_websocket_url,
 };
@@ -419,14 +419,18 @@ fn frame_has_visible_pixels(frame: &skybridge_core::remote::CapturedFrame) -> bo
         skybridge_core::remote::PixelFormat::Bgra8888
         | skybridge_core::remote::PixelFormat::Rgba8888 => frame
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|chunk| chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0),
         skybridge_core::remote::PixelFormat::Rgb888
-        | skybridge_core::remote::PixelFormat::Bgr888 => frame.data.chunks_exact(3).any(|chunk| {
-            chunk.first().copied().unwrap_or_default() != 0
-                || chunk.get(1).copied().unwrap_or_default() != 0
-                || chunk.get(2).copied().unwrap_or_default() != 0
-        }),
+        | skybridge_core::remote::PixelFormat::Bgr888 => {
+            frame.data.as_chunks::<3>().0.iter().any(|chunk| {
+                chunk.first().copied().unwrap_or_default() != 0
+                    || chunk.get(1).copied().unwrap_or_default() != 0
+                    || chunk.get(2).copied().unwrap_or_default() != 0
+            })
+        }
     }
 }
 
@@ -2333,7 +2337,7 @@ where
 
 #[cfg(feature = "webrtc")]
 enum WebRtcRouterEvent {
-    AppPayload(Vec<u8>),
+    AppPayload(skybridge_core::webrtc::AppSecurePacketType, Vec<u8>),
     HandshakeEstablished,
 }
 
@@ -2416,7 +2420,7 @@ fn submit_webrtc_router_event(
     }
     if matches!(
         &event,
-        WebRtcRouterEvent::AppPayload(payload) if payload.len() > MAX_WEBRTC_ROUTER_PAYLOAD_BYTES
+        WebRtcRouterEvent::AppPayload(_, payload) if payload.len() > MAX_WEBRTC_ROUTER_PAYLOAD_BYTES
     ) {
         terminate_webrtc_router(
             terminal_tx,
@@ -2687,11 +2691,13 @@ impl WebRtcEventAdapter {
                     format!("WebRTC transport failed: {error}"),
                 );
             }
-            CrossNetworkEvent::AppPayload { data, .. } => {
+            CrossNetworkEvent::AppPayload {
+                data, packet_type, ..
+            } => {
                 submit_webrtc_router_event(
                     &self.router_tx,
                     &self.router_terminal_tx,
-                    WebRtcRouterEvent::AppPayload(data),
+                    WebRtcRouterEvent::AppPayload(packet_type, data),
                 );
                 if self.router_terminal_tx.borrow().is_some() {
                     *terminal = true;
@@ -2733,7 +2739,14 @@ fn send_webrtc_file_response(
     handle: &skybridge_core::webrtc::WebRtcCrossNetworkHandle,
     msg: &CrossNetworkFileTransferMessage,
 ) -> Result<(), String> {
-    send_webrtc_json_checked(handle, msg)
+    let bytes =
+        serde_json::to_vec(msg).map_err(|error| format!("WebRTC file encoding failed: {error}"))?;
+    handle
+        .send_app_payload_for(
+            bytes,
+            skybridge_core::webrtc::AppSecurePacketType::FileTransfer,
+        )
+        .map_err(|error| format!("WebRTC file submission failed: {error}"))
 }
 
 #[cfg(feature = "webrtc")]
@@ -4713,6 +4726,7 @@ struct WebRtcPayloadContext<'a> {
 #[cfg(feature = "webrtc")]
 async fn handle_webrtc_app_payload(
     payload: &[u8],
+    packet_type: skybridge_core::webrtc::AppSecurePacketType,
     context: WebRtcPayloadContext<'_>,
 ) -> Result<WebRtcPayloadOutcome, String> {
     let WebRtcPayloadContext {
@@ -4730,8 +4744,10 @@ async fn handle_webrtc_app_payload(
     if state.closed.load(Ordering::Acquire) {
         return Err("WebRTC session is already closed".to_string());
     }
+    let decoded = skybridge_core::webrtc::decode_application_payload(packet_type, payload)
+        .map_err(|error| error.to_string())?;
     // 0) AppMessage control payloads (macOS/iOS compatible, encrypted)
-    if let Ok(msg) = serde_json::from_slice::<AppMessage>(payload) {
+    if let skybridge_core::webrtc::DecodedApplicationPayload::Control(msg) = decoded {
         match msg {
             AppMessage::PairingIdentityExchange(payload) => {
                 let peer_identity = handle.peer_identity().await;
@@ -4860,14 +4876,14 @@ async fn handle_webrtc_app_payload(
     }
 
     // 1) Cross-network file transfer (macOS/iOS JSON wire)
-    if let Ok(message) = serde_json::from_slice::<CrossNetworkFileTransferMessage>(payload) {
+    if let skybridge_core::webrtc::DecodedApplicationPayload::FileTransfer(message) = decoded {
         handle_webrtc_file_transfer_message(handle, settings, state, message, payload.len())
             .await?;
         return Ok(WebRtcPayloadOutcome::Activity);
     }
 
     // 2) Remote desktop/control messages (macOS/iOS JSON wire)
-    if let Ok(msg) = serde_json::from_slice::<RemoteMessageWire>(payload) {
+    if let skybridge_core::webrtc::DecodedApplicationPayload::Remote(msg) = decoded {
         match msg.msg_type {
             RemoteMessageTypeWire::ScreenData => {
                 if !settings
@@ -5280,7 +5296,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                             break 'router Some(reason);
                         }
                     }
-                    Some(WebRtcRouterEvent::AppPayload(payload)) => {
+                    Some(WebRtcRouterEvent::AppPayload(packet_type, payload)) => {
                         if !handshake_established {
                             break 'router Some(
                                 "WebRTC application payload arrived before handshake completion"
@@ -5300,6 +5316,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         };
                         let outcome = handle_webrtc_app_payload(
                             &payload,
+                            packet_type,
                             WebRtcPayloadContext {
                                 session_id,
                                 handle,
@@ -6031,6 +6048,16 @@ fn main() -> glib::ExitCode {
         app_builder = app_builder.flags(gio::ApplicationFlags::NON_UNIQUE);
     }
     let app = app_builder.build();
+
+    let quit = gio::SimpleAction::new("quit", None);
+    let quit_app = app.downgrade();
+    quit.connect_activate(move |_, _| {
+        if let Some(app) = quit_app.upgrade() {
+            app.quit();
+        }
+    });
+    app.add_action(&quit);
+    app.set_accels_for_action("app.quit", &["<Primary>q"]);
 
     let activation_owner = Arc::clone(&runtime_owner);
     app.connect_activate(move |app| {
@@ -13797,7 +13824,10 @@ mod webrtc_security_tests {
     fn webrtc_terminal_preflight_wins_over_an_already_queued_payload() {
         let (router_tx, mut router_rx) = tokio::sync::mpsc::channel(1);
         router_tx
-            .try_send(WebRtcRouterEvent::AppPayload(vec![1, 2, 3]))
+            .try_send(WebRtcRouterEvent::AppPayload(
+                skybridge_core::webrtc::AppSecurePacketType::AppControl,
+                vec![1, 2, 3],
+            ))
             .expect("queue payload");
         let (terminal_tx, mut terminal_rx) = tokio::sync::watch::channel(None::<String>);
         terminal_tx.send_replace(Some("transport failed".to_string()));
@@ -13808,7 +13838,7 @@ mod webrtc_security_tests {
         );
         assert!(matches!(
             router_rx.try_recv(),
-            Ok(WebRtcRouterEvent::AppPayload(_))
+            Ok(WebRtcRouterEvent::AppPayload(_, _))
         ));
     }
 
@@ -14316,7 +14346,10 @@ mod webrtc_security_tests {
         submit_webrtc_router_event(
             &router_tx,
             &terminal_tx,
-            WebRtcRouterEvent::AppPayload(vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES + 1]),
+            WebRtcRouterEvent::AppPayload(
+                skybridge_core::webrtc::AppSecurePacketType::AppControl,
+                vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES + 1],
+            ),
         );
         assert!(router_rx.try_recv().is_err());
         assert!(terminal_rx.borrow().as_deref().is_some_and(|reason| {
@@ -14353,11 +14386,14 @@ mod webrtc_security_tests {
         submit_webrtc_router_event(
             &router_tx,
             &terminal_tx,
-            WebRtcRouterEvent::AppPayload(vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES]),
+            WebRtcRouterEvent::AppPayload(
+                skybridge_core::webrtc::AppSecurePacketType::AppControl,
+                vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES],
+            ),
         );
         assert!(matches!(
             router_rx.try_recv(),
-            Ok(WebRtcRouterEvent::AppPayload(payload))
+            Ok(WebRtcRouterEvent::AppPayload(_, payload))
                 if payload.len() == MAX_WEBRTC_ROUTER_PAYLOAD_BYTES
         ));
         assert!(terminal_rx.borrow().is_none());
@@ -14384,7 +14420,10 @@ mod webrtc_security_tests {
         submit_webrtc_router_event(
             &router_tx,
             &terminal_tx,
-            WebRtcRouterEvent::AppPayload(vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES + 1]),
+            WebRtcRouterEvent::AppPayload(
+                skybridge_core::webrtc::AppSecurePacketType::AppControl,
+                vec![0; MAX_WEBRTC_ROUTER_PAYLOAD_BYTES + 1],
+            ),
         );
         assert_eq!(terminal_rx.borrow().as_deref(), Some("first terminal"));
     }

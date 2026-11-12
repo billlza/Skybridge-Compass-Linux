@@ -4,6 +4,7 @@
 //! the optional transport implementation so non-WebRTC builds stay lightweight.
 
 mod app_secure_envelope;
+mod application_payload;
 mod file_transfer_wire;
 mod remote_wire;
 mod serde_bytes_flex;
@@ -29,6 +30,9 @@ pub use app_secure_envelope::{
     looks_like_app_secure_envelope, open as open_app_secure_envelope,
     seal as seal_app_secure_envelope, session_id_hash as app_secure_session_id_hash,
     transcript_prefix as app_secure_transcript_prefix,
+};
+pub use application_payload::{
+    ApplicationPayloadError, DecodedApplicationPayload, decode_application_payload,
 };
 pub use file_transfer_wire::{CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp};
 pub use remote_wire::{

@@ -39,7 +39,7 @@ pub use business::{
 pub(crate) use business::{BusinessEnvelope, BusinessEnvelopeKind};
 pub use connection::{P2PConnection, P2PConnectionManager};
 pub use cross_network::RekeyRejection;
-pub(crate) use cross_network::{CrossNetworkChannel, CrossNetworkInbound};
+pub(crate) use cross_network::{ApplicationTransport, CrossNetworkChannel, CrossNetworkInbound};
 pub(crate) use driver::HandshakeDriver;
 pub use driver::LocalIdentity;
 pub(crate) use framing::encode_frame_with_limit;

@@ -4,7 +4,7 @@
 # The source tree is mounted read-only at /workspace by the caller; Cargo
 # registry/git/target directories are supplied as separate Docker volumes. Keep
 # the compiler at the workspace MSRV so a newer toolchain cannot hide drift.
-FROM rust:1.92.0-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS rust_toolchain
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS rust_toolchain
 
 FROM ubuntu@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90
 

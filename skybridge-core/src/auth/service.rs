@@ -3,6 +3,7 @@
 //! Provides authentication methods compatible with macOS/Android implementations.
 //! Supports email, phone, and Nebula authentication methods.
 
+use super::credential_entry;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -585,8 +586,8 @@ impl AuthenticationService {
     pub fn store_supabase_config(url: &str, anon_key: &str) -> Result<(), AuthError> {
         let config = SupabaseConfig::validated(url.to_string(), anon_key.to_string())?;
 
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let previous_url = Self::load_optional_credential(&url_entry)?;
         let previous_anon_key = Self::load_optional_credential(&anon_entry)?;
 
@@ -617,8 +618,8 @@ impl AuthenticationService {
 
     /// Remove Supabase configuration from keyring
     pub fn clear_supabase_config() -> Result<(), AuthError> {
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let url_result = Self::delete_optional_credential(&url_entry);
         let anon_result = Self::delete_optional_credential(&anon_entry);
         url_result.and(anon_result)
@@ -626,8 +627,8 @@ impl AuthenticationService {
 
     /// Load Supabase configuration from keyring
     pub fn load_supabase_config() -> Result<Option<SupabaseConfig>, AuthError> {
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let url = Self::load_optional_credential(&url_entry)?;
         let anon_key = Self::load_optional_credential(&anon_entry)?;
         match (url, anon_key) {
@@ -957,7 +958,7 @@ impl AuthenticationService {
         let persisted = PersistedSession::from_session(session, self.session_authority()?);
         let data = serde_json::to_string(&persisted)?;
 
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         entry.set_password(&data)?;
 
         debug!("Session persisted to secure storage");
@@ -977,12 +978,12 @@ impl AuthenticationService {
 
     /// Clear persisted session from secure storage
     fn clear_persisted_session(&self) -> Result<(), AuthError> {
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         Self::delete_optional_credential(&entry)
     }
 
     fn read_persisted_session(&self) -> Result<Option<AuthSession>, AuthError> {
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         let Some(data) = Self::load_optional_credential(&entry)? else {
             return Ok(None);
         };

@@ -1,0 +1,74 @@
+name: Linux native client
+
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libclang-dev libssl-dev \
+            libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
+            xvfb xauth dbus-x11 gnome-keyring libsecret-tools xdotool
+      - name: Record pinned compiler and native libraries
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          pkg-config --modversion gtk4 libadwaita-1 libpipewire-0.3 alsa libavcodec
+          python3 scripts/verify_vendor.py
+      - name: Check format, strict lint and all-feature tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked
+          cargo test -p skybridge-core --no-default-features --locked
+          cargo check -p skybridge-app --no-default-features --locked
+      - name: Audit locked dependencies without advisory exclusions
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/cargo-audit" audit --deny warnings
+      - name: Check pinned Q-Periapt distribution and real runtime
+        run: |
+          python3 scripts/test_qperiapt_runtime_distribution.py
+          bash scripts/install_qperiapt_runtime.sh --prefix "$RUNNER_TEMP/qperiapt"
+          export SKYBRIDGE_QPERIAPT_LIBRARY="$RUNNER_TEMP/qperiapt/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"
+          SB_ENABLE_QPERIAPT=1 cargo run -p skybridge-core --example qperiapt_runtime_probe --locked
+      - name: Build and exercise native desktop boundaries
+        run: |
+          cargo build -p skybridge-app --all-features --locked
+          cargo build -p skybridge-core --examples --all-features --locked
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          bash scripts/native-runtime-check.sh
+      - name: Exercise the pinned tray migration over D-Bus
+        run: |
+          dbus-run-session -- cargo test --manifest-path vendor/ksni/Cargo.toml --lib --test tokio --locked -- --test-threads=1
+          cargo check --manifest-path vendor/ksni/Cargo.toml --examples --locked

@@ -19,5 +19,5 @@ tracing.workspace = true
 hostname.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-toml = "1.1"
-directories = "6.0"
+toml = "1.2.1"
+directories = "6.0.0"

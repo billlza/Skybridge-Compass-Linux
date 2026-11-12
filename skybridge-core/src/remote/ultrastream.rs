@@ -583,7 +583,7 @@ impl OpenH264Decoder {
         yuv.write_rgb8(&mut rgb);
 
         let mut bgra = Vec::with_capacity(bgra_len);
-        for chunk in rgb.chunks_exact(3) {
+        for chunk in rgb.as_chunks::<3>().0 {
             let r = chunk[0];
             let g = chunk[1];
             let b = chunk[2];

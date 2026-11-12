@@ -19,7 +19,7 @@ use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
     RTCIceTransportPolicy, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState, RTCSdpType, RTCSessionDescription, Registry, SettingEngine,
+    RTCPeerConnectionState, RTCSdpType, RTCSessionDescription, Registry, SettingEngineBuilder,
     register_default_interceptors,
 };
 
@@ -413,6 +413,16 @@ impl SessionEventHandler {
                 DataChannelEvent::OnClosing
                 | DataChannelEvent::OnBufferedAmountLow
                 | DataChannelEvent::OnBufferedAmountHigh => {}
+                unsupported => {
+                    let message = match channel.close().await {
+                        Ok(()) => format!("Unsupported WebRTC data channel event: {unsupported:?}"),
+                        Err(error) => format!(
+                            "Unsupported WebRTC data channel event {unsupported:?}; close failed: {error}"
+                        ),
+                    };
+                    self.report_error(message).await;
+                    break;
+                }
             }
         }
 
@@ -557,8 +567,9 @@ impl WebRtcSession {
 
         if let Some(public_ip) = explicit_public_nat_ip()? {
             info!("Configuring WebRTC 1:1 NAT public host candidate");
-            let mut setting_engine = SettingEngine::default();
-            setting_engine.set_nat_1to1_ips(vec![public_ip], RTCIceCandidateType::Host);
+            let setting_engine = SettingEngineBuilder::new()
+                .with_nat_1to1_ips(vec![public_ip], RTCIceCandidateType::Host)
+                .build();
             builder = builder.with_setting_engine(setting_engine);
         }
 

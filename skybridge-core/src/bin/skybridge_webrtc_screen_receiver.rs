@@ -24,11 +24,11 @@ use skybridge_core::remote::{
     supported_remote_video_formats,
 };
 use skybridge_core::webrtc::{
-    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, RemoteMessageTypeWire,
-    RemoteMessageWire, ScreenDataWire, SignalingControlClient, SignalingUserAuthContext,
-    SignalingVersionInfo, WebRtcCrossNetworkHandle, WebRtcCrossNetworkManager,
-    WebRtcSignalingClientConfig, WebRtcStartParams, preferred_turn_uri_for_webrtc_rs,
-    should_initiate_pqc_rekey, signaling_websocket_url,
+    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, RemoteMessageTypeWire, ScreenDataWire,
+    SignalingControlClient, SignalingUserAuthContext, SignalingVersionInfo,
+    WebRtcCrossNetworkHandle, WebRtcCrossNetworkManager, WebRtcSignalingClientConfig,
+    WebRtcStartParams, preferred_turn_uri_for_webrtc_rs, should_initiate_pqc_rekey,
+    signaling_websocket_url,
 };
 use tokio::time::{Instant, interval};
 use tracing::info;
@@ -375,12 +375,13 @@ async fn main() -> Result<()> {
                     CrossNetworkEvent::Failed { error, .. } => {
                         bail!("webrtc failed: {error}");
                     }
-                    CrossNetworkEvent::AppPayload { data, .. } => {
+                    CrossNetworkEvent::AppPayload { data, packet_type, .. } => {
+                        let decoded = skybridge_core::webrtc::decode_application_payload(packet_type, &data)?;
                         app_payloads_seen += 1;
                         if app_payloads_seen <= 5 {
                             reporter.append(format!("app-payload bytes={}", data.len()))?;
                         }
-                        if let Ok(app_msg) = serde_json::from_slice::<AppMessage>(&data) {
+                        if let skybridge_core::webrtc::DecodedApplicationPayload::Control(app_msg) = decoded {
                             match app_msg {
                                 AppMessage::PairingIdentityExchange(payload) => {
                                     require_pairing_matches_authenticated_peer(
@@ -430,8 +431,9 @@ async fn main() -> Result<()> {
                             continue;
                         }
 
-                        let msg: RemoteMessageWire = serde_json::from_slice(&data)
-                            .context("malformed authenticated remote payload")?;
+                        let skybridge_core::webrtc::DecodedApplicationPayload::Remote(msg) = decoded else {
+                            bail!("screen receiver received a different authenticated subsystem");
+                        };
 
                         remote_messages_seen += 1;
                         if remote_messages_seen <= 10 {

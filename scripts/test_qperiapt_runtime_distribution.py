@@ -63,7 +63,10 @@ class QPeriaptRuntimeDistributionTests(unittest.TestCase):
         self.assertEqual(version, "0.1.5")
         self.assertEqual(release_tag, "abi2-platforms-v0.1.5-r4")
         self.assertIn(f"Q-Periapt C ABI2 `{version}` library", self.contract)
-        self.assertIn(f"prepared upstream release is `{release_tag}`", self.contract)
+        documented_release = self.single_value(
+            r"^The verified public release is `([^`]+)`", self.contract
+        )
+        self.assertEqual(documented_release, release_tag)
 
     def test_both_architecture_pins_match_installer_loader_and_documentation(
         self,

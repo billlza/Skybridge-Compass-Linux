@@ -1,0 +1,63 @@
+# Linux client validation — November 2026
+
+This repository owns the GTK/libadwaita Linux application. The Rust headless CLI
+in `Skybridge-Compass/rust` is a separate product surface; its CI does not establish
+that this native application works.
+
+## Toolchain and dependencies
+
+`rust-toolchain.toml` pins stable Rust 1.99.1 with rustfmt and Clippy. The workspace
+uses the 2024 edition and resolver 3. Registry direct dependencies were checked
+against crates.io stable releases on 2026-11-12. The validation container pins the
+official Rust 1.99.1 bookworm multi-platform index by digest. The Q-Periapt ABI2
+0.1.5 R4 runtime remains pinned to its qualified artifact and library hashes.
+
+The released `ksni` 0.3.7 still uses zbus 5, whose separate type crates are retired
+(RUSTSEC-2026-0370, 0371, 0372). `vendor/ksni` retains the reviewed upstream
+[zbus 6 migration](https://github.com/iovxw/ksni/pull/48) at
+`93f005b9f94f3da633b3d067665349765089cc31`, including its Unlicense and tests.
+The migration is **not an upstream release**. `UPSTREAM.json` records every retained
+file's hash. Vendoring avoids fetching unrelated KDE/GNOME reference submodules.
+CI checks these hashes and runs the upstream Tokio/D-Bus tests and examples.
+Remove this patch when an upstream release contains the migration, after rerunning
+the same native checks. No RustSec advisory is ignored.
+
+Credential storage follows the keyring 4 recommendation to use `keyring-core`
+with an explicitly chosen backend. Linux uses the maintained libdbus Secret
+Service backend, an encrypted D-Bus session, the existing `service` and `username`
+attributes and the same default collection. A missing or locked Secret Service
+remains an error. The application does not set a process-global default store.
+The native check reads an item created independently by `secret-tool`, verifies
+persistent updates and deletion, and checks that an unrelated item survives.
+
+## Live application wire
+
+The shared handshake channel previously sent bare AES-GCM on both TCP and WebRTC.
+Apple's WebRTC receiver requires SBWC, so the pure-codec vectors could pass while
+the actual connection could exchange no application messages. WebRTC now carries
+the authenticated packet type through the bounded queue, channel, event and app
+router; JSON shape cannot reinterpret it as a different subsystem. Authentication
+precedes replay admission. Replay state resets only after verified rekey Finished.
+TCP explicitly selects its existing, distinct Apple AEAD contract at construction.
+There is no packet-driven fallback between the two formats.
+
+## Required checks and evidence limits
+
+`.github/workflows/linux.yml` runs native x86_64 and ARM64 Ubuntu 24.04 builds,
+strict Clippy, all-feature and minimal-feature tests, dependency audit, pinned
+crypto-runtime qualification, and native desktop checks. `native-runtime-check.sh`
+owns a disposable Xvfb display, D-Bus session and keyring. It checks actual X11
+pixels, software H.264 encoding and decoding, normal GTK application startup and
+the user-facing graceful Quit action. It does not substitute a UI fixture for
+normal app startup.
+
+NCC validation uses Slurm CPU nodes and a user-owned dependency prefix; no NCC
+system packages are installed. SSH X11 forwarding to XQuartz was also observed
+working from a Slurm allocation. Forwarding a window does not establish Wayland
+portal, PipeWire audio-device, hardware-encoder or physical Apple-peer acceptance.
+Final run IDs and results will be recorded after the candidate checks complete.
+
+The older `mac-parity-gap-inventory.md` is historical evidence. The live SBWC
+fix and dependency refresh do not, by themselves, close its outstanding outbound
+transfer, stream-configuration/application audio, clipboard, keyboard, TURN TLS,
+hardware, or cross-repository protocol requirements.

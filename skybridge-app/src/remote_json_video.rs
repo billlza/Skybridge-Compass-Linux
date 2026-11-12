@@ -582,7 +582,7 @@ fn decode_jpeg_to_bgra(
     let mut bgra = Vec::with_capacity(decoded_dimensions.bgra_len);
     match decoded_info.pixel_format {
         PixelFormat::RGB24 => {
-            for chunk in pixels.chunks_exact(3) {
+            for chunk in pixels.as_chunks::<3>().0 {
                 bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], 0xFF]);
             }
         }
@@ -1250,7 +1250,9 @@ mod tests {
         );
         JPEG_HEX
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let pair = std::str::from_utf8(pair).expect("ASCII hex");
                 u8::from_str_radix(pair, 16).expect("valid hex byte")

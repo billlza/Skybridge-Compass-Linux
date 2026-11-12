@@ -32,13 +32,16 @@ use crate::webrtc::{
     validate_current_path_origin, websocket_url_matches_origin,
 };
 
+use super::AppSecurePacketType;
 use super::session::TeardownCoordinator;
 
 const MAX_INBOUND_QUEUED_CHUNKS: usize = 128;
 const MAX_INBOUND_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTBOUND_QUEUED_PAYLOADS: usize = 128;
 const MAX_OUTBOUND_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-const APP_ENCRYPTION_OVERHEAD_BYTES: usize = 12 + 16;
+// SBWC header/tag plus the outer SBP2 magic and length.
+const APP_ENCRYPTION_OVERHEAD_BYTES: usize =
+    super::APP_SECURE_HEADER_LEN + super::APP_SECURE_TAG_LEN + 8;
 const MAX_OUTBOUND_APP_PAYLOAD_BYTES: usize =
     DEFAULT_MAX_FRAME_SIZE - APP_ENCRYPTION_OVERHEAD_BYTES;
 const MAX_REMOTE_SIGNALING_SDP_BYTES: usize = 64 * 1024;
@@ -62,6 +65,7 @@ struct BufferedInboundChunk {
 
 struct BufferedOutboundPayload {
     bytes: Vec<u8>,
+    packet_type: AppSecurePacketType,
     _retained_byte_permit: OwnedSemaphorePermit,
 }
 
@@ -140,7 +144,11 @@ impl OutboundAppQueue {
         }
     }
 
-    fn try_send(&self, bytes: Vec<u8>) -> Result<(), OutboundAppQueueError> {
+    fn try_send(
+        &self,
+        bytes: Vec<u8>,
+        packet_type: AppSecurePacketType,
+    ) -> Result<(), OutboundAppQueueError> {
         if bytes.is_empty() {
             return Err(OutboundAppQueueError::Empty);
         }
@@ -167,6 +175,7 @@ impl OutboundAppQueue {
             })?;
         let payload = BufferedOutboundPayload {
             bytes,
+            packet_type,
             _retained_byte_permit: retained_byte_permit,
         };
         self.sender.try_send(payload).map_err(|err| match err {
@@ -220,6 +229,8 @@ pub enum CrossNetworkEvent {
     AppPayload {
         /// Owning signaling session.
         session_id: String,
+        /// Authenticated logical subsystem; receivers must preserve it when routing.
+        packet_type: AppSecurePacketType,
         /// Decrypted application payload.
         data: Vec<u8>,
     },
@@ -1785,11 +1796,17 @@ impl WebRtcCrossNetworkManager {
                                         }
                                         rekey_notify.notify_waiters();
                                     }
+                                    CrossNetworkInbound::TcpAppPayload(_) => {
+                                        fatal_error =
+                                            Some("TCP payload routed to WebRTC".to_string());
+                                        break;
+                                    }
                                     CrossNetworkInbound::AppPayload(p) => {
                                         if let Some(cb) = &mgr {
                                             cb(CrossNetworkEvent::AppPayload {
                                                 session_id: sid.clone(),
-                                                data: p,
+                                                packet_type: p.packet_type,
+                                                data: p.payload,
                                             });
                                         }
                                     }
@@ -2345,7 +2362,7 @@ impl WebRtcCrossNetworkManager {
                         tokio::pin!(rekey_committed);
                         rekey_committed.as_mut().enable();
                         let mut ch = chan.lock().await;
-                        match ch.encrypt_app_payload(&payload.bytes) {
+                        match ch.encrypt_app_payload_for(&payload.bytes, payload.packet_type) {
                             Ok(sealed) => {
                                 let framed = match encode_frame(&sealed) {
                                     Ok(framed) => framed,
@@ -2440,10 +2457,19 @@ impl WebRtcCrossNetworkHandle {
     /// This will be AES-GCM encrypted with the negotiated `SessionKeys` and framed
     /// with a 4-byte big-endian length prefix (macOS/iOS compatible).
     pub fn send_app_payload(&self, data: Vec<u8>) -> anyhow::Result<()> {
+        self.send_app_payload_for(data, AppSecurePacketType::AppControl)
+    }
+
+    /// Queue a payload with its authenticated SBWC subsystem discriminator.
+    pub fn send_app_payload_for(
+        &self,
+        data: Vec<u8>,
+        packet_type: AppSecurePacketType,
+    ) -> anyhow::Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(anyhow::anyhow!("webrtc session is closed"));
         }
-        if let Err(error) = self.app_send.try_send(data) {
+        if let Err(error) = self.app_send.try_send(data, packet_type) {
             let failure =
                 format!("WebRTC app-send queue rejected a payload and closed the session: {error}");
             if emit_session_failure(
@@ -2611,6 +2637,7 @@ impl Drop for WebRtcCrossNetworkHandle {
 
 #[cfg(test)]
 mod tests {
+    use super::AppSecurePacketType;
     use std::io;
     use std::sync::Arc;
 
@@ -2695,6 +2722,7 @@ mod tests {
         let event = CrossNetworkEvent::AppPayload {
             session_id: "session-capability-sentinel".to_string(),
             data: b"application-payload-sentinel".to_vec(),
+            packet_type: AppSecurePacketType::AppControl,
         };
         let debug = format!("{event:?}");
         assert!(debug.contains("payload_bytes: 28"));
@@ -3449,11 +3477,11 @@ mod tests {
     fn outbound_queue_rejects_empty_and_oversized_payloads() {
         let (queue, _receiver) = outbound_queue(2, 16, 8);
         assert_eq!(
-            queue.try_send(Vec::new()),
+            queue.try_send(Vec::new(), AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::Empty)
         );
         assert_eq!(
-            queue.try_send(vec![0; 9]),
+            queue.try_send(vec![0; 9], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::Oversize {
                 actual: 9,
                 maximum: 8,
@@ -3464,14 +3492,16 @@ mod tests {
     #[test]
     fn outbound_queue_distinguishes_full_and_closed() {
         let (queue, receiver) = outbound_queue(1, 16, 8);
-        queue.try_send(vec![1]).unwrap();
+        queue
+            .try_send(vec![1], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![2]),
+            queue.try_send(vec![2], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::QueueFull)
         );
         drop(receiver);
         assert_eq!(
-            queue.try_send(vec![3]),
+            queue.try_send(vec![3], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::QueueClosed)
         );
     }
@@ -3479,16 +3509,18 @@ mod tests {
     #[test]
     fn outbound_queue_distinguishes_exhausted_and_closed_byte_budget() {
         let (queue, _receiver) = outbound_queue(2, 3, 3);
-        queue.try_send(vec![1, 2]).unwrap();
+        queue
+            .try_send(vec![1, 2], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![3, 4]),
+            queue.try_send(vec![3, 4], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetExhausted)
         );
 
         let (closed_queue, _receiver) = outbound_queue(1, 3, 3);
         closed_queue.retained_byte_budget.close();
         assert_eq!(
-            closed_queue.try_send(vec![1]),
+            closed_queue.try_send(vec![1], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetClosed)
         );
     }
@@ -3496,12 +3528,16 @@ mod tests {
     #[tokio::test]
     async fn outbound_byte_budget_is_released_with_dequeued_payload() {
         let (queue, mut receiver) = outbound_queue(2, 2, 2);
-        queue.try_send(vec![1, 2]).unwrap();
+        queue
+            .try_send(vec![1, 2], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![3]),
+            queue.try_send(vec![3], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetExhausted)
         );
         drop(receiver.recv().await.unwrap());
-        queue.try_send(vec![3]).unwrap();
+        queue
+            .try_send(vec![3], AppSecurePacketType::AppControl)
+            .unwrap();
     }
 }
