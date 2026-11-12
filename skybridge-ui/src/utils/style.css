@@ -549,7 +549,7 @@ scrolledwindow {
 }
 
 .settings-row-value {
-    color: rgba(236, 241, 255, 0.72);
+    color: @sb-text-secondary;
     font-size: 0.84em;
     font-weight: 500;
 }
@@ -576,7 +576,7 @@ scrolledwindow {
 .settings-segment {
     border-radius: 10px;
     padding: 8px 12px;
-    color: rgba(236, 241, 255, 0.72);
+    color: @sb-text-secondary;
     font-size: 0.84em;
     font-weight: 600;
 }
@@ -979,7 +979,7 @@ preferencesgroup {
 }
 
 .prompt-card {
-    background-color: @window_fg_color;
+    background-color: @window_bg_color;
     border: 1px solid transparent;
     border-radius: 22px;
     padding: 22px;
@@ -987,18 +987,18 @@ preferencesgroup {
 }
 
 .prompt-title {
-    color: #2f3341;
+    color: @window_fg_color;
     font-size: 1.25em;
     font-weight: 700;
 }
 
 .prompt-body {
-    color: rgba(47, 51, 65, 0.62);
+    color: @sb-text-secondary;
     font-size: 0.94em;
 }
 
 .prompt-secondary-action {
-    color: rgba(47, 51, 65, 0.76);
+    color: @window_fg_color;
     border-radius: 999px;
     padding: 8px 16px;
 }
@@ -1970,3 +1970,6 @@ preferencesgroup {
 /* Device metadata uses the same readable foreground in both desktop themes. */
 .device-card-subtitle { color: @sb-text-secondary; }
 .device-card-row { padding: 16px; border-radius: 12px; background-color: alpha(@window_fg_color, 0.04); border: 1px solid @sb-border; }
+
+/* GTK's dim-label opacity would otherwise attenuate the secondary color twice. */
+.main-window .dim-label { opacity: 1; color: @sb-text-secondary; }

@@ -6457,6 +6457,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         runtime.clone(),
         transfer_engine.clone(),
         transfers_page.clone(),
+        &dashboard_page,
     );
     app.connect_shutdown(move |_| transfer_activity.stop());
 

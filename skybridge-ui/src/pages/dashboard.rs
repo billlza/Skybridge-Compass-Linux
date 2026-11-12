@@ -803,6 +803,10 @@ impl DashboardPage {
         *self.stats.borrow_mut() = stats;
     }
 
+    pub fn update_transfer_count(&self, count: usize) {
+        self.transfers_label.set_text(&count.to_string());
+    }
+
     /// Update only the health indicator using measured CPU/memory utilization.
     pub fn update_system_load(&self, cpu: Option<f64>, memory: Option<f64>) {
         let health = cpu.zip(memory).map(|(cpu, memory)| {

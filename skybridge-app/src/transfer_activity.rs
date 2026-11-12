@@ -1,7 +1,7 @@
 //! Bounded live projection of the existing transfer engine onto the GTK page.
 use gtk4::glib;
 use skybridge_core::transfer::FileTransferEngine;
-use skybridge_ui::TransfersPage;
+use skybridge_ui::{DashboardPage, TransfersPage};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -12,6 +12,7 @@ pub(crate) struct Controller {
     runtime: Arc<tokio::runtime::Runtime>,
     engine: Arc<FileTransferEngine>,
     page: Rc<TransfersPage>,
+    dashboard: std::rc::Weak<DashboardPage>,
     timer: RefCell<Option<glib::SourceId>>,
     task: RefCell<Option<tokio::task::AbortHandle>>,
     stopped: Cell<bool>,
@@ -21,11 +22,13 @@ impl Controller {
         runtime: Arc<tokio::runtime::Runtime>,
         engine: Arc<FileTransferEngine>,
         page: Rc<TransfersPage>,
+        dashboard: &Rc<DashboardPage>,
     ) -> Rc<Self> {
         let owner = Rc::new(Self {
             runtime,
             engine,
             page,
+            dashboard: Rc::downgrade(dashboard),
             timer: RefCell::new(None),
             task: RefCell::new(None),
             stopped: Cell::new(false),
@@ -58,7 +61,12 @@ impl Controller {
             };
             owner.task.borrow_mut().take();
             match result {
-                Ok((transfers, total)) => owner.page.update_transfers(&transfers, total),
+                Ok((transfers, total)) => {
+                    owner.page.update_transfers(&transfers, total);
+                    if let Some(dashboard) = owner.dashboard.upgrade() {
+                        dashboard.update_transfer_count(total);
+                    }
+                }
                 Err(error) => {
                     tracing::error!(%error, "Transfer status worker failed");
                     owner.page.set_unavailable();
