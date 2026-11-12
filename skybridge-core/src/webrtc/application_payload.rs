@@ -12,6 +12,8 @@ pub enum DecodedApplicationPayload {
     FileTransfer(CrossNetworkFileTransferMessage),
     /// Remote video or control message.
     Remote(RemoteMessageWire),
+    /// Video frame, decoded from Apple's binary or legacy JSON wire.
+    Screen(super::ScreenDataWire),
 }
 
 /// Failure to bind a payload schema to its authenticated subsystem.
@@ -26,6 +28,9 @@ pub enum ApplicationPayloadError {
     /// This router has no admitted audio handler.
     #[error("authenticated audio requires an active negotiated audio receiver")]
     AudioReceiverRequired,
+    /// Invalid binary screen data; this cannot fall back to JSON parsing.
+    #[error(transparent)]
+    ScreenFrame(#[from] super::ScreenFrameWireError),
 }
 
 impl RemoteMessageWire {
@@ -54,12 +59,23 @@ pub fn decode_application_payload(
             .map(DecodedApplicationPayload::FileTransfer)
             .map_err(|_| ApplicationPayloadError::Malformed),
         AppSecurePacketType::RemoteControl | AppSecurePacketType::RemoteDesktop => {
+            if packet_type == AppSecurePacketType::RemoteDesktop && bytes.starts_with(b"SBRF") {
+                return super::decode_binary_screen_frame(bytes)
+                    .map(DecodedApplicationPayload::Screen)
+                    .map_err(ApplicationPayloadError::from);
+            }
             let message: RemoteMessageWire =
                 serde_json::from_slice(bytes).map_err(|_| ApplicationPayloadError::Malformed)?;
             if message.app_secure_packet_type() != packet_type {
                 return Err(ApplicationPayloadError::PacketTypeMismatch);
             }
-            Ok(DecodedApplicationPayload::Remote(message))
+            if message.msg_type == RemoteMessageTypeWire::ScreenData {
+                serde_json::from_slice(&message.payload)
+                    .map(DecodedApplicationPayload::Screen)
+                    .map_err(|_| ApplicationPayloadError::Malformed)
+            } else {
+                Ok(DecodedApplicationPayload::Remote(message))
+            }
         }
         AppSecurePacketType::RemoteDesktopAudio => {
             Err(ApplicationPayloadError::AudioReceiverRequired)
@@ -92,12 +108,21 @@ mod tests {
         assert!(decode_application_payload(AppSecurePacketType::AppControl, &file).is_err());
         let screen = serde_json::to_vec(&RemoteMessageWire {
             msg_type: RemoteMessageTypeWire::ScreenData,
-            payload: vec![1, 2, 3],
+            payload: serde_json::to_vec(&super::super::ScreenDataWire {
+                width: 1,
+                height: 1,
+                image_data: vec![1, 2, 3, 255],
+                timestamp: 1.0,
+                format: Some("bgra".to_owned()),
+                is_sync_frame: Some(true),
+                sequence_number: Some(1),
+            })
+            .unwrap(),
         })
         .unwrap();
         assert!(matches!(
             decode_application_payload(AppSecurePacketType::RemoteDesktop, &screen),
-            Ok(DecodedApplicationPayload::Remote(_))
+            Ok(DecodedApplicationPayload::Screen(_))
         ));
         assert!(matches!(
             decode_application_payload(AppSecurePacketType::RemoteControl, &screen),
@@ -106,5 +131,28 @@ mod tests {
         assert!(
             decode_application_payload(AppSecurePacketType::RemoteDesktopAudio, &control).is_err()
         );
+    }
+    #[test]
+    fn apple_binary_video_is_admitted_only_by_its_authenticated_lane() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/apple-screen-frame-wire.json"
+        ))
+        .unwrap();
+        let bytes = hex::decode(vectors["frames"][1]["hex"].as_str().unwrap()).unwrap();
+        assert!(
+            matches!(decode_application_payload(AppSecurePacketType::RemoteDesktop, &bytes),
+            Ok(DecodedApplicationPayload::Screen(frame)) if frame.width == 3 && frame.height == 2)
+        );
+        for packet_type in [
+            AppSecurePacketType::AppControl,
+            AppSecurePacketType::FileTransfer,
+            AppSecurePacketType::RemoteControl,
+        ] {
+            assert!(decode_application_payload(packet_type, &bytes).is_err());
+        }
+        assert!(matches!(
+            decode_application_payload(AppSecurePacketType::RemoteDesktop, &bytes[..8]),
+            Err(ApplicationPayloadError::ScreenFrame(_))
+        ));
     }
 }

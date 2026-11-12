@@ -64,8 +64,7 @@ jobs:
           SB_ENABLE_QPERIAPT=1 cargo run -p skybridge-core --example qperiapt_runtime_probe --locked
       - name: Build and exercise native desktop boundaries
         run: |
-          cargo build -p skybridge-app --all-features --locked
-          cargo build -p skybridge-core --examples --all-features --locked
+          cargo build --workspace --all-targets --all-features --locked
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
           bash scripts/native-runtime-check.sh
       - name: Exercise the pinned tray migration over D-Bus

@@ -7,11 +7,17 @@ mod app_secure_envelope;
 mod application_payload;
 mod file_transfer_wire;
 mod remote_wire;
+mod screen_frame_wire;
 mod serde_bytes_flex;
 mod signaling;
 #[cfg(feature = "webrtc")]
 mod signaling_rest;
 mod stream_config_wire;
+
+pub use screen_frame_wire::{
+    MAX_SCREEN_DIMENSION, MAX_SCREEN_ENCODED_BYTES, MAX_SCREEN_PIXELS, ScreenFrameWireError,
+    decode_binary_screen_frame,
+};
 
 #[cfg(feature = "webrtc")]
 mod cross_network_manager;

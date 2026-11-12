@@ -40,6 +40,8 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 url = { workspace = true, optional = true }
 
 [features]
-default = ["webrtc", "audio"]
+default = ["webrtc", "audio", "vaapi-real"]
+ffmpeg = ["skybridge-core/ffmpeg"]
+vaapi-real = ["ffmpeg", "skybridge-core/vaapi-real"]
 audio = ["skybridge-core/audio"]
 webrtc = ["skybridge-core/webrtc", "url"]

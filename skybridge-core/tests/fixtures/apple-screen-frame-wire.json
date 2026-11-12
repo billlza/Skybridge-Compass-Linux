@@ -1,0 +1,49 @@
+{
+  "source": "Sources/SkyBridgeCore/RemoteControl/RemoteDesktopScreenFrameWire.swift",
+  "source_sha256": "9f4455dd94b66e8291c5889408616ea9ae73e2cadadda99d3ed5e6544129de2e",
+  "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)\nTarget: arm64-apple-macosx26.0",
+  "frames": [
+    {
+      "format": "h264",
+      "height": 2,
+      "hex": "5342524601020001000000030000000200060a24182028480000000700000001658884",
+      "is_sync_frame": true,
+      "name": "v1-h264-idr",
+      "payload_hex": "00000001658884",
+      "timestamp": 1700000000.125,
+      "width": 3
+    },
+    {
+      "format": "bgra",
+      "height": 2,
+      "hex": "5342524602040001000000030000000200060a2418202848000000000000002a00000018000102030405060708090a0b0c0d0e0f1011121314151617",
+      "is_sync_frame": true,
+      "name": "v2-bgra",
+      "payload_hex": "000102030405060708090a0b0c0d0e0f1011121314151617",
+      "sequence_number": "42",
+      "timestamp": 1700000000.125,
+      "width": 3
+    },
+    {
+      "format": "hevc",
+      "height": 2,
+      "hex": "5342524602030001000000030000000200060a2418202848ffffffffffffffff000000080000000126010203",
+      "is_sync_frame": true,
+      "name": "v2-hevc-irap",
+      "payload_hex": "0000000126010203",
+      "sequence_number": "18446744073709551615",
+      "timestamp": 1700000000.125,
+      "width": 3
+    },
+    {
+      "format": "jpeg",
+      "height": 2,
+      "hex": "5342524601010001000000030000000200060a241820284800000004ffd8ffd9",
+      "is_sync_frame": true,
+      "name": "v1-jpeg",
+      "payload_hex": "ffd8ffd9",
+      "timestamp": 1700000000.125,
+      "width": 3
+    }
+  ]
+}

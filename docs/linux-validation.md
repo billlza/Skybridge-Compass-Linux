@@ -30,6 +30,13 @@ remains an error. The application does not set a process-global default store.
 The native check reads an item created independently by `secret-tool`, verifies
 persistent updates and deletion, and checks that an unrelated item survives.
 
+The application now forwards FFmpeg and real VAAPI features into the core, and
+includes them in its default desktop build. HEVC decode and the existing real
+VAAPI backend are therefore available to the application instead of being
+reachable only when building the entire workspace with all features. Hardware
+selection still requires a successful device capability probe; this does not
+validate GPU hardware on NCC or enable the NVENC stub.
+
 ## Live application wire
 
 The shared handshake channel previously sent bare AES-GCM on both TCP and WebRTC.
@@ -40,6 +47,18 @@ router; JSON shape cannot reinterpret it as a different subsystem. Authenticatio
 precedes replay admission. Replay state resets only after verified rekey Finished.
 TCP explicitly selects its existing, distinct Apple AEAD contract at construction.
 There is no packet-driven fallback between the two formats.
+
+Apple now emits SBRF v1/v2 binary screen frames. The native application and
+screen receiver accept that wire in the authenticated remote-desktop lane and
+feed the existing bounded native decoder worker. JSON screen frames remain the
+explicit legacy representation in that same lane. The decoder enforces exact
+lengths, header flags and the existing dimensions/pixel/encoded-byte budgets
+before copying the image. `apple-screen-frame-wire.json` contains vectors
+emitted by the unmodified Apple codec, records its source hash, and can be
+regenerated with `scripts/export_screen_frame_contract.py --apple-root PATH
+--output skybridge-core/tests/fixtures/apple-screen-frame-wire.json` on macOS.
+These frame tests do not establish dedicated SBC2 DataChannel assembly or a
+physical peer session.
 
 ## Required checks and evidence limits
 

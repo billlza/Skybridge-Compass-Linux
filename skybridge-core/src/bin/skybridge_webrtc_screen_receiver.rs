@@ -24,11 +24,10 @@ use skybridge_core::remote::{
     supported_remote_video_formats,
 };
 use skybridge_core::webrtc::{
-    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, RemoteMessageTypeWire, ScreenDataWire,
-    SignalingControlClient, SignalingUserAuthContext, SignalingVersionInfo,
-    WebRtcCrossNetworkHandle, WebRtcCrossNetworkManager, WebRtcSignalingClientConfig,
-    WebRtcStartParams, preferred_turn_uri_for_webrtc_rs, should_initiate_pqc_rekey,
-    signaling_websocket_url,
+    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, ScreenDataWire, SignalingControlClient,
+    SignalingUserAuthContext, SignalingVersionInfo, WebRtcCrossNetworkHandle,
+    WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
+    preferred_turn_uri_for_webrtc_rs, should_initiate_pqc_rekey, signaling_websocket_url,
 };
 use tokio::time::{Instant, interval};
 use tracing::info;
@@ -431,25 +430,15 @@ async fn main() -> Result<()> {
                             continue;
                         }
 
-                        let skybridge_core::webrtc::DecodedApplicationPayload::Remote(msg) = decoded else {
-                            bail!("screen receiver received a different authenticated subsystem");
+                        let screen = match decoded {
+                            skybridge_core::webrtc::DecodedApplicationPayload::Screen(screen) => screen,
+                            skybridge_core::webrtc::DecodedApplicationPayload::Remote(_) => continue,
+                            _ => bail!("screen receiver received a different authenticated subsystem"),
                         };
-
                         remote_messages_seen += 1;
                         if remote_messages_seen <= 10 {
-                            reporter.append(format!(
-                                "remote-message type={:?} bytes={}",
-                                msg.msg_type,
-                                data.len()
-                            ))?;
+                            reporter.append(format!("screen-message bytes={}", data.len()))?;
                         }
-
-                        if msg.msg_type != RemoteMessageTypeWire::ScreenData {
-                            continue;
-                        }
-
-                        let screen: ScreenDataWire = serde_json::from_slice(&msg.payload)
-                            .context("malformed authenticated screenData")?;
 
                         let format = normalized_format(&screen);
                         if format != last_format {

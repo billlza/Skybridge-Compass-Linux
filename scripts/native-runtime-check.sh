@@ -14,6 +14,7 @@ if [[ ${1:-} != --session ]]; then
     (umask 077; mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME")
     export SKYBRIDGE_ISOLATED_DISPLAY=1
     export XDG_SESSION_TYPE=x11
+    export GSK_RENDERER=cairo
     unset WAYLAND_DISPLAY
     xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
         dbus-run-session -- bash "$0" --session

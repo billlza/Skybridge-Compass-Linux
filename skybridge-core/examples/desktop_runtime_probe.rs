@@ -72,6 +72,25 @@ async fn main() -> anyhow::Result<()> {
         let encoded = encoder.encode(&frame).await?;
         ensure!(!encoded.data.is_empty(), "encoder produced no bytes");
         let encoded_bytes = encoded.data.len();
+        // Exercise the production authenticated-subsystem router with a complete
+        // SBRF v2 frame containing pixels encoded by the native H.264 backend.
+        let mut wire = Vec::with_capacity(36 + encoded.data.len());
+        wire.extend_from_slice(b"SBRF");
+        wire.extend_from_slice(&[2, 2, 0, 1]);
+        wire.extend_from_slice(&encoded.width.to_be_bytes());
+        wire.extend_from_slice(&encoded.height.to_be_bytes());
+        wire.extend_from_slice(&0_u64.to_be_bytes());
+        wire.extend_from_slice(&1_u64.to_be_bytes());
+        wire.extend_from_slice(&u32::try_from(encoded.data.len())?.to_be_bytes());
+        wire.extend_from_slice(&encoded.data);
+        let skybridge_core::webrtc::DecodedApplicationPayload::Screen(screen_frame) =
+            skybridge_core::webrtc::decode_application_payload(
+                skybridge_core::webrtc::AppSecurePacketType::RemoteDesktop,
+                &wire,
+            )?
+        else {
+            anyhow::bail!("native video was routed to a different subsystem");
+        };
         let mut decoder = AutoDecoder::new()?;
         let decoded = decoder.decode(&UltraStreamFrame {
             codec: UltraStreamCodec::H264,
@@ -79,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
             timestamp_ms: 0,
             width: encoded.width.try_into()?,
             height: encoded.height.try_into()?,
-            data: encoded.data,
+            data: screen_frame.image_data,
         })?;
         let UltraStreamDecodedFrame::Bgra {
             width,
@@ -102,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(serde_json::json!({
             "capture": "x11-mit-shm", "codec": "h264-software",
             "width": width, "height": height, "encoded_bytes": encoded_bytes,
-            "decoded_bytes": data.len(), "native_pixels_verified": true
+            "decoded_bytes": data.len(), "native_pixels_verified": true, "screen_wire": "SBRF-v2"
         }))
     }
     .await;

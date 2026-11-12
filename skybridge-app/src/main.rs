@@ -91,10 +91,10 @@ use skybridge_ui::{
 use skybridge_core::webrtc::{
     CrossNetworkEvent, CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, IceConfig,
     KeyboardEventWire, MouseEventTypeWire, MouseEventWire, ProtocolIdentityBinding,
-    RemoteMessageTypeWire, ScreenDataWire, SignalingControlClient, SignalingControlError,
-    SignalingUserAuthContext, SignalingVersionInfo, TurnCredentialResponse,
-    WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
-    preferred_turn_uri_with_override, should_initiate_pqc_rekey, signaling_websocket_url,
+    RemoteMessageTypeWire, SignalingControlClient, SignalingControlError, SignalingUserAuthContext,
+    SignalingVersionInfo, TurnCredentialResponse, WebRtcCrossNetworkManager,
+    WebRtcSignalingClientConfig, WebRtcStartParams, preferred_turn_uri_with_override,
+    should_initiate_pqc_rekey, signaling_websocket_url,
 };
 #[cfg(feature = "webrtc")]
 use url::Url;
@@ -4882,74 +4882,78 @@ async fn handle_webrtc_app_payload(
         return Ok(WebRtcPayloadOutcome::Activity);
     }
 
-    // 2) Remote desktop/control messages (macOS/iOS JSON wire)
-    if let skybridge_core::webrtc::DecodedApplicationPayload::Remote(msg) = decoded {
-        match msg.msg_type {
-            RemoteMessageTypeWire::ScreenData => {
-                if !settings
-                    .device
-                    .capabilities
-                    .contains(&DeviceCapability::RemoteDesktopView)
+    if let skybridge_core::webrtc::DecodedApplicationPayload::Screen(screen) = decoded {
+        if !settings
+            .device
+            .capabilities
+            .contains(&DeviceCapability::RemoteDesktopView)
+        {
+            return Err("remote screen viewing is disabled locally".to_string());
+        }
+        exact_trusted_webrtc_peer(handle, state).await?;
+        if settings.remote_desktop.require_confirmation
+            && !remote_view_is_approved(handle, state).await?
+        {
+            return Ok(WebRtcPayloadOutcome::Activity);
+        }
+        let mut session_shutdown = state.shutdown.subscribe();
+        let decode = async {
+            let decoder = match remote_video_state {
+                Some(decoder) => decoder,
+                None => remote_video_state.insert(RemoteJsonVideoWorker::new(session_id)?),
+            };
+            decoder.decode_screen_data(screen, liveness_deadline).await
+        };
+        let decoded =
+            await_stream_send_or_shutdown(services_shutdown, &mut session_shutdown, decode).await;
+        let Some(decoded) = decoded else {
+            if let Some(decoder) = remote_video_state {
+                decoder.request_stop();
+            }
+            return Ok(WebRtcPayloadOutcome::Stopped);
+        };
+        match decoded {
+            Ok(Some(frame)) => {
+                if service_shutdown_requested(services_shutdown)
+                    || service_shutdown_requested(&session_shutdown)
+                    || state.closed.load(Ordering::Acquire)
                 {
-                    return Err("remote screen viewing is disabled locally".to_string());
-                }
-                exact_trusted_webrtc_peer(handle, state).await?;
-                if settings.remote_desktop.require_confirmation
-                    && !remote_view_is_approved(handle, state).await?
-                {
-                    return Ok(WebRtcPayloadOutcome::Activity);
-                }
-                let screen = serde_json::from_slice::<ScreenDataWire>(&msg.payload)
-                    .map_err(|error| format!("invalid screen-data wire: {error}"))?;
-                let mut session_shutdown = state.shutdown.subscribe();
-                let decode = async {
-                    let decoder = match remote_video_state {
-                        Some(decoder) => decoder,
-                        None => remote_video_state.insert(RemoteJsonVideoWorker::new(session_id)?),
-                    };
-                    decoder.decode_screen_data(screen, liveness_deadline).await
-                };
-                let decoded =
-                    await_stream_send_or_shutdown(services_shutdown, &mut session_shutdown, decode)
-                        .await;
-                let Some(decoded) = decoded else {
                     if let Some(decoder) = remote_video_state {
                         decoder.request_stop();
                     }
                     return Ok(WebRtcPayloadOutcome::Stopped);
-                };
-                match decoded {
-                    Ok(Some(frame)) => {
-                        if service_shutdown_requested(services_shutdown)
-                            || service_shutdown_requested(&session_shutdown)
-                            || state.closed.load(Ordering::Acquire)
-                        {
-                            if let Some(decoder) = remote_video_state {
-                                decoder.request_stop();
-                            }
-                            return Ok(WebRtcPayloadOutcome::Stopped);
-                        }
-                        let current = state.runtime_settings.require_current()?;
-                        require_remote_view_delivery_policy(settings, &current)?;
-                        let frame = RemoteDesktopBgraFrame {
-                            connection_id: session_id.to_string(),
-                            width: frame.width,
-                            height: frame.height,
-                            bgra: frame.bgra,
-                        };
-                        match remote_frame_tx.try_send(frame) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::debug!("dropping stale remote video frame");
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                return Err("remote video display queue is closed".to_string());
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => return Err(format!("remote screen decode rejected: {error}")),
                 }
+                let current = state.runtime_settings.require_current()?;
+                require_remote_view_delivery_policy(settings, &current)?;
+                let frame = RemoteDesktopBgraFrame {
+                    connection_id: session_id.to_string(),
+                    width: frame.width,
+                    height: frame.height,
+                    bgra: frame.bgra,
+                };
+                match remote_frame_tx.try_send(frame) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        tracing::debug!("dropping stale remote video frame");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Err("remote video display queue is closed".to_string());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Err(format!("remote screen decode rejected: {error}")),
+        }
+        return Ok(WebRtcPayloadOutcome::Activity);
+    }
+
+    // 2) Remote desktop/control messages (macOS/iOS JSON wire)
+    if let skybridge_core::webrtc::DecodedApplicationPayload::Remote(msg) = decoded {
+        match msg.msg_type {
+            RemoteMessageTypeWire::ScreenData => {
+                return Err(
+                    "screen data was routed outside the authenticated video lane".to_string(),
+                );
             }
             RemoteMessageTypeWire::MouseEvent => {
                 if !settings.remote_desktop.allow_control {
