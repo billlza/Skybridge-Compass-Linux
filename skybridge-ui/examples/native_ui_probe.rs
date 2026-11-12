@@ -164,6 +164,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let dashboard = DashboardPage::new();
+    let account_counter = descendants(dashboard.widget.upcast_ref())
+        .into_iter()
+        .find_map(|w| {
+            w.downcast::<gtk::Label>().ok().filter(|label| {
+                label.tooltip_text().as_deref()
+                    == Some(skybridge_ui::utils::text(
+                        "Online devices in the synchronized account roster",
+                    ))
+            })
+        })
+        .expect("account online counter");
+    assert_eq!(account_counter.text(), "—");
+    let roster = skybridge_core::account_devices::AccountDeviceList {
+        generated_at: 1,
+        caller_device_id: "peer".into(),
+        truncated: false,
+        devices: vec![skybridge_core::account_devices::AccountDeviceRecord {
+            device_id: "peer".into(),
+            device_name: Some("Account peer".into()),
+            status: "active".into(),
+            protocol_signing_algorithm: "ed25519".into(),
+            protocol_public_key_fingerprint: "a".repeat(64),
+            platform: Some("linux".into()),
+            device_model: None,
+            os_version: None,
+            app_version: None,
+            last_seen_at: Some(1),
+            online: true,
+            is_caller: true,
+        }],
+    };
+    dashboard
+        .account_devices
+        .render(Some(&roster), "synced", 1, false, true);
+    assert_eq!(account_counter.text(), "1");
+    dashboard.update_devices(&[]);
+    assert_eq!(
+        account_counter.text(),
+        "1",
+        "LAN discovery must not overwrite account presence"
+    );
+    dashboard
+        .account_devices
+        .render(None, "expired", 1, false, true);
+    assert_eq!(
+        account_counter.text(),
+        "—",
+        "expired presence is unknown, not offline"
+    );
     let remote = RemotePage::new();
     let update = |streaming, phase| ConnectionUpdate {
         message: "test session".into(),

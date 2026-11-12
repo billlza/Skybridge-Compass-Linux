@@ -4,6 +4,7 @@ use skybridge_core::account_devices::{AccountDeviceList, AccountDeviceRecord};
 use std::{cell::RefCell, rc::Rc};
 
 type RemovalCallback = Rc<dyn Fn(AccountDeviceRecord, u64)>;
+type CountCallback = Rc<dyn Fn(Option<usize>)>;
 
 /// Native account-device list shared by the Settings account section.
 pub struct AccountDevicesPanel {
@@ -14,6 +15,7 @@ pub struct AccountDevicesPanel {
     status: gtk::Label,
     rows: gtk::Box,
     removal: Rc<RefCell<Option<RemovalCallback>>>,
+    count_changed: RefCell<Option<CountCallback>>,
     compact: bool,
     manage: bool,
 }
@@ -84,6 +86,7 @@ impl AccountDevicesPanel {
             status,
             rows,
             removal: Rc::new(RefCell::new(None)),
+            count_changed: RefCell::new(None),
             compact,
             manage,
         }
@@ -92,6 +95,11 @@ impl AccountDevicesPanel {
     /// Bind the application-owned operation, not a separate account implementation.
     pub fn connect_remove(&self, callback: impl Fn(AccountDeviceRecord, u64) + 'static) {
         *self.removal.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    /// Bind a summary to this exact account snapshot, including unavailable state.
+    pub fn connect_online_count(&self, callback: impl Fn(Option<usize>) + 'static) {
+        *self.count_changed.borrow_mut() = Some(Rc::new(callback));
     }
 
     /// Show only real snapshots; errors remain explicit and never create a successful empty list.
@@ -104,6 +112,15 @@ impl AccountDevicesPanel {
         can_refresh: bool,
     ) {
         self.status.set_label(status);
+        if let Some(callback) = self.count_changed.borrow().as_ref() {
+            callback(snapshot.map(|snapshot| {
+                snapshot
+                    .devices
+                    .iter()
+                    .filter(|device| device.online)
+                    .count()
+            }));
+        }
         self.refresh.set_sensitive(!busy && can_refresh);
         while let Some(child) = self.rows.first_child() {
             self.rows.remove(&child);

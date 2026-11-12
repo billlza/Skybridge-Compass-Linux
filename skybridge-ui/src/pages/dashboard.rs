@@ -231,7 +231,7 @@ impl DashboardPage {
         let (devices_card, devices_label) = Self::create_status_card(
             "computer-symbolic",
             utils::text("Online Devices"),
-            "0",
+            "—",
             "card-devices",
         );
         let (sessions_card, sessions_label) = Self::create_status_card(
@@ -268,6 +268,19 @@ impl DashboardPage {
         dashboard.hero_slot.append(&ambient_panel);
         let account_devices =
             Rc::new(crate::pages::account_devices::AccountDevicesPanel::summary());
+        {
+            let label = devices_label.clone();
+            label.set_tooltip_text(Some(utils::text(
+                "Online devices in the synchronized account roster",
+            )));
+            account_devices.connect_online_count(move |count| {
+                label.set_text(
+                    &count
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "—".into()),
+                );
+            });
+        }
         dashboard
             .widget
             .insert_child_after(&account_devices.widget, Some(&dashboard.hero_slot));
@@ -874,7 +887,6 @@ impl DashboardPage {
 
         // Update count
         let online_count = devices.iter().filter(|d| d.is_online).count() as u32;
-        self.devices_label.set_text(&online_count.to_string());
 
         let callback = self.on_device_connect.borrow().clone();
         // Add device rows

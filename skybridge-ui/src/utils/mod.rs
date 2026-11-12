@@ -26,6 +26,7 @@ pub fn localized_text<'a>(zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
 /// Localized labels shared by the live desktop pages.
 pub fn text(source: &str) -> &str {
     let zh = match source {
+        "Online devices in the synchronized account roster" => "已同步账号设备列表中的在线设备",
         "Open preview" => "打开画面",
         "Receiving remote screen" => "正在接收远程画面",
         "USB Inventory" => "USB 设备清单",

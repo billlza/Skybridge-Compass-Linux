@@ -178,11 +178,8 @@ impl Controller {
             .get()
             .is_some_and(|time| time.elapsed() >= Duration::from_secs(90))
         {
-            if let Some(snapshot) = self.snapshot.borrow_mut().as_mut() {
-                for row in &mut snapshot.devices {
-                    row.online = false;
-                }
-            }
+            // Expiry invalidates presence evidence; it does not prove every device offline.
+            self.snapshot.borrow_mut().take();
             self.snapshot_at.set(None);
             *self.status.borrow_mut() = text(
                 "列表已过期，在线状态需重新确认。",
