@@ -1973,3 +1973,7 @@ preferencesgroup {
 
 /* GTK's dim-label opacity would otherwise attenuate the secondary color twice. */
 .main-window .dim-label { opacity: 1; color: @sb-text-secondary; }
+
+/* Dashboard density follows the compact desktop overview. */
+.dashboard .card { min-height: 72px; padding: 14px 16px; }
+.account-device-row.compact { padding: 6px 12px; }

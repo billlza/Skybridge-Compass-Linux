@@ -546,12 +546,12 @@ impl DashboardPage {
     ) -> (gtk::Box, gtk::Label) {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(6)
             .css_classes(vec!["card".to_string(), css_class.to_string()])
             .build();
 
         let icon = utils::image_from_icon_name(icon_name);
-        icon.set_pixel_size(28);
+        icon.set_pixel_size(24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("card-icon");
         card.append(&icon);
@@ -577,12 +577,12 @@ impl DashboardPage {
     fn create_system_status_card() -> (gtk::Box, gtk::Label, gtk::Image) {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(6)
             .css_classes(vec!["card".to_string(), "card-status".to_string()])
             .build();
 
         let icon = utils::image_from_icon_name("emblem-ok-symbolic");
-        icon.set_pixel_size(28);
+        icon.set_pixel_size(24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("status-excellent");
         card.append(&icon);

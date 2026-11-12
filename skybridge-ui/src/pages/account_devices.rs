@@ -50,11 +50,23 @@ impl AccountDevicesPanel {
             "Account devices",
             "アカウントのデバイス",
         )));
-        title.set_hexpand(true);
+        title.set_hexpand(!compact);
         title.set_xalign(0.0);
+        let status = gtk::Label::new(Some(text(
+            "请先登录",
+            "Sign in to manage devices",
+            "ログインしてデバイスを管理",
+        )));
+        status.set_wrap(true);
+        status.set_xalign(0.0);
         let refresh = gtk::Button::with_label(text("刷新", "Refresh", "更新"));
         title.add_css_class("panel-title");
         header.append(&title);
+        if compact {
+            status.set_hexpand(true);
+            status.add_css_class("caption");
+            header.append(&status);
+        }
         header.append(&refresh);
         if compact {
             let all = gtk::Button::with_label(text("查看全部", "View all", "すべて表示"));
@@ -69,15 +81,10 @@ impl AccountDevicesPanel {
             header.append(&manage_button);
         }
         widget.append(&header);
-        let status = gtk::Label::new(Some(text(
-            "请先登录",
-            "Sign in to manage devices",
-            "ログインしてデバイスを管理",
-        )));
-        status.set_wrap(true);
-        status.set_xalign(0.0);
-        widget.append(&status);
-        let rows = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        if !compact {
+            widget.append(&status);
+        }
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, if compact { 6 } else { 10 });
         widget.append(&rows);
         refresh.set_sensitive(false);
         Self {
@@ -136,8 +143,33 @@ impl AccountDevicesPanel {
             .into_iter()
             .take(if self.compact { 4 } else { usize::MAX })
         {
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let row = gtk::Box::new(
+                if self.compact {
+                    gtk::Orientation::Horizontal
+                } else {
+                    gtk::Orientation::Vertical
+                },
+                if self.compact { 12 } else { 4 },
+            );
             row.add_css_class("account-device-row");
+            let text_column = if self.compact {
+                row.add_css_class("compact");
+                let platform = record.platform.as_deref().map(str::to_ascii_lowercase);
+                let icon = crate::utils::image_from_icon_name(match platform.as_deref() {
+                    Some("ios" | "ipados" | "android") => "phone-symbolic",
+                    _ => "computer-symbolic",
+                });
+                icon.set_pixel_size(24);
+                icon.add_css_class("status-good");
+                row.append(&icon);
+                let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                column.set_hexpand(true);
+                column.set_valign(gtk::Align::Center);
+                row.append(&column);
+                column
+            } else {
+                row.clone()
+            };
             let name = record
                 .device_name
                 .as_deref()
@@ -145,9 +177,14 @@ impl AccountDevicesPanel {
                 .unwrap_or(&record.device_id);
             let title = gtk::Label::new(Some(name));
             title.set_xalign(0.0);
-            title.set_wrap(true);
+            title.set_wrap(!self.compact);
+            if self.compact {
+                title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                title.set_max_width_chars(44);
+                title.set_tooltip_text(Some(name));
+            }
             title.add_css_class("heading");
-            row.append(&title);
+            text_column.append(&title);
             let detail = format!(
                 "{} · {} · {}",
                 record.device_model.as_deref().unwrap_or(text(
@@ -160,9 +197,15 @@ impl AccountDevicesPanel {
             );
             let detail_label = gtk::Label::new(Some(&detail));
             detail_label.set_xalign(0.0);
-            detail_label.set_wrap(true);
+            detail_label.set_wrap(!self.compact);
+            if self.compact {
+                detail_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                detail_label.set_max_width_chars(60);
+                detail_label.add_css_class("caption");
+                detail_label.set_tooltip_text(Some(&detail));
+            }
             detail_label.add_css_class("dim-label");
-            row.append(&detail_label);
+            text_column.append(&detail_label);
             let state = format!(
                 "{}{}{}",
                 if record.is_caller {
@@ -182,7 +225,16 @@ impl AccountDevicesPanel {
                 }
             );
             let state_label = gtk::Label::new(Some(&state));
-            state_label.set_xalign(0.0);
+            state_label.set_xalign(if self.compact { 1.0 } else { 0.0 });
+            if self.compact {
+                state_label.set_valign(gtk::Align::Center);
+                state_label.add_css_class("caption");
+                state_label.add_css_class(if record.online {
+                    "status-connected"
+                } else {
+                    "dim-label"
+                });
+            }
             row.append(&state_label);
             if !self.manage {
                 self.rows.append(&row);
