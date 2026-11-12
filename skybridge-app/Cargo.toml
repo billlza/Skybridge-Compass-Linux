@@ -33,6 +33,8 @@ serde.workspace = true
 serde_json.workspace = true
 jpeg-decoder.workspace = true
 chrono.workspace = true
+reqwest.workspace = true
+sysinfo = { version = "0.40.3", default-features = false, features = ["system", "network", "component"] }
 ksni = "0.3.7"
 zbus = { version = "6.2.1", default-features = false, features = ["tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

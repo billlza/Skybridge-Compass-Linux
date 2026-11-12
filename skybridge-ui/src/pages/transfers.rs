@@ -1,5 +1,6 @@
 //! Transfers Page
 
+use crate::utils;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
@@ -64,7 +65,7 @@ impl TransfersPage {
             .xalign(0.0)
             .build();
         let summary_label = gtk::Label::builder()
-            .label("Empty")
+            .label(utils::text("Empty"))
             .css_classes(vec!["caption".to_string(), "page-status".to_string()])
             .build();
         panel_header.append(&panel_title);
@@ -143,7 +144,7 @@ impl TransfersPage {
 
         if transfers.is_empty() {
             self.stack.set_visible_child_name("empty");
-            self.summary_label.set_text("Empty");
+            self.summary_label.set_text(utils::text("Empty"));
             self.top_status_label.set_text("Transfer queue idle");
         } else {
             for transfer in transfers {

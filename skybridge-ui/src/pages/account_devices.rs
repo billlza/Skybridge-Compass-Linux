@@ -14,6 +14,8 @@ pub struct AccountDevicesPanel {
     status: gtk::Label,
     rows: gtk::Box,
     removal: Rc<RefCell<Option<RemovalCallback>>>,
+    compact: bool,
+    manage: bool,
 }
 impl Default for AccountDevicesPanel {
     fn default() -> Self {
@@ -23,8 +25,23 @@ impl Default for AccountDevicesPanel {
 impl AccountDevicesPanel {
     /// Construct a native list without performing I/O.
     pub fn new() -> Self {
+        Self::build(false, true)
+    }
+
+    /// A read-only dashboard projection of the same controller state.
+    pub fn summary() -> Self {
+        Self::build(true, false)
+    }
+
+    /// A complete discovery list; account removal stays in account settings.
+    pub fn discovery() -> Self {
+        Self::build(false, false)
+    }
+
+    fn build(compact: bool, manage: bool) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        widget.add_css_class("settings-panel");
+        widget.add_css_class(if compact { "panel" } else { "settings-panel" });
+        widget.add_css_class("account-devices-panel");
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let title = gtk::Label::new(Some(text(
             "账号设备",
@@ -34,8 +51,21 @@ impl AccountDevicesPanel {
         title.set_hexpand(true);
         title.set_xalign(0.0);
         let refresh = gtk::Button::with_label(text("刷新", "Refresh", "更新"));
+        title.add_css_class("panel-title");
         header.append(&title);
         header.append(&refresh);
+        if compact {
+            let all = gtk::Button::with_label(text("查看全部", "View all", "すべて表示"));
+            all.set_action_name(Some("app.show-account-devices"));
+            header.append(&all);
+        }
+        if !compact && !manage {
+            let manage_button =
+                gtk::Button::with_label(text("管理设备", "Manage devices", "デバイス管理"));
+            manage_button.set_action_name(Some("app.navigate"));
+            manage_button.set_action_target_value(Some(&"settings".to_variant()));
+            header.append(&manage_button);
+        }
         widget.append(&header);
         let status = gtk::Label::new(Some(text(
             "请先登录",
@@ -54,6 +84,8 @@ impl AccountDevicesPanel {
             status,
             rows,
             removal: Rc::new(RefCell::new(None)),
+            compact,
+            manage,
         }
     }
 
@@ -83,8 +115,12 @@ impl AccountDevicesPanel {
             .any(|row| row.is_caller && row.status == "active");
         let mut ordered: Vec<_> = snapshot.devices.iter().collect();
         ordered.sort_by_key(|row| (!row.is_caller, !row.online, row.device_name.clone()));
-        for record in ordered {
+        for record in ordered
+            .into_iter()
+            .take(if self.compact { 4 } else { usize::MAX })
+        {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            row.add_css_class("account-device-row");
             let name = record
                 .device_name
                 .as_deref()
@@ -93,6 +129,7 @@ impl AccountDevicesPanel {
             let title = gtk::Label::new(Some(name));
             title.set_xalign(0.0);
             title.set_wrap(true);
+            title.add_css_class("heading");
             row.append(&title);
             let detail = format!(
                 "{} · {} · {}",
@@ -107,9 +144,10 @@ impl AccountDevicesPanel {
             let detail_label = gtk::Label::new(Some(&detail));
             detail_label.set_xalign(0.0);
             detail_label.set_wrap(true);
+            detail_label.add_css_class("dim-label");
             row.append(&detail_label);
             let state = format!(
-                "{}{} · {}",
+                "{}{}{}",
                 if record.is_caller {
                     text("本机 · ", "This device · ", "このデバイス · ")
                 } else {
@@ -120,11 +158,19 @@ impl AccountDevicesPanel {
                 } else {
                     text("离线", "Offline", "オフライン")
                 },
-                record.status
+                if record.status == "active" {
+                    String::new()
+                } else {
+                    format!(" · {}", record.status)
+                }
             );
             let state_label = gtk::Label::new(Some(&state));
             state_label.set_xalign(0.0);
             row.append(&state_label);
+            if !self.manage {
+                self.rows.append(&row);
+                continue;
+            }
             let remove = gtk::Button::with_label(text(
                 "从账号移除",
                 "Remove from account",

@@ -4,6 +4,7 @@ use crate::components::{
     ShellVariant, UsbRowModel, build_shell_header, build_usb_inventory_panel_with_variant,
     build_usb_row_with_variant,
 };
+use crate::utils;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
@@ -249,7 +250,7 @@ impl UsbPage {
         if devices.is_empty() {
             self.empty_state.set_visible(true);
             self.device_list.set_visible(false);
-            self.panel_summary.set_text("Empty");
+            self.panel_summary.set_text(utils::text("Empty"));
             self.top_status_label.set_text("No USB bridge");
         } else {
             self.empty_state.set_visible(false);

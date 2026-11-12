@@ -99,10 +99,6 @@ impl WatcherHandle {
         self.state.lock().unwrap().protocol_version = value;
     }
 
-    fn set_register_item_error(&self, value: Option<RegisterItemError>) {
-        self.state.lock().unwrap().register_item_error = value;
-    }
-
     async fn wait_for_registration_count_async(
         &self,
         count: usize,

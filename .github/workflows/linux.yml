@@ -65,9 +65,9 @@ jobs:
           printf 'SKYBRIDGE_QPERIAPT_LIBRARY=%s\n' "$SKYBRIDGE_QPERIAPT_LIBRARY" >> "$GITHUB_ENV"
       - name: Build and exercise native desktop boundaries
         run: |
-          cargo build --workspace --all-targets --all-features --locked
+          cargo build --release --workspace --all-features --bins --examples --locked
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
-          bash scripts/native-runtime-check.sh
+          SKYBRIDGE_RUNTIME_PROFILE=release bash scripts/native-runtime-check.sh
       - name: Exercise the pinned tray migration over D-Bus
         run: |
           dbus-run-session -- cargo test --manifest-path vendor/ksni/Cargo.toml --lib --test tokio --locked -- --test-threads=1

@@ -4,6 +4,9 @@
 #[cfg(target_os = "linux")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
     use anyhow::{Context, ensure};
     use skybridge_core::remote::ultrastream::{UltraStreamDecoder, UltraStreamFrame};
     use skybridge_core::remote::{

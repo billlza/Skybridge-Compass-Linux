@@ -65,7 +65,7 @@ impl LoginPage {
         content.append(&title);
 
         let subtitle = gtk::Label::builder()
-            .label("Select sign-in method")
+            .label(utils::text("Select sign-in method"))
             .css_classes(vec!["dim-label".to_string(), "login-subtitle".to_string()])
             .build();
         content.append(&subtitle);
@@ -98,25 +98,25 @@ impl LoginPage {
             .build();
 
         let email_entry = gtk::Entry::builder()
-            .placeholder_text("Email")
+            .placeholder_text(utils::text("Email"))
             .input_purpose(gtk::InputPurpose::Email)
             .build();
         email_form.append(&email_entry);
 
         let password_entry = gtk::PasswordEntry::builder()
-            .placeholder_text("Password")
+            .placeholder_text(utils::text("Password"))
             .show_peek_icon(true)
             .build();
         email_form.append(&password_entry);
 
         let login_button = gtk::Button::builder()
-            .label("Sign in with Email")
+            .label(utils::text("Sign in with Email"))
             .css_classes(vec!["suggested-action".to_string()])
             .build();
         email_form.append(&login_button);
 
         let register_button = gtk::Button::builder()
-            .label("Create Account")
+            .label(utils::text("Create Account"))
             .css_classes(vec!["flat".to_string()])
             .build();
         email_form.append(&register_button);
@@ -129,25 +129,25 @@ impl LoginPage {
             .build();
 
         let phone_entry = gtk::Entry::builder()
-            .placeholder_text("Phone number (+86...)")
+            .placeholder_text(utils::text("Phone number (+86...)"))
             .input_purpose(gtk::InputPurpose::Phone)
             .build();
         phone_form.append(&phone_entry);
 
         let phone_code_entry = gtk::Entry::builder()
-            .placeholder_text("SMS code")
+            .placeholder_text(utils::text("SMS code"))
             .input_purpose(gtk::InputPurpose::Digits)
             .build();
         phone_form.append(&phone_code_entry);
 
         let send_code_button = gtk::Button::builder()
-            .label("Send sign-in code")
+            .label(utils::text("Send sign-in code"))
             .css_classes(vec!["flat".to_string()])
             .build();
         phone_form.append(&send_code_button);
 
         let phone_login_button = gtk::Button::builder()
-            .label("Verify Sign In")
+            .label(utils::text("Verify Sign In"))
             .css_classes(vec!["suggested-action".to_string()])
             .build();
         phone_form.append(&phone_login_button);
@@ -161,7 +161,7 @@ impl LoginPage {
         form.append(&separator);
 
         let apple_button = gtk::Button::builder()
-            .label("Sign in with Apple")
+            .label(utils::text("Sign in with Apple"))
             .css_classes(vec!["suggested-action".to_string()])
             .build();
         form.append(&apple_button);
@@ -178,6 +178,17 @@ impl LoginPage {
             .visible(false)
             .build();
         form.append(&status_label);
+
+        let password_focus = password_entry.clone();
+        email_entry.connect_activate(move |_| {
+            password_focus.grab_focus();
+        });
+        let submit = login_button.clone();
+        password_entry.connect_activate(move |_| {
+            if submit.is_sensitive() {
+                submit.emit_clicked();
+            }
+        });
 
         content.append(&form);
         root.append(&content);
@@ -203,7 +214,7 @@ impl LoginPage {
         let password = self.password_entry.clone();
 
         self.login_button.connect_clicked(move |_| {
-            let email_text = email.text().to_string();
+            let email_text = email.text().trim().to_string();
             let password_text = password.text().to_string();
             callback(email_text, password_text);
         });
@@ -215,7 +226,7 @@ impl LoginPage {
         let password = self.password_entry.clone();
 
         self.register_button.connect_clicked(move |_| {
-            let email_text = email.text().to_string();
+            let email_text = email.text().trim().to_string();
             let password_text = password.text().to_string();
             callback(email_text, password_text);
         });

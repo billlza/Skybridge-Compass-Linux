@@ -900,6 +900,7 @@ async fn dynamic_ice_config(
 #[cfg(feature = "webrtc")]
 mod account_devices;
 mod autostart_linux;
+mod desktop_data;
 mod tray;
 mod ui_capture;
 
@@ -912,6 +913,9 @@ enum AuthUiEvent {
 }
 
 enum DashboardUiEvent {
+    DiscoveryState {
+        enabled: bool,
+    },
     ConnectionStatus(ConnectionUpdate),
     CrossNetworkCode {
         code: String,
@@ -931,6 +935,7 @@ enum DashboardUiEvent {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DashboardEventKey {
+    DiscoveryState,
     CrossNetworkCode(String),
     #[cfg(feature = "webrtc")]
     CrossNetworkPeerHint(String),
@@ -942,6 +947,7 @@ enum DashboardEventKey {
 impl DashboardEventKey {
     fn for_event(event: &DashboardUiEvent) -> Self {
         match event {
+            DashboardUiEvent::DiscoveryState { .. } => Self::DiscoveryState,
             DashboardUiEvent::ConnectionStatus(update) => Self::Connection(
                 update
                     .connection_id
@@ -1084,6 +1090,7 @@ fn dashboard_event_is_terminal(event: &DashboardUiEvent) -> bool {
 
 fn dashboard_event_is_evictable_progress(event: &DashboardUiEvent) -> bool {
     match event {
+        DashboardUiEvent::DiscoveryState { .. } => true,
         DashboardUiEvent::ConnectionStatus(update) => update.phase != ConnectionPhase::Failed,
         #[cfg(feature = "webrtc")]
         DashboardUiEvent::CrossNetworkPeerHint { .. }
@@ -5897,6 +5904,8 @@ async fn drain_owner_cleanup_tasks_until(
 
 /// Sidebar UI handles
 struct Sidebar {
+    avatar_picture: gtk::Picture,
+    avatar_monogram: gtk::Label,
     widget: gtk::Box,
     user_name: gtk::Label,
     user_id: gtk::Label,
@@ -6350,14 +6359,40 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     );
     view_stack.add_titled(&settings_page.widget, Some("settings"), "Settings");
 
-    let avatar_controller = account_avatar::Controller::new(&settings_page, runtime.clone());
+    let desktop_data =
+        desktop_data::Controller::new(runtime.clone(), &dashboard_page, &monitoring_page);
+    app.connect_shutdown(move |_| desktop_data.stop());
+
+    {
+        let current_settings = runtime_settings.clone();
+        settings_page.connect_settings_changed(move |change| {
+            let mut updated = current_settings.require_current()?;
+            change.apply(&mut updated)?;
+            updated.validate().map_err(|error| error.to_string())?;
+            updated.save().map_err(|error| error.to_string())?;
+            let appearance = updated.appearance.mode;
+            current_settings.publish_valid(updated)?;
+            skybridge_ui::utils::apply_appearance_mode(appearance);
+            Ok(())
+        });
+    }
+
+    let avatar_controller = account_avatar::Controller::new(
+        &settings_page,
+        runtime.clone(),
+        (&sidebar.avatar_picture, &sidebar.avatar_monogram),
+    );
     #[cfg(feature = "webrtc")]
     let device_controller = {
         let account_settings = runtime_settings.clone();
         let account_identity = identity.clone();
         let version = signaling_version_info.clone();
         account_devices::Controller::new(
-            settings_page.account_devices.clone(),
+            vec![
+                settings_page.account_devices.clone(),
+                dashboard_page.account_devices.clone(),
+                devices_page.account_devices.clone(),
+            ],
             runtime.clone(),
             Box::new(move |session| {
                 let settings = account_settings.require_current()?;
@@ -6397,6 +6432,51 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         #[cfg(feature = "webrtc")]
         device_controller.set_session(session);
     });
+
+    // Native actions are shared by sidebar, dashboard, keyboard and desktop integration.
+    let navigate = gio::SimpleAction::new("navigate", Some(glib::VariantTy::STRING));
+    {
+        let stack = view_stack.clone();
+        let sidebar = sidebar.clone();
+        navigate.connect_activate(move |_, value| {
+            if let Some(page) = value.and_then(|value| value.str())
+                && sidebar.nav_buttons.contains_key(page)
+            {
+                stack.set_visible_child_name(page);
+                sidebar.set_selected(page);
+            }
+        });
+    }
+    app.add_action(&navigate);
+    for (index, page) in [
+        "dashboard",
+        "devices",
+        "usb",
+        "transfers",
+        "remote",
+        "monitoring",
+        "settings",
+    ]
+    .iter()
+    .enumerate()
+    {
+        app.set_accels_for_action(
+            &format!("app.navigate::{page}"),
+            &[&format!("<Primary>{}", index + 1)],
+        );
+    }
+    let show_account_devices = gio::SimpleAction::new("show-account-devices", None);
+    {
+        let stack = view_stack.clone();
+        let sidebar = sidebar.clone();
+        let devices = devices_page.clone();
+        show_account_devices.connect_activate(move |_, _| {
+            devices.show_account_devices();
+            stack.set_visible_child_name("devices");
+            sidebar.set_selected("devices");
+        });
+    }
+    app.add_action(&show_account_devices);
 
     // Wire sidebar navigation
     for (id, button) in &sidebar.nav_buttons {
@@ -7431,10 +7511,15 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         });
     }
     let dashboard_ui = dashboard_page.clone();
+    let discovery_state_ui = devices_page.clone();
     glib::MainContext::default().spawn_local(async move {
         while let Some(events) = dashboard_rx.recv().await {
             for event in events {
                 match event {
+                    DashboardUiEvent::DiscoveryState { enabled } => {
+                        dashboard_ui.set_discovery_enabled(enabled);
+                        discovery_state_ui.set_discovery_enabled(enabled);
+                    }
                     DashboardUiEvent::ConnectionStatus(update) => {
                         dashboard_ui.update_connection_status(update);
                     }
@@ -9643,54 +9728,54 @@ fn create_sidebar() -> Sidebar {
     let shell_metrics = shell_layout_metrics(ShellVariant::Runtime);
     let model = SidebarModel {
         title: skybridge_ui::utils::app_name(),
-        subtitle: "Next-Gen Cross-Platform Connection Experience",
+        subtitle: skybridge_ui::utils::text("Next-Gen Cross-Platform Connection Experience"),
         device_label: format!(
-            "{} • Ubuntu Desktop",
+            "{} · Linux",
             hostname::get()
                 .map(|h| h.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "Ubuntu Device".to_string())
+                .unwrap_or_else(|_| "Linux device".to_string())
         ),
         items: vec![
             NavItemModel {
                 id: "dashboard",
                 icon_name: "go-home-symbolic",
-                label: "Main Console",
+                label: skybridge_ui::utils::text("Main Console"),
                 selected: true,
             },
             NavItemModel {
                 id: "devices",
                 icon_name: "system-search-symbolic",
-                label: "Device Discovery",
+                label: skybridge_ui::utils::text("Device Discovery"),
                 selected: false,
             },
             NavItemModel {
                 id: "usb",
                 icon_name: "usb-symbolic",
-                label: "USB Management",
+                label: skybridge_ui::utils::text("USB Management"),
                 selected: false,
             },
             NavItemModel {
                 id: "transfers",
                 icon_name: "folder-symbolic",
-                label: "File Transfer (Quantum Communication)",
+                label: skybridge_ui::utils::text("File Transfer (Quantum Communication)"),
                 selected: false,
             },
             NavItemModel {
                 id: "remote",
                 icon_name: "video-display-symbolic",
-                label: "Remote Desktop (Quantum Communication)",
+                label: skybridge_ui::utils::text("Remote Desktop (Quantum Communication)"),
                 selected: false,
             },
             NavItemModel {
                 id: "monitoring",
-                icon_name: "face-smile-symbolic",
-                label: "System Monitor",
+                icon_name: "utilities-system-monitor-symbolic",
+                label: skybridge_ui::utils::text("System Monitor"),
                 selected: false,
             },
             NavItemModel {
                 id: "settings",
                 icon_name: "preferences-system-symbolic",
-                label: "Settings",
+                label: skybridge_ui::utils::text("Settings"),
                 selected: false,
             },
         ],
@@ -9704,6 +9789,8 @@ fn create_sidebar() -> Sidebar {
     };
     let built = build_sidebar(ShellVariant::Runtime, &model);
     Sidebar {
+        avatar_picture: built.avatar_picture,
+        avatar_monogram: built.avatar_monogram,
         widget: built.widget,
         user_name: built.user_name,
         user_id: built.user_id,
@@ -10298,7 +10385,7 @@ fn effective_device_name(settings: &AppSettings) -> String {
     if settings.device.name.is_empty() {
         hostname::get()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "Ubuntu Device".to_string())
+            .unwrap_or_else(|_| "Linux device".to_string())
     } else {
         settings.device.name.clone()
     }
@@ -11431,6 +11518,10 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
         tracing::error!("Discovery advertisement disabled because a control listener is not ready");
     }
 
+    let mut applied_discovery_enabled = discovery.is_running() && settings.network.enable_mdns;
+    let _ = dashboard_tx.try_send(DashboardUiEvent::DiscoveryState {
+        enabled: applied_discovery_enabled,
+    });
     let discovery = Arc::new(tokio::sync::Mutex::new(discovery));
     let remote_updates = Arc::clone(&remote_manager);
     let discovery_updates = Arc::clone(&discovery);
@@ -11705,18 +11796,29 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
             let discovery_config = discovery_config_from_settings(&settings);
             let desired_discovery_state = (name.clone(), caps.clone(), discovery_config.clone());
             if discovery_retry.can_attempt(&desired_discovery_state) {
-                let result = {
+                let (result, enabled) = {
                     let mut discovery = discovery_updates.lock().await;
-                    reconcile_discovery_settings(
+                    let result = reconcile_discovery_settings(
                         &mut discovery,
                         &name,
                         &caps,
                         &discovery_config,
                         expected_discovery_control_port,
+                    );
+                    (
+                        result,
+                        discovery.is_running() && discovery_config.enable_mdns,
                     )
                 };
                 match result {
-                    Ok(()) => discovery_retry.clear(),
+                    Ok(()) => {
+                        discovery_retry.clear();
+                        if enabled != applied_discovery_enabled {
+                            applied_discovery_enabled = enabled;
+                            let _ =
+                                dashboard_tx.try_send(DashboardUiEvent::DiscoveryState { enabled });
+                        }
+                    }
                     Err(error) => {
                         tracing::error!(%error, "discovery settings were not applied");
                         failures.record(error.clone());

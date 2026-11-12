@@ -17,7 +17,10 @@ The released `ksni` 0.3.7 still uses zbus 5, whose separate type crates are reti
 [zbus 6 migration](https://github.com/iovxw/ksni/pull/48) at
 `93f005b9f94f3da633b3d067665349765089cc31`, including its Unlicense and tests.
 The migration is **not an upstream release**. `UPSTREAM.json` records every retained
-file's hash. Vendoring avoids fetching unrelated KDE/GNOME reference submodules.
+file's upstream hash. Two unused test helpers are removed by the recorded
+`test-helpers.patch`; no upstream test or assertion is removed. Provenance checks
+reverse the patch and verify the original upstream bytes. Vendoring avoids
+fetching unrelated KDE/GNOME reference submodules.
 CI checks these hashes and runs the upstream Tokio/D-Bus tests and examples.
 Remove this patch when an upstream release contains the migration, after rerunning
 the same native checks. No RustSec advisory is ignored.
@@ -67,13 +70,52 @@ unavailable until the watcher confirms visibility. Connection/permission errors
 remain failures. Bootstrap logs report LAN readiness without claiming every
 optional desktop service succeeded.
 
+## Live desktop workflows
+
+The November update compares the actual running Mac application and the normal
+NCC GTK application. The main navigation, account avatar, overview cards and
+categorized preferences now use the live product paths. The dashboard, discovery
+and account settings share one account-device controller and generation boundary.
+Discovery search filters the device model, not an assumed GTK row subtype.
+Dashboard shortcuts and keyboard navigation use the same native application actions.
+Account removal stays in management settings, with its existing confirmation.
+
+The original desktop contained a fixed 120 FPS badge, static weather and synthetic
+monitor status. These are replaced by bounded weather requests to wttr.in and
+host measurements from sysinfo 0.40.3. CPU measurement waits for two samples;
+unavailable readings remain unavailable. Temperature is labelled as the hottest
+exposed sensor. Network throughput is measured, without inventing a link capacity.
+Weather errors clear the observation and remain visible; requests have a byte
+limit, deadline, single in-flight owner, a 15-second manual-refresh interval and a
+15-minute automatic interval. Account credentials never accompany weather requests.
+
+Preferences now have categories and typed edits for implemented appearance,
+discovery, device/tray, transfer and video settings. The application applies each
+edit to its latest settings, validates it, and uses the existing private atomic
+persistence and runtime publisher. UI failure rollback does not resubmit a change.
+Unsupported audio and clipboard sessions are stated explicitly.
+
+A real account login exposed a backend contract error: password authentication
+succeeded, but the old profile query selected nonexistent `profiles.full_name`
+and later targeted an absent `users` table. Authentication now reads the canonical
+`user_profiles` projection with a subject filter and verifies every returned ID.
+It does not repair metadata or upsert old tables during sign-in. Profile failures
+are distinct from token rejection and do not clear stored sessions. Authentication
+requests do not follow redirects. Account secrets are absent from test fixtures.
+
+X11 capture now uses the server's pixmap storage width, scanline padding, byte
+order and TrueColor masks. A depth-24 root commonly stores 32 bits per pixel; the
+old three-byte allocation caused the native capture check to fail. Capture output
+is normalized to opaque BGRA, and a capture failure closes the worker with its
+cause rather than retrying forever and timing out downstream.
+
 ## Required checks and evidence limits
 
 `.github/workflows/linux.yml` runs native x86_64 and ARM64 Ubuntu 24.04 builds,
 strict Clippy, all-feature and minimal-feature tests, dependency audit, pinned
-crypto-runtime qualification, and native desktop checks. `native-runtime-check.sh`
+crypto-runtime qualification, and release-binary native desktop checks. `native-runtime-check.sh`
 owns a disposable Xvfb display, D-Bus session and keyring. It checks actual X11
-pixels, software H.264 encoding and decoding, normal GTK application startup and
+pixels, software H.264 encoding and decoding, actual GTK search/settings signals, normal GTK application startup and
 the user-facing graceful Quit action. It does not substitute a UI fixture for
 normal app startup.
 

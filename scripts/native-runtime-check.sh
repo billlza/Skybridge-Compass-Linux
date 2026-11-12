@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Real native boundaries in a private display, D-Bus session and credential store.
 set -euo pipefail
+profile=${SKYBRIDGE_RUNTIME_PROFILE:-debug}
+case "$profile" in debug|release) ;; *) printf 'Invalid runtime profile\n' >&2; exit 2 ;; esac
 
 if [[ ${1:-} != --session ]]; then
     : "${CARGO_TARGET_DIR:=$PWD/target}"
@@ -49,12 +51,13 @@ printf '%s' 'existing-test-secret' | secret-tool store --label='SkyBridge valida
     service "$SKYBRIDGE_CREDENTIAL_PROBE_SERVICE" username migration
 printf '%s' 'preserved-test-secret' | secret-tool store --label='SkyBridge validation' \
     service "$SKYBRIDGE_CREDENTIAL_PROBE_SERVICE" username untouched
-"$CARGO_TARGET_DIR/debug/examples/credential_store_probe"
-"$CARGO_TARGET_DIR/debug/examples/desktop_runtime_probe"
+"$CARGO_TARGET_DIR/$profile/examples/credential_store_probe"
+"$CARGO_TARGET_DIR/$profile/examples/desktop_runtime_probe"
+"$CARGO_TARGET_DIR/$profile/examples/native_ui_probe"
 
 # Launch the normal application, observe its actual X11 window, and request the
 # same graceful quit action available to desktop users (Ctrl+Q).
-"$CARGO_TARGET_DIR/debug/skybridge-compass" > "$XDG_RUNTIME_DIR/application.log" 2>&1 &
+"$CARGO_TARGET_DIR/$profile/skybridge-compass" > "$XDG_RUNTIME_DIR/application.log" 2>&1 &
 app_pid=$!
 if ! timeout 30 xdotool search --sync --onlyvisible --pid "$app_pid" > "$XDG_RUNTIME_DIR/windows"; then
     cat "$XDG_RUNTIME_DIR/application.log" >&2

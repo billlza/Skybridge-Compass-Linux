@@ -31,5 +31,16 @@
     "tests/common/mod.rs": "51f2c1111021060bfeeb00df5de12972c7fd917b6247a6f9dc0449c967946595",
     "tests/smol.rs": "694289f5f710715cadac484e3771b0640f51d1f5f035b04ad6c23fec76ca7ce8",
     "tests/tokio.rs": "71f0fdde2ea3e35f3638f8ececf217e5ee15349402e79cbf89613b69a9ed3e38"
-  }
+  },
+  "local_changes": {
+    "tests/async_tests/mod.rs": {
+      "sha256": "34641904b7b39e3be216590edaaee457dfbf713caa5e110d18c3eb1c56a958fa",
+      "reason": "Remove an unused test helper; no test cases or assertions changed."
+    },
+    "tests/common/mod.rs": {
+      "sha256": "4de0ebf0e8c7c177184c1b0edf44a26c85b2540ef968080eed8dfd5add971026",
+      "reason": "Remove an unused test helper; no test cases or assertions changed."
+    }
+  },
+  "local_patch_sha256": "8a6242f062be9a84eef652e34c42d656723a5f627eff2c3fa640b4671094cb2f"
 }

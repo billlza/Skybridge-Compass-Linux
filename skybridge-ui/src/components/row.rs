@@ -308,7 +308,7 @@ pub fn build_usb_row_with_variant(variant: ShellVariant, model: &UsbRowModel<'_>
         .build();
     copy.append(
         &gtk::Label::builder()
-            .label(model.title)
+            .label(utils::text(model.title))
             .xalign(0.0)
             .css_classes(vec![match variant {
                 ShellVariant::Runtime => "device-row-title".to_string(),
@@ -363,7 +363,7 @@ pub fn build_session_row(model: &SessionRowModel<'_>) -> gtk::Box {
         .build();
     copy.append(
         &gtk::Label::builder()
-            .label(model.title)
+            .label(utils::text(model.title))
             .xalign(0.0)
             .css_classes(vec!["device-row-title".to_string()])
             .build(),
@@ -435,7 +435,7 @@ pub fn build_settings_value_row_with_variant(
         ShellVariant::Capture => root.set_css_classes(&["baseline-settings-row"]),
     }
     let title_label = gtk::Label::builder()
-        .label(model.title)
+        .label(utils::text(model.title))
         .xalign(0.0)
         .hexpand(true)
         .css_classes(vec![
@@ -508,7 +508,7 @@ pub fn build_settings_toggle_row_with_variant(
         .hexpand(true)
         .build();
     let title_label = gtk::Label::builder()
-        .label(model.title)
+        .label(utils::text(model.title))
         .xalign(0.0)
         .css_classes(vec![
             match variant {
@@ -626,7 +626,7 @@ pub fn build_account_summary_row_with_variant(
         .hexpand(true)
         .build();
     let title_label = gtk::Label::builder()
-        .label(model.title)
+        .label(utils::text(model.title))
         .xalign(0.0)
         .css_classes(vec![
             match variant {
@@ -661,7 +661,7 @@ pub fn build_account_summary_row_with_variant(
     root.append(&copy);
 
     let action_button = gtk::Button::builder()
-        .label(model.action_label)
+        .label(utils::text(model.action_label))
         .valign(gtk::Align::Center)
         .build();
     match variant {

@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gio};
-use libadwaita as adw;
 use skybridge_core::auth::AuthSession;
 use skybridge_core::media::{AudioMode, AudioProfile};
 
@@ -26,6 +25,8 @@ pub struct SettingsContentModel<'a> {
 }
 
 pub struct SettingsContentParts {
+    pub account_panel: Option<gtk::Box>,
+    pub security_panel: Option<gtk::Box>,
     pub widget: gtk::Box,
     pub summary_label: gtk::Label,
     pub account_title_label: Option<gtk::Label>,
@@ -37,6 +38,8 @@ pub struct SettingsContentParts {
 }
 
 struct RuntimeSettingsContentParts {
+    account_panel: gtk::Box,
+    security_panel: gtk::Box,
     widget: gtk::Box,
     account_title_label: gtk::Label,
     account_subtitle_label: gtk::Label,
@@ -51,6 +54,10 @@ impl TryFrom<SettingsContentParts> for RuntimeSettingsContentParts {
 
     fn try_from(parts: SettingsContentParts) -> Result<Self, Self::Error> {
         Ok(Self {
+            account_panel: parts.account_panel.ok_or("runtime account panel missing")?,
+            security_panel: parts
+                .security_panel
+                .ok_or("runtime security panel missing")?,
             widget: parts.widget,
             account_title_label: parts
                 .account_title_label
@@ -105,6 +112,8 @@ pub fn build_settings_content_with_variant(
     let summary_label = preferences_panel.summary_label.clone();
     root.append(&preferences_panel.widget);
 
+    let mut retained_account_panel = None;
+    let mut retained_security_panel = None;
     let mut account_title_label = None;
     let mut account_subtitle_label = None;
     let mut account_avatar_label = None;
@@ -120,6 +129,7 @@ pub fn build_settings_content_with_variant(
             account_model,
             overview_classes,
         );
+        retained_account_panel = Some(account_panel.widget.clone());
         account_title_label = Some(account_panel.account_row.title_label.clone());
         account_subtitle_label = Some(account_panel.account_row.subtitle_label.clone());
         account_avatar_label = Some(account_panel.account_row.avatar_label.clone());
@@ -137,10 +147,13 @@ pub fn build_settings_content_with_variant(
             security_rows,
             security_classes,
         );
+        retained_security_panel = Some(security_panel.widget.clone());
         root.append(&security_panel.widget);
     }
 
     SettingsContentParts {
+        account_panel: retained_account_panel,
+        security_panel: retained_security_panel,
         widget: root,
         summary_label,
         account_title_label,
@@ -215,6 +228,7 @@ pub struct SettingsPage {
     sync_busy: Cell<bool>,
     pub account_devices: Rc<super::account_devices::AccountDevicesPanel>,
     account_changed: RefCell<Option<AccountSessionObserver>>,
+    settings_changed: super::settings_editor::ChangeHandler,
 }
 
 /// Describes the negotiated audio profile for the settings list.
@@ -308,7 +322,7 @@ impl SettingsPage {
             capture_action_class: "baseline-primary-badge",
             sync_title: "Sync Status",
             sync_value: if account_snapshot.session.is_some() {
-                "Last synced: just now"
+                utils::text("Account profile synchronized")
             } else {
                 "Not signed in"
             },
@@ -332,26 +346,22 @@ impl SettingsPage {
             .css_classes(vec!["page-root".to_string(), "settings-root".to_string()])
             .build();
 
-        let header =
-            build_shell_header("Settings", "Preferences synchronized", "status-discovering");
+        let header = build_shell_header("Settings", "Local preferences", "status-discovering");
         header.header.add_css_class("settings-header");
         root.append(&header.header);
 
-        let scrolled = gtk::ScrolledWindow::builder()
-            .vexpand(true)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .build();
-
-        let clamp = adw::Clamp::builder()
-            .maximum_size(920)
-            .tightening_threshold(640)
-            .build();
-        clamp.add_css_class("settings-clamp");
-        clamp.set_child(Some(&content_parts.widget));
-        scrolled.set_child(Some(&clamp));
-        root.append(&scrolled);
+        let settings_changed: super::settings_editor::ChangeHandler = Rc::new(RefCell::new(None));
         let account_devices = Rc::new(super::account_devices::AccountDevicesPanel::new());
-        content_parts.widget.append(&account_devices.widget);
+        content_parts.widget.remove(&content_parts.account_panel);
+        content_parts.widget.remove(&content_parts.security_panel);
+        let editor = super::settings_editor::build(
+            settings,
+            &content_parts.account_panel,
+            &content_parts.security_panel,
+            &account_devices.widget,
+            &settings_changed,
+        );
+        root.append(&editor);
 
         let account_action_btn = content_parts.account_action_button.clone();
         let account_session = Rc::new(RefCell::new(account_snapshot.session));
@@ -379,7 +389,16 @@ impl SettingsPage {
             sync_busy: Cell::new(false),
             account_devices,
             account_changed: RefCell::new(None),
+            settings_changed,
         })
+    }
+
+    /// The application validates and persists edits against its current settings.
+    pub fn connect_settings_changed(
+        &self,
+        apply: impl Fn(super::SettingsChange) -> Result<(), String> + 'static,
+    ) {
+        *self.settings_changed.borrow_mut() = Some(Box::new(apply));
     }
 
     pub fn set_sync_busy(&self, busy: bool) {
@@ -400,10 +419,11 @@ impl SettingsPage {
         let changed_session = snapshot.session.clone();
         *self.account_session.borrow_mut() = snapshot.session;
 
-        self.account_title.set_text(&snapshot.title);
+        self.account_title.set_text(utils::text(&snapshot.title));
         self.account_subtitle.set_text(&snapshot.subtitle);
         self.account_avatar.set_text(&snapshot.avatar_text);
-        self.account_action_btn.set_label(&snapshot.action_label);
+        self.account_action_btn
+            .set_label(utils::text(&snapshot.action_label));
         self.account_action_btn
             .set_css_classes(&[if snapshot.action_destructive {
                 "destructive-action"
@@ -414,7 +434,7 @@ impl SettingsPage {
 
         if !self.sync_busy.get() {
             self.sync_value.set_text(if is_signed_in {
-                "Last synced: just now"
+                utils::text("Account profile synchronized")
             } else {
                 "Not signed in"
             });

@@ -58,7 +58,7 @@ pub fn build_glass_panel(
         ShellVariant::Capture => "baseline-panel-header",
     });
     let title_label = gtk::Label::builder()
-        .label(title)
+        .label(crate::utils::text(title))
         .xalign(0.0)
         .hexpand(true)
         .css_classes(vec![match variant {
@@ -117,7 +117,7 @@ pub fn build_prompt_card(variant: ShellVariant, title: &str, body: &str) -> Prom
     });
 
     let title_label = gtk::Label::builder()
-        .label(title)
+        .label(crate::utils::text(title))
         .xalign(0.0)
         .wrap(true)
         .css_classes(vec![match variant {
@@ -193,7 +193,7 @@ pub fn build_empty_state(
     root.append(&icon);
 
     let title_label = gtk::Label::builder()
-        .label(title)
+        .label(crate::utils::text(title))
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "empty-state-title".to_string(),
             ShellVariant::Capture => "baseline-empty-title".to_string(),

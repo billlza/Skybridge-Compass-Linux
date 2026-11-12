@@ -53,7 +53,7 @@
 }
 
 .page-header {
-    background-color: rgba(124, 141, 181, 0.52);
+    background-color: alpha(@headerbar_bg_color, 0.75);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -61,12 +61,12 @@
     font-weight: 700;
     font-size: 1.06em;
     letter-spacing: 0.015em;
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .page-subtitle,
 .page-status {
-    color: rgba(236, 241, 255, 0.74);
+    color: alpha(@window_fg_color, 0.72);
 }
 
 .page-brand-icon {
@@ -169,8 +169,8 @@
 }
 
 .nav-devices.selected {
-    background-color: @green_4;
-    border-color: @green_4;
+    background-color: #24733a;
+    border-color: #24733a;
 }
 
 .nav-usb.selected {
@@ -179,23 +179,23 @@
 }
 
 .nav-transfers.selected {
-    background-color: @orange_4;
-    border-color: @orange_4;
+    background-color: #b54800;
+    border-color: #b54800;
 }
 
 .nav-remote.selected {
-    background-color: @blue_3;
-    border-color: @blue_3;
+    background-color: #1a6992;
+    border-color: #1a6992;
 }
 
 .nav-monitoring.selected {
-    background-color: @yellow_4;
-    border-color: @yellow_4;
+    background-color: #936100;
+    border-color: #936100;
 }
 
 .nav-settings.selected {
-    background-color: alpha(@sb-text-secondary, 0.92);
-    border-color: alpha(@sb-text-secondary, 0.92);
+    background-color: alpha(@window_fg_color, 0.16);
+    border-color: alpha(@window_fg_color, 0.24);
 }
 
 .nav-icon {
@@ -270,12 +270,12 @@
 
 /* Login */
 .login-root {
-    background-color: rgba(238, 242, 248, 0.98);
+    background-color: transparent;
 }
 
 .login-box {
     min-width: 320px;
-    background-color: rgba(255, 255, 255, 0.92);
+    background-color: @card_bg_color;
     border: 1px solid rgba(187, 197, 220, 0.72);
     border-radius: 20px;
     padding: 24px;
@@ -294,11 +294,11 @@
     font-size: 1.9em;
     font-weight: 700;
     letter-spacing: 0.02em;
-    color: #303545;
+    color: @window_fg_color;
 }
 
 .login-subtitle {
-    color: rgba(48, 53, 69, 0.56);
+    color: alpha(@window_fg_color, 0.7);
 }
 
 .login-method-switcher {
@@ -508,7 +508,7 @@ scrolledwindow {
 }
 
 .device-row-title {
-    color: #f4f7ff;
+    color: @window_fg_color;
     font-size: 1.0em;
     font-weight: 600;
 }
@@ -556,7 +556,7 @@ scrolledwindow {
 
 .settings-row-title,
 .settings-account-title {
-    color: #f4f7ff;
+    color: @window_fg_color;
     font-size: 1em;
     font-weight: 600;
 }
@@ -583,7 +583,7 @@ scrolledwindow {
 
 .settings-segment.selected {
     background-color: rgba(255, 255, 255, 0.14);
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .transfer-progress-active {
@@ -711,18 +711,18 @@ preferencesgroup {
 
 /* macOS flagship shell overrides */
 .main-window {
-    background-image: linear-gradient(180deg, #4d6596 0%, #7085b1 42%, #c5d0e4 100%);
+    background-color: @window_bg_color;
+    background-image: linear-gradient(150deg, alpha(#4a88bd, 0.22), alpha(#1a304e, 0.08));
 }
 
 .app-shell {
-    background-color: rgba(222, 229, 243, 0.72);
+    background-color: transparent;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 28px;
-    box-shadow: 0 24px 54px rgba(14, 21, 38, 0.20);
+    border-radius: 0;
 }
 
 .content-stack {
-    background-image: linear-gradient(180deg, rgba(198, 209, 234, 0.98) 0%, rgba(188, 201, 228, 0.94) 100%);
+    background-color: transparent;
 }
 
 .sidebar {
@@ -735,13 +735,13 @@ preferencesgroup {
 .sidebar-title,
 .sidebar .label,
 .user-name {
-    color: #eef3ff;
+    color: @window_fg_color;
 }
 
 .sidebar-subtitle,
 .sidebar-device,
 .user-id {
-    color: rgba(234, 239, 255, 0.64);
+    color: alpha(@window_fg_color, 0.66);
 }
 
 .user-profile {
@@ -749,8 +749,8 @@ preferencesgroup {
 }
 
 .shell-topbar {
-    padding-left: 0;
-    padding-right: 0;
+    padding-left: 24px;
+    padding-right: 24px;
 }
 
 .page-root > headerbar,
@@ -779,7 +779,7 @@ preferencesgroup {
 .dashboard .cross-network-code,
 .dashboard .ambient-hero-location,
 .dashboard .ambient-hero-temperature {
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .dashboard .page-status,
@@ -793,7 +793,7 @@ preferencesgroup {
 .dashboard .ambient-hero-condition,
 .dashboard .ambient-hero-updated,
 .dashboard .ambient-hero-metric {
-    color: rgba(236, 241, 255, 0.72);
+    color: alpha(@window_fg_color, 0.72);
 }
 
 .dashboard .card,
@@ -816,7 +816,7 @@ preferencesgroup {
 .dashboard searchentry {
     background-color: rgba(232, 237, 246, 0.34);
     border-color: rgba(255, 255, 255, 0.10);
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .dashboard .discovery-panel-content {
@@ -848,7 +848,7 @@ preferencesgroup {
 }
 
 .dashboard-sessions-panel {
-    min-width: 340px;
+    min-width: 0;
 }
 
 .dashboard-overview-panel {
@@ -870,12 +870,12 @@ preferencesgroup {
 
 .devices-panel-content statuspage,
 .transfers-panel-content statuspage {
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .devices-panel-content statuspage label,
 .transfers-panel-content statuspage label {
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .remote-summary-card {
@@ -889,7 +889,7 @@ preferencesgroup {
 }
 
 .remote-summary-note {
-    color: rgba(236, 241, 255, 0.72);
+    color: alpha(@window_fg_color, 0.72);
 }
 
 .remote-preview-title {
@@ -915,7 +915,7 @@ preferencesgroup {
 }
 
 .monitor-line {
-    color: #f4f7ff;
+    color: @window_fg_color;
     font-weight: 600;
 }
 
@@ -979,7 +979,7 @@ preferencesgroup {
 }
 
 .prompt-card {
-    background-color: rgba(255, 255, 255, 0.94);
+    background-color: @window_fg_color;
     border: 1px solid transparent;
     border-radius: 22px;
     padding: 22px;
@@ -1016,7 +1016,7 @@ preferencesgroup {
 .dashboard row.device-card image,
 .dashboard row.device-card label.title,
 .dashboard row.device-card label.subtitle {
-    color: #f4f7ff;
+    color: @window_fg_color;
 }
 
 .ambient-hero {
@@ -1877,26 +1877,26 @@ preferencesgroup {
 .weather-temp {
     font-size: 40px;
     font-weight: 200;
-    color: #ffffff;
+    color: @window_fg_color;
 }
 .weather-location {
     font-size: 16px;
     font-weight: 700;
-    color: #ffffff;
+    color: @window_fg_color;
 }
 .weather-condition {
     font-size: 14px;
     font-weight: 500;
-    color: rgba(255, 255, 255, 0.9);
+    color: alpha(@window_fg_color, 0.85);
 }
 .weather-metric-val {
     font-size: 12px;
     font-weight: 700;
-    color: #ffffff;
+    color: @window_fg_color;
 }
 .weather-metric-lbl {
     font-size: 10px;
-    color: rgba(255, 255, 255, 0.6);
+    color: alpha(@window_fg_color, 0.65);
 }
 .divider-subtle {
     min-height: 1px;
@@ -1922,7 +1922,7 @@ preferencesgroup {
     border-radius: 6px;
     padding: 6px 12px;
     margin: 2px 8px;
-    color: rgba(255, 255, 255, 0.8);
+    color: alpha(@window_fg_color, 0.8);
     font-size: 13px;
     font-weight: 500;
 }
@@ -1931,7 +1931,7 @@ preferencesgroup {
 }
 .settings-sidebar-item.selected {
     background-color: rgba(255, 255, 255, 0.15);
-    color: white;
+    color: @window_fg_color;
 }
 .usb-stat-card {
     background-color: rgba(255, 255, 255, 0.04);
@@ -1943,93 +1943,26 @@ preferencesgroup {
 }
 .usb-stat-title {
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.6);
+    color: alpha(@window_fg_color, 0.65);
 }
 .usb-stat-value {
     font-size: 24px;
     font-weight: 700;
-    color: white;
+    color: @window_fg_color;
 }
 .usb-stat-icon-green { color: #34c759; }
 .usb-stat-icon-blue { color: #007aff; }
 .usb-stat-icon-orange { color: #ff9500; }
 .usb-stat-icon-purple { color: #af52de; }
 
-/* AGGRESSIVE MAC OS PARITY OVERRIDES */
 
-/* Base font to match Apple ecosystem */
-* {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-}
+/* Live discovery and account projections share the normal page surfaces. */
+.discovery-tabs { margin: 20px 24px 8px; }
+.discovery-tabs button { padding: 12px 18px; border-radius: 12px; }
+.discovery-tabs button:checked { background-color: alpha(@sb-accent, 0.16); color: @sb-accent; }
+.account-devices-panel { margin: 0; }
+.account-device-row { background-color: alpha(@window_fg_color, 0.035); border-radius: 12px; padding: 12px 16px; }
 
-/* Sidebar Branding matching macOS */
-.sidebar-brand-title {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: -0.2px;
-}
-.sidebar-brand-subtitle {
-    font-size: 11px;
-    font-weight: 400;
-    color: rgba(255, 255, 255, 0.5);
-}
+.sidebar-avatar-button { padding: 0; min-width: 36px; min-height: 36px; }
 
-/* Nav items pixel perfect matching macOS SwiftUI */
-.nav-item {
-    border-radius: 6px;
-    margin: 2px 8px;
-    padding: 6px 12px;
-}
-
-/* .ultraThinMaterial Parity */
-.ultra-thin-material {
-    background-color: rgba(255, 255, 255, 0.05);
-    background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.01) 100%);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 18px;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
-}
-
-/* Settings Page Absolute Parity */
-.settings-sidebar-item {
-    border-radius: 6px;
-    padding: 6px 12px;
-    margin: 2px 8px;
-    color: rgba(255, 255, 255, 0.8);
-    font-size: 13px;
-    font-weight: 500;
-}
-.settings-sidebar-item:hover {
-    background-color: rgba(255, 255, 255, 0.08);
-}
-.settings-sidebar-item.selected {
-    background-color: rgba(255, 255, 255, 0.15);
-    color: white;
-}
-
-/* USB Device Card absolute parity */
-.device-card-row {
-    background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 12px;
-    padding: 16px;
-    margin-bottom: 12px;
-}
-.device-card-title {
-    font-size: 15px;
-    font-weight: 600;
-}
-.device-card-subtitle {
-    font-size: 13px;
-    color: rgba(255, 255, 255, 0.6);
-}
-.device-card-badge {
-    border-radius: 999px;
-    padding: 4px 8px;
-    font-size: 10px;
-    font-weight: 600;
-}
-.badge-green {
-    background-color: rgba(52, 199, 89, 0.1);
-    color: #34c759;
-}
+.nav-settings.selected .nav-label, .nav-settings.selected .nav-icon { color: @window_fg_color; }

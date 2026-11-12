@@ -7,6 +7,7 @@ mod login;
 mod monitor;
 mod remote;
 mod settings;
+mod settings_editor;
 mod transfers;
 mod usb;
 
@@ -21,6 +22,7 @@ pub use remote::{RemotePage, RemoteSessionSummary, RemoteSnapshot};
 pub use settings::{
     SettingsContentModel, SettingsContentParts, SettingsPage, build_settings_content_with_variant,
 };
+pub use settings_editor::SettingsChange;
 pub use transfers::TransfersPage;
 pub use usb::{
     UsbContentModel, UsbContentParts, UsbDeviceKind, UsbDeviceSummary, UsbPage,

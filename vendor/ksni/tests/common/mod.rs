@@ -513,18 +513,7 @@ impl SignalWaiter {
             .unwrap_or_else(|| panic!("signal stream ended for {}", self.context))
     }
 
-    /// Assert that **no** signal arrives within `timeout`.
-    ///
-    /// Unlike [`wait`](Self::wait), this does **not** panic on timeout – a
-    /// timeout means the signal was correctly *not* emitted. It panics only if
-    /// a signal actually arrives.
-    pub fn expect_no_signal(self, timeout: Duration) {
-        match self.rx.recv_timeout(timeout) {
-            Ok(Some(msg)) => panic!("unexpected signal {}: {:?}", self.context, msg.body()),
-            Ok(None) => (),
-            Err(_) => (),
-        }
-    }
+
 }
 
 pub fn spawn_signal_waiter(

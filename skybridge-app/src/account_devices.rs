@@ -22,7 +22,7 @@ pub(crate) struct Request {
 type Prepare = Box<dyn Fn(&AuthSession) -> Result<Request, String>>;
 
 pub(crate) struct Controller {
-    panel: Rc<AccountDevicesPanel>,
+    panels: Vec<Rc<AccountDevicesPanel>>,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
     prepare: Prepare,
     session: RefCell<Option<AuthSession>>,
@@ -44,12 +44,12 @@ pub(crate) struct Controller {
 }
 impl Controller {
     pub(crate) fn new(
-        panel: Rc<AccountDevicesPanel>,
+        panels: Vec<Rc<AccountDevicesPanel>>,
         runtime: std::sync::Arc<tokio::runtime::Runtime>,
         prepare: Prepare,
     ) -> Rc<Self> {
         let this = Rc::new(Self {
-            panel,
+            panels,
             runtime,
             prepare,
             session: RefCell::new(None),
@@ -69,21 +69,23 @@ impl Controller {
             timer: RefCell::new(None),
             status: RefCell::new(String::new()),
         });
-        let weak = Rc::downgrade(&this);
-        this.panel.refresh.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.blocked.set(false);
-                this.attempts.set(0);
-                this.next.set(Instant::now());
-                this.refresh();
-            }
-        });
-        let weak = Rc::downgrade(&this);
-        this.panel.connect_remove(move |row, generation| {
-            if let Some(this) = weak.upgrade() {
-                this.remove(row, generation);
-            }
-        });
+        for panel in &this.panels {
+            let weak = Rc::downgrade(&this);
+            panel.refresh.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.blocked.set(false);
+                    this.attempts.set(0);
+                    this.next.set(Instant::now());
+                    this.refresh();
+                }
+            });
+            let weak = Rc::downgrade(&this);
+            panel.connect_remove(move |row, generation| {
+                if let Some(this) = weak.upgrade() {
+                    this.remove(row, generation);
+                }
+            });
+        }
         let weak = Rc::downgrade(&this);
         *this.timer.borrow_mut() = Some(glib::timeout_add_seconds_local(1, move || {
             let Some(this) = weak.upgrade() else {
@@ -160,13 +162,15 @@ impl Controller {
         self.snapshot_at.set(None);
     }
     fn render(&self) {
-        self.panel.render(
-            self.snapshot.borrow().as_ref(),
-            &self.status.borrow(),
-            self.generation.get(),
-            self.busy.get(),
-            self.session.borrow().is_some() && !self.revoked.get(),
-        );
+        for panel in &self.panels {
+            panel.render(
+                self.snapshot.borrow().as_ref(),
+                &self.status.borrow(),
+                self.generation.get(),
+                self.busy.get(),
+                self.session.borrow().is_some() && !self.revoked.get(),
+            );
+        }
     }
     fn expire(&self) {
         if self
