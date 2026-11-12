@@ -2189,8 +2189,8 @@ async fn run_tcp_control_connection(
                                 "TCP rekey was rejected before transport key activation; preserving committed session"
                             );
                         }
-                        CrossNetworkInbound::AppPayload(_) => {
-                            return Err(P2PError::Protocol("WebRTC payload routed to TCP control".to_string()));
+                        CrossNetworkInbound::AppPayload(payload) => {
+                            return Err(P2PError::Protocol(format!("WebRTC {:?} payload routed to TCP control", payload.packet_type)));
                         }
                         CrossNetworkInbound::TcpAppPayload(plaintext) => {
                             last_authenticated_rx = tokio::time::Instant::now();
