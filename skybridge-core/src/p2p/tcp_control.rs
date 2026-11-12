@@ -1253,6 +1253,9 @@ fn build_pairing_identity_exchange(
         .collect();
 
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        account_display_name: None,
+        nebula_id: None,
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id.clone(),
         kem_public_keys,
         device_name: None,
@@ -1673,6 +1676,7 @@ async fn run_tcp_control_connection(
                 handshake_policy,
                 local_crypto_suite_policy,
                 max_frame_size,
+                crate::p2p::ApplicationTransport::TcpControl,
             )
         }
         ConnectionRole::Initiator => {
@@ -1681,6 +1685,7 @@ async fn run_tcp_control_connection(
                 handshake_policy,
                 local_crypto_suite_policy,
                 max_frame_size,
+                crate::p2p::ApplicationTransport::TcpControl,
             )
         }
     }?;
@@ -1834,6 +1839,8 @@ async fn run_tcp_control_connection(
             }
             _ = heartbeat.tick(), if established && !channel.rekey_in_progress() => {
                 let heartbeat_message = AppMessage::Heartbeat(crate::p2p::HeartbeatPayload {
+                    account_display_name: None,
+                    nebula_id: None,
                     sent_at: SwiftDateSeconds::now(),
                     device_id: Some(identity.device_id.clone()),
                     device_name: None,
@@ -2187,7 +2194,10 @@ async fn run_tcp_control_connection(
                                 "TCP rekey was rejected before transport key activation; preserving committed session"
                             );
                         }
-                        CrossNetworkInbound::AppPayload(plaintext) => {
+                        CrossNetworkInbound::AppPayload(payload) => {
+                            return Err(P2PError::Protocol(format!("WebRTC {:?} payload routed to TCP control", payload.packet_type)));
+                        }
+                        CrossNetworkInbound::TcpAppPayload(plaintext) => {
                             last_authenticated_rx = tokio::time::Instant::now();
                             // Business envelope first (binary).
                             if let Some(env) = BusinessEnvelope::decode(&plaintext)
@@ -2333,6 +2343,12 @@ async fn run_tcp_control_connection(
                                                 .to_string(),
                                         ));
                                     }
+                                    AppMessage::AuthenticatedRouteBinding(_) => {
+                                        return Err(P2PError::InvalidMessage(
+                                            "current-path route binding is restricted to WebRTC"
+                                                .to_string(),
+                                        ));
+                                    }
                                     AppMessage::KemRefreshRequest(_)
                                     | AppMessage::SignedKemRefresh(_)
                                     | AppMessage::KemRefreshFailure(_) => {
@@ -2392,11 +2408,21 @@ fn soa_established_owners() -> &'static StdMutex<HashMap<[u8; 64], u64>> {
 
 fn next_soa_established_generation() -> Result<u64, P2PError> {
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-    NEXT_GENERATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
-            generation.checked_add(1)
-        })
-        .map_err(|_| P2PError::ResourceLimit("SOA established generation exhausted".to_string()))
+    let mut generation = NEXT_GENERATION.load(Ordering::Relaxed);
+    loop {
+        let next = generation.checked_add(1).ok_or_else(|| {
+            P2PError::ResourceLimit("SOA established generation exhausted".to_string())
+        })?;
+        match NEXT_GENERATION.compare_exchange_weak(
+            generation,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(previous) => return Ok(previous),
+            Err(current) => generation = current,
+        }
+    }
 }
 
 struct SoaEstablishedLease {
@@ -2799,6 +2825,7 @@ mod tests {
             wire_policy,
             crate::p2p::LocalCryptoSuitePolicy::ClassicOnly,
             DEFAULT_MAX_CONTROL_FRAME_SIZE,
+            crate::p2p::ApplicationTransport::TcpControl,
         )
         .expect("classic-only channel");
         let advertised = channel.advertised_pqc_kem_public_keys();
@@ -3362,6 +3389,9 @@ mod tests {
             transcript_hash: vec![7; 32],
         };
         let payload = PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
+            protocol_identity_public_keys: None,
             device_id: "peer-00000000001".to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
                 suite_wire_id: CryptoSuiteId::MlKem768Aes256GcmMlDsa65.wire_id(),

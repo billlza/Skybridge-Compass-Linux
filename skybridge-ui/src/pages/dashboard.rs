@@ -2,7 +2,7 @@
 //!
 //! Main control console with status overview, device discovery, and session management.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -32,7 +32,7 @@ pub struct DashboardStats {
     /// Transfer tasks count
     pub transfer_tasks: u32,
     /// System status (0-100)
-    pub system_health: u32,
+    pub system_health: Option<u32>,
 }
 
 /// Connection phase for UI status indicators.
@@ -77,6 +77,7 @@ pub struct StreamingStatus {
 
 #[derive(Debug, Clone)]
 pub struct AmbientSnapshot {
+    pub icon_name: &'static str,
     pub location: String,
     pub condition: String,
     pub temperature: String,
@@ -108,17 +109,22 @@ fn apply_session_update(
                 .clone()
                 .or(update.peer_id.clone())
                 .unwrap_or_else(|| connection_id.clone());
-            sessions.insert(
-                connection_id.clone(),
-                SessionInfo {
+            let session = sessions
+                .entry(connection_id.clone())
+                .or_insert_with(|| SessionInfo {
                     name,
                     peer_id: update.peer_id.clone(),
-                    streaming: update.streaming.clone().unwrap_or(StreamingStatus {
+                    streaming: StreamingStatus {
                         active: false,
                         message: None,
-                    }),
-                },
-            );
+                    },
+                });
+            if let Some(name) = &update.peer_name {
+                session.name = name.clone();
+            }
+            if let Some(peer_id) = &update.peer_id {
+                session.peer_id = Some(peer_id.clone());
+            }
             true
         }
         ConnectionPhase::Failed => sessions.remove(connection_id).is_some(),
@@ -136,6 +142,9 @@ fn apply_session_update(
 
 /// Dashboard page
 pub struct DashboardPage {
+    pub weather_refresh: gtk::Button,
+    weather_icon: gtk::Image,
+    pub account_devices: Rc<crate::pages::account_devices::AccountDevicesPanel>,
     /// Root widget
     pub widget: gtk::Box,
     /// Stats state
@@ -152,6 +161,7 @@ pub struct DashboardPage {
     session_list: gtk::ListBox,
     /// Discovery status
     discovery_status: gtk::Label,
+    discovery_enabled: Cell<bool>,
     /// Connection status
     connection_status: gtk::Label,
     /// Connection status dot
@@ -182,7 +192,7 @@ impl DashboardPage {
             online_devices: 0,
             active_sessions: 0,
             transfer_tasks: 0,
-            system_health: 100,
+            system_health: None,
         }));
 
         let root = gtk::Box::builder()
@@ -193,8 +203,8 @@ impl DashboardPage {
 
         // Header bar
         let header = build_shell_header(
-            "Main Console",
-            "Searching for nearby devices",
+            utils::text("Main Console"),
+            utils::text("Searching for nearby devices"),
             "status-discovering",
         );
         let connection_status = header.status_label.clone();
@@ -218,17 +228,21 @@ impl DashboardPage {
 
         let dashboard = build_dashboard_scaffold(ShellVariant::Runtime);
 
-        let (devices_card, devices_label) =
-            Self::create_status_card("computer-symbolic", "Online Devices", "0", "card-devices");
+        let (devices_card, devices_label) = Self::create_status_card(
+            "computer-symbolic",
+            utils::text("Online Devices"),
+            "—",
+            "card-devices",
+        );
         let (sessions_card, sessions_label) = Self::create_status_card(
             "video-display-symbolic",
-            "Active Sessions",
+            utils::text("Active Sessions"),
             "0",
             "card-sessions",
         );
         let (transfers_card, transfers_label) = Self::create_status_card(
             "folder-download-symbolic",
-            "Transfer Tasks",
+            utils::text("Transfer Tasks"),
             "0",
             "card-transfers",
         );
@@ -248,8 +262,28 @@ impl DashboardPage {
             ambient_visibility,
             ambient_wind,
             ambient_updated,
+            weather_refresh,
+            weather_icon,
         ) = Self::create_ambient_panel();
         dashboard.hero_slot.append(&ambient_panel);
+        let account_devices =
+            Rc::new(crate::pages::account_devices::AccountDevicesPanel::summary());
+        {
+            let label = devices_label.clone();
+            label.set_tooltip_text(Some(utils::text(
+                "Online devices in the synchronized account roster",
+            )));
+            account_devices.connect_online_count(move |count| {
+                label.set_text(
+                    &count
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "—".into()),
+                );
+            });
+        }
+        dashboard
+            .widget
+            .insert_child_after(&account_devices.widget, Some(&dashboard.hero_slot));
 
         let on_device_connect: SharedDeviceConnectCallback = Rc::new(RefCell::new(None));
         let on_webrtc_host: SharedWebRtcHostCallback = Rc::new(RefCell::new(None));
@@ -281,6 +315,9 @@ impl DashboardPage {
 
         Self {
             widget: root,
+            weather_refresh,
+            weather_icon,
+            account_devices,
             stats,
             devices_label,
             sessions_label,
@@ -290,6 +327,7 @@ impl DashboardPage {
             device_list,
             session_list,
             discovery_status,
+            discovery_enabled: Cell::new(true),
             connection_status,
             connection_dot: conn_dot,
             active_sessions: Rc::new(RefCell::new(HashMap::new())),
@@ -319,6 +357,8 @@ impl DashboardPage {
         gtk::Label,
         gtk::Label,
         gtk::Label,
+        gtk::Button,
+        gtk::Image,
     ) {
         let panel = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -341,14 +381,14 @@ impl DashboardPage {
             .halign(gtk::Align::Center)
             .css_classes(vec!["liquid-glass-weather-icon-bg".to_string()])
             .build();
-        let weather_icon = utils::image_from_icon_name("weather-clear-symbolic");
+        let weather_icon = utils::image_from_icon_name("weather-overcast-symbolic");
         weather_icon.set_pixel_size(44);
         weather_icon.set_valign(gtk::Align::Center);
         weather_icon.set_halign(gtk::Align::Center);
         icon_box.append(&weather_icon);
 
         let temperature = gtk::Label::builder()
-            .label("24°")
+            .label("—")
             .css_classes(vec!["weather-temp".to_string()])
             .build();
 
@@ -359,7 +399,7 @@ impl DashboardPage {
         // Right side: Details
         let right_col = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(12)
+            .spacing(6)
             .hexpand(true)
             .build();
 
@@ -370,9 +410,10 @@ impl DashboardPage {
         let loc_icon = gtk::Image::from_icon_name("find-location-symbolic");
         loc_icon.add_css_class("status-good");
         let location = gtk::Label::builder()
-            .label("SkyBridge Ambient")
+            .label(utils::text("Weather"))
             .css_classes(vec!["weather-location".to_string()])
             .build();
+        location.set_tooltip_text(Some(utils::text("Approximate network location")));
         let refresh_btn = gtk::Button::builder()
             .icon_name("view-refresh-symbolic")
             .css_classes(vec!["flat".to_string(), "circular".to_string()])
@@ -385,7 +426,7 @@ impl DashboardPage {
         right_col.append(&loc_row);
 
         let condition = gtk::Label::builder()
-            .label("Ready for nearby discovery")
+            .label(utils::text("Weather not loaded"))
             .css_classes(vec!["weather-condition".to_string()])
             .xalign(0.0)
             .build();
@@ -413,14 +454,14 @@ impl DashboardPage {
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(6)
                 .build();
-            let m_icon = gtk::Image::from_icon_name(icon_name);
+            let m_icon = utils::image_from_icon_name(icon_name);
             m_icon.add_css_class(color_class);
             let m_vbox = gtk::Box::builder()
                 .orientation(gtk::Orientation::Vertical)
                 .spacing(2)
                 .build();
             let m_lbl = gtk::Label::builder()
-                .label(label)
+                .label(utils::text(label))
                 .css_classes(vec!["weather-metric-lbl".to_string()])
                 .xalign(0.0)
                 .build();
@@ -440,28 +481,27 @@ impl DashboardPage {
         let humidity = build_metric(
             "weather-showers-scattered-symbolic",
             "Humidity",
-            "45%",
+            "—",
             "status-good",
             0,
             0,
         );
         let wind = build_metric(
-            "weather-wind-symbolic",
+            "weather-windy-symbolic",
             "Wind Speed",
-            "12km/h",
+            "—",
             "status-excellent",
             0,
             1,
         );
         let visibility = build_metric(
-            "eye-not-looking-symbolic",
+            "view-reveal-symbolic",
             "Visibility",
-            "10km",
+            "—",
             "status-good",
-            1,
             0,
+            2,
         );
-        let _aqi = build_metric("face-smile-symbolic", "AQI", "32", "status-excellent", 1, 1);
         right_col.append(&metrics_grid);
 
         let footer_row = gtk::Box::builder()
@@ -469,11 +509,11 @@ impl DashboardPage {
             .spacing(16)
             .build();
         let source_lbl = gtk::Label::builder()
-            .label("Local Sensors")
+            .label("wttr.in")
             .css_classes(vec!["weather-metric-lbl".to_string()])
             .build();
         let updated = gtk::Label::builder()
-            .label("Just now")
+            .label(utils::text("Approximate network location"))
             .css_classes(vec!["weather-metric-lbl".to_string()])
             .halign(gtk::Align::End)
             .hexpand(true)
@@ -493,6 +533,8 @@ impl DashboardPage {
             visibility,
             wind,
             updated,
+            refresh_btn,
+            weather_icon,
         )
     }
 
@@ -504,23 +546,26 @@ impl DashboardPage {
     ) -> (gtk::Box, gtk::Label) {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(6)
             .css_classes(vec!["card".to_string(), css_class.to_string()])
             .build();
 
         let icon = utils::image_from_icon_name(icon_name);
-        icon.set_pixel_size(28);
+        icon.set_pixel_size(24);
+        icon.set_halign(gtk::Align::Start);
         icon.add_css_class("card-icon");
         card.append(&icon);
 
         let title_label = gtk::Label::builder()
-            .label(title)
+            .label(utils::text(title))
+            .xalign(0.0)
             .css_classes(vec!["card-title".to_string(), "dim-label".to_string()])
             .build();
         card.append(&title_label);
 
         let value_label = gtk::Label::builder()
             .label(value)
+            .xalign(0.0)
             .css_classes(vec!["card-value".to_string()])
             .build();
         card.append(&value_label);
@@ -532,23 +577,26 @@ impl DashboardPage {
     fn create_system_status_card() -> (gtk::Box, gtk::Label, gtk::Image) {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(6)
             .css_classes(vec!["card".to_string(), "card-status".to_string()])
             .build();
 
-        let icon = utils::image_from_icon_name("face-smile-symbolic");
-        icon.set_pixel_size(28);
+        let icon = utils::image_from_icon_name("emblem-ok-symbolic");
+        icon.set_pixel_size(24);
+        icon.set_halign(gtk::Align::Start);
         icon.add_css_class("status-excellent");
         card.append(&icon);
 
         let title_label = gtk::Label::builder()
-            .label("System Status")
+            .label(utils::text("System Status"))
+            .xalign(0.0)
             .css_classes(vec!["card-title".to_string(), "dim-label".to_string()])
             .build();
         card.append(&title_label);
 
         let value_label = gtk::Label::builder()
-            .label("Excellent")
+            .label("—")
+            .xalign(0.0)
             .css_classes(vec![
                 "card-value".to_string(),
                 "status-excellent".to_string(),
@@ -575,7 +623,7 @@ impl DashboardPage {
 
         let header_icon = utils::image_from_icon_name("system-search-symbolic");
         let header_title = gtk::Label::builder()
-            .label("Device Discovery")
+            .label(utils::text("Device Discovery"))
             .css_classes(vec!["panel-title".to_string()])
             .hexpand(true)
             .xalign(0.0)
@@ -584,83 +632,17 @@ impl DashboardPage {
         header.append(&header_title);
 
         let header_status = gtk::Label::builder()
-            .label("Scanning…")
+            .label(utils::text("Scanning…"))
             .css_classes(vec!["caption".to_string(), "page-status".to_string()])
             .build();
         header.append(&header_status);
         panel.append(&header);
 
-        let controls_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(16)
-            .build();
-
-        let toolbar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .build();
-
-        let compat_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
-            .build();
-        let compat_switch = gtk::Switch::builder()
-            .active(true)
-            .valign(gtk::Align::Center)
-            .build();
-        let compat_label = gtk::Label::builder()
-            .label("Compatibility")
-            .css_classes(vec!["caption".to_string()])
-            .build();
-        compat_box.append(&compat_switch);
-        compat_box.append(&compat_label);
-        toolbar.append(&compat_box);
-
-        let ext_btn = gtk::Button::builder()
-            .label("Extended Search")
-            .css_classes(vec![
-                "flat".to_string(),
-                "caption".to_string(),
-                "baseline-prompt-button".to_string(),
-            ])
-            .build();
-        toolbar.append(&ext_btn);
-
-        let man_btn = gtk::Button::builder()
-            .label("Manual Connect")
-            .css_classes(vec![
-                "flat".to_string(),
-                "caption".to_string(),
-                "baseline-prompt-button".to_string(),
-            ])
-            .build();
-        toolbar.append(&man_btn);
-
-        let search_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .css_classes(vec!["baseline-field".to_string()])
-            .hexpand(true)
-            .build();
-        let search_icon = gtk::Image::from_icon_name("edit-find-symbolic");
-        search_icon.add_css_class("baseline-field-icon");
-        let search_entry = gtk::Entry::builder()
-            .placeholder_text("Search devices...")
-            .hexpand(true)
-            .has_frame(false)
-            .build();
-        search_box.append(&search_icon);
-        search_box.append(&search_entry);
-        toolbar.append(&search_box);
-
-        let refresh_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .css_classes(vec!["flat".to_string(), "circular".to_string()])
-            .build();
-        toolbar.append(&refresh_btn);
-
-        controls_box.append(&toolbar);
-        panel.append(&controls_box);
+        let discover = gtk::Button::with_label(utils::text("View all devices"));
+        discover.set_halign(gtk::Align::Start);
+        discover.set_action_name(Some("app.navigate"));
+        discover.set_action_target_value(Some(&"devices".to_variant()));
+        panel.append(&discover);
 
         let list_frame = gtk::Frame::builder()
             .css_classes(vec![
@@ -686,11 +668,11 @@ impl DashboardPage {
         empty_icon.set_pixel_size(64);
         empty_icon.add_css_class("dim-label");
         let empty_label = gtk::Label::builder()
-            .label("No Devices Found")
+            .label(utils::text("No Devices Found"))
             .css_classes(vec!["title-3".to_string(), "empty-state-title".to_string()])
             .build();
         let empty_subtitle = gtk::Label::builder()
-            .label("Check your network connection")
+            .label(utils::text("Check your network connection"))
             .css_classes(vec![
                 "dim-label".to_string(),
                 "empty-state-subtitle".to_string(),
@@ -704,7 +686,7 @@ impl DashboardPage {
         panel.append(&list_frame);
 
         let status = gtk::Label::builder()
-            .label("Scanning…")
+            .label(utils::text("Scanning…"))
             .css_classes(vec!["caption".to_string(), "page-status".to_string()])
             .xalign(0.0)
             .build();
@@ -735,7 +717,7 @@ impl DashboardPage {
 
         let header_icon = utils::image_from_icon_name("video-display-symbolic");
         let header_title = gtk::Label::builder()
-            .label("Remote Sessions")
+            .label(utils::text("Remote Sessions"))
             .css_classes(vec!["panel-title".to_string()])
             .hexpand(true)
             .xalign(0.0)
@@ -751,8 +733,10 @@ impl DashboardPage {
                 "circular".to_string(),
                 "page-header-action".to_string(),
             ])
-            .tooltip_text("New Session")
+            .tooltip_text(utils::text("New Session"))
             .build();
+        new_btn.set_action_name(Some("app.navigate"));
+        new_btn.set_action_target_value(Some(&"devices".to_variant()));
         header.append(&new_btn);
 
         panel.append(&header);
@@ -786,7 +770,7 @@ impl DashboardPage {
         empty_box.append(&empty_icon);
 
         let empty_label = gtk::Label::builder()
-            .label("No Active Sessions")
+            .label(utils::text("No Active Sessions"))
             .css_classes(vec!["title-3".to_string(), "empty-state-title".to_string()])
             .build();
         empty_box.append(&empty_label);
@@ -817,22 +801,81 @@ impl DashboardPage {
             .set_text(&stats.transfer_tasks.to_string());
 
         // Update system status
-        let (status_text, status_class) = if stats.system_health >= 90 {
-            ("Excellent", "status-excellent")
-        } else if stats.system_health >= 70 {
-            ("Good", "status-good")
-        } else if stats.system_health >= 50 {
-            ("Fair", "status-fair")
-        } else {
-            ("Poor", "status-poor")
+        let (status_text, status_class) = match stats.system_health {
+            Some(90..=100) => ("Excellent", "status-excellent"),
+            Some(70..=89) => ("Good", "status-good"),
+            Some(_) => ("Needs Attention", "status-fair"),
+            None => ("—", "dim-label"),
         };
 
-        self.status_label.set_text(status_text);
+        self.status_label.set_text(utils::text(status_text));
         self.status_label
             .set_css_classes(&["card-value", status_class]);
         self.status_icon.set_css_classes(&[status_class]);
 
         *self.stats.borrow_mut() = stats;
+    }
+
+    pub fn update_transfer_count(&self, count: usize) {
+        self.transfers_label.set_text(&count.to_string());
+    }
+
+    /// Update only the health indicator using measured CPU/memory utilization.
+    pub fn update_system_load(&self, cpu: Option<f64>, memory: Option<f64>) {
+        let health = cpu.zip(memory).map(|(cpu, memory)| {
+            if cpu < 50.0 && memory < 70.0 {
+                100
+            } else if cpu < 80.0 && memory < 85.0 {
+                80
+            } else {
+                50
+            }
+        });
+        let mut stats = self.stats.borrow().clone();
+        stats.system_health = health;
+        // Other live counters have independent event owners.
+        let (text, class) = match health {
+            Some(100) => ("Excellent", "status-excellent"),
+            Some(80) => ("Good", "status-good"),
+            Some(_) => ("Needs Attention", "status-fair"),
+            None => ("—", "dim-label"),
+        };
+        self.status_label.set_text(utils::text(text));
+        self.status_label.set_css_classes(&["card-value", class]);
+        self.status_icon.set_css_classes(&[class]);
+        *self.stats.borrow_mut() = stats;
+    }
+
+    /// Clear unavailable weather instead of retaining stale values as current.
+    pub fn set_weather_status(&self, status: &str) {
+        for label in [
+            &self.ambient_temperature,
+            &self.ambient_humidity,
+            &self.ambient_visibility,
+            &self.ambient_wind,
+        ] {
+            label.set_text("—");
+        }
+        self.ambient_condition.set_text(status);
+        self.ambient_updated
+            .set_text(utils::text("Approximate network location"));
+    }
+
+    /// Called only after the runtime applies the discovery setting.
+    pub fn set_discovery_enabled(&self, enabled: bool) {
+        self.discovery_enabled.set(enabled);
+        self.discovery_status.set_text(utils::text(if enabled {
+            "Scanning..."
+        } else {
+            "Device discovery is disabled"
+        }));
+        if self.active_sessions.borrow().is_empty() {
+            self.connection_status.set_text(utils::text(if enabled {
+                "Searching for nearby devices"
+            } else {
+                "Disconnected"
+            }));
+        }
     }
 
     /// Update device list
@@ -844,7 +887,6 @@ impl DashboardPage {
 
         // Update count
         let online_count = devices.iter().filter(|d| d.is_online).count() as u32;
-        self.devices_label.set_text(&online_count.to_string());
 
         let callback = self.on_device_connect.borrow().clone();
         // Add device rows
@@ -855,7 +897,12 @@ impl DashboardPage {
 
         // Update status
         if devices.is_empty() {
-            self.discovery_status.set_text("Scanning...");
+            self.discovery_status
+                .set_text(utils::text(if self.discovery_enabled.get() {
+                    "Scanning..."
+                } else {
+                    "Device discovery is disabled"
+                }));
         } else {
             self.discovery_status
                 .set_text(&format!("Found {} device(s)", online_count));
@@ -864,7 +911,8 @@ impl DashboardPage {
 
     /// Update connection status and session list.
     pub fn update_connection_status(&self, update: ConnectionUpdate) {
-        self.connection_status.set_text(&update.message);
+        self.connection_status
+            .set_text(utils::text(&update.message));
         self.apply_connection_phase(update.phase);
 
         let refresh_sessions = {
@@ -875,6 +923,34 @@ impl DashboardPage {
         if refresh_sessions {
             self.refresh_sessions();
         }
+    }
+
+    /// Project only sessions whose existing media owner has activated streaming.
+    pub fn remote_sessions(&self) -> Vec<super::RemoteSessionSummary> {
+        let sessions = self.active_sessions.borrow();
+        let mut result: Vec<_> = sessions
+            .iter()
+            .filter(|(_, info)| info.streaming.active)
+            .map(|(id, info)| super::RemoteSessionSummary {
+                connection_id: id.clone(),
+                title: info.name.clone(),
+                subtitle: info.peer_id.clone().unwrap_or_else(|| id.clone()),
+                state: info
+                    .streaming
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| utils::text("Session ready").into()),
+            })
+            .collect();
+        result.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        result
+    }
+
+    pub fn is_stream_active(&self, id: &str) -> bool {
+        self.active_sessions
+            .borrow()
+            .get(id)
+            .is_some_and(|info| info.streaming.active)
     }
 
     /// Both discovery surfaces share the same presentation and route availability.
@@ -899,8 +975,10 @@ impl DashboardPage {
     }
 
     pub fn set_ambient_snapshot(&self, snapshot: &AmbientSnapshot) {
+        self.weather_icon.set_icon_name(Some(snapshot.icon_name));
         self.ambient_location.set_text(&snapshot.location);
-        self.ambient_condition.set_text(&snapshot.condition);
+        self.ambient_condition
+            .set_text(utils::text(&snapshot.condition));
         self.ambient_temperature.set_text(&snapshot.temperature);
         self.ambient_humidity.set_text(&snapshot.humidity);
         self.ambient_visibility.set_text(&snapshot.visibility);
@@ -1002,7 +1080,7 @@ impl DashboardPage {
 
         let header_icon = utils::image_from_icon_name("view-app-grid-symbolic");
         let header_title = gtk::Label::builder()
-            .label("Quick Actions")
+            .label(utils::text("Quick Actions"))
             .css_classes(vec!["panel-title".to_string()])
             .hexpand(true)
             .xalign(0.0)
@@ -1020,7 +1098,7 @@ impl DashboardPage {
             .build();
 
         let scan_btn = gtk::Button::builder()
-            .label("Scan Devices")
+            .label(utils::text("Scan Devices"))
             .icon_name("system-search-symbolic")
             .css_classes(vec![
                 "quick-action-button".to_string(),
@@ -1029,7 +1107,7 @@ impl DashboardPage {
             .build();
 
         let transfer_btn = gtk::Button::builder()
-            .label("File Transfer")
+            .label(utils::text("File Transfer"))
             .icon_name("folder-symbolic")
             .css_classes(vec![
                 "quick-action-button".to_string(),
@@ -1038,7 +1116,7 @@ impl DashboardPage {
             .build();
 
         let monitor_btn = gtk::Button::builder()
-            .label("System Monitor")
+            .label(utils::text("System Monitor"))
             .icon_name("utilities-system-monitor-symbolic")
             .css_classes(vec![
                 "quick-action-button".to_string(),
@@ -1047,7 +1125,7 @@ impl DashboardPage {
             .build();
 
         let settings_btn = gtk::Button::builder()
-            .label("Settings")
+            .label(utils::text("Settings"))
             .icon_name("preferences-system-symbolic")
             .css_classes(vec![
                 "quick-action-button".to_string(),
@@ -1055,9 +1133,17 @@ impl DashboardPage {
             ])
             .build();
 
+        scan_btn.set_action_name(Some("app.navigate"));
+        scan_btn.set_action_target_value(Some(&"devices".to_variant()));
         grid.attach(&scan_btn, 0, 0, 1, 1);
+        transfer_btn.set_action_name(Some("app.navigate"));
+        transfer_btn.set_action_target_value(Some(&"transfers".to_variant()));
         grid.attach(&transfer_btn, 1, 0, 1, 1);
+        monitor_btn.set_action_name(Some("app.navigate"));
+        monitor_btn.set_action_target_value(Some(&"monitoring".to_variant()));
         grid.attach(&monitor_btn, 0, 1, 1, 1);
+        settings_btn.set_action_name(Some("app.navigate"));
+        settings_btn.set_action_target_value(Some(&"settings".to_variant()));
         grid.attach(&settings_btn, 1, 1, 1, 1);
 
         panel.append(&grid);
@@ -1065,14 +1151,14 @@ impl DashboardPage {
         let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
         panel.append(&separator);
         let cross_network_title = gtk::Label::builder()
-            .label("Cross-Network WebRTC")
+            .label(utils::text("Cross-Network WebRTC"))
             .xalign(0.0)
             .css_classes(vec!["title-4".to_string()])
             .build();
         panel.append(&cross_network_title);
 
         let cross_network_code = gtk::Label::builder()
-            .label("No active connection code")
+            .label(utils::text("No active connection code"))
             .xalign(0.0)
             .selectable(true)
             .css_classes(vec!["caption".to_string()])
@@ -1098,7 +1184,7 @@ impl DashboardPage {
             .spacing(8)
             .build();
         let host_button = gtk::Button::builder()
-            .label("Host")
+            .label(utils::text("Host"))
             .icon_name("network-server-symbolic")
             .css_classes(vec!["suggested-action".to_string()])
             .build();
@@ -1108,7 +1194,7 @@ impl DashboardPage {
             .max_length(10)
             .build();
         let join_button = gtk::Button::builder()
-            .label("Join")
+            .label(utils::text("Join"))
             .icon_name("network-transmit-receive-symbolic")
             .build();
         connection_row.append(&host_button);
@@ -1216,7 +1302,7 @@ impl DashboardPage {
         let opt_icon = gtk::Image::from_icon_name("weather-storm-symbolic");
         opt_icon.add_css_class("status-warning");
         let opt_label = gtk::Label::builder()
-            .label("Optimization Enabled")
+            .label(utils::text("Linux desktop"))
             .css_classes(vec!["caption".to_string(), "status-warning".to_string()])
             .build();
         opt_info.append(&opt_icon);
@@ -1261,7 +1347,7 @@ impl DashboardPage {
         let opt_check_icon = gtk::Image::from_icon_name("emblem-ok-symbolic");
         opt_check_icon.add_css_class("status-excellent");
         let opt_check_label = gtk::Label::builder()
-            .label("Multi-core optimization enabled")
+            .label(utils::text("Available logical processors"))
             .css_classes(vec!["caption".to_string(), "dim-label".to_string()])
             .build();
         opt_check_row.append(&opt_check_icon);
@@ -1281,8 +1367,16 @@ impl Default for DashboardPage {
 
 impl DashboardPage {
     pub fn set_cross_network_code(&self, code: &str) {
-        self.cross_network_code
-            .set_text(&format!("Connection code: {code}"));
+        if code.is_empty() {
+            self.cross_network_code
+                .set_text(utils::text("No active connection code"));
+            self.cross_network_peer.set_text("");
+            self.cross_network_status
+                .set_text(utils::text("Session ended"));
+        } else {
+            self.cross_network_code
+                .set_text(&format!("Connection code: {code}"));
+        }
     }
     pub fn set_cross_network_peer_hint(
         &self,
@@ -1310,6 +1404,12 @@ impl DashboardPage {
         F: Fn(String) + 'static,
     {
         *self.on_webrtc_join.borrow_mut() = Some(Rc::new(callback));
+    }
+    /// Invoke the same session owner as the dashboard's Host button.
+    pub fn trigger_webrtc_host(&self) {
+        if let Some(callback) = self.on_webrtc_host.borrow().as_ref() {
+            callback();
+        }
     }
     pub fn trigger_webrtc_join(&self, code: impl Into<String>) {
         if let Some(callback) = self.on_webrtc_join.borrow().as_ref() {

@@ -4,6 +4,7 @@
 //! - `AppMessage`: JSON (externally-tagged enum) encrypted with `SessionKeys` control key.
 //! - `BusinessEnvelope`: binary envelope ("SBE1") for high-rate binary payloads.
 
+use super::AuthenticatedRouteBindingPayload;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,11 @@ impl SwiftDateSeconds {
     /// Returns the current host-clock instant in Swift's reference-date representation.
     pub fn now() -> Self {
         Self::from_system_time(std::time::SystemTime::now())
+    }
+
+    /// Convert a decoded reference-date timestamp to Unix seconds.
+    pub fn to_unix_seconds(self) -> f64 {
+        self.0 + Self::SWIFT_REF_UNIX_SECONDS
     }
 
     /// Construct an Apple-reference date from canonical Unix milliseconds.
@@ -110,7 +116,7 @@ impl<'de> Deserialize<'de> for SwiftDateSeconds {
     }
 }
 
-mod serde_base64 {
+pub(super) mod serde_base64 {
     use super::*;
 
     pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
@@ -155,6 +161,8 @@ pub enum AppMessage {
     KemRefreshFailure(KemRefreshFailurePayload),
     /// Refresh authenticated liveness and device capability metadata.
     Heartbeat(HeartbeatPayload),
+    /// Advertise an endpoint bound to both current-path identities and this session.
+    AuthenticatedRouteBinding(AuthenticatedRouteBindingPayload),
     /// Request a liveness response for the supplied identifier.
     Ping(PingPayload),
     /// Respond to a [`Self::Ping`] with the same identifier.
@@ -185,6 +193,10 @@ impl std::fmt::Debug for AppMessage {
             Self::Heartbeat(_) => formatter
                 .debug_struct("AppMessage::Heartbeat")
                 .finish_non_exhaustive(),
+            Self::AuthenticatedRouteBinding(payload) => formatter
+                .debug_tuple("AppMessage::AuthenticatedRouteBinding")
+                .field(payload)
+                .finish(),
             Self::Ping(payload) => formatter
                 .debug_tuple("AppMessage::Ping")
                 .field(payload)
@@ -243,6 +255,9 @@ impl Serialize for AppMessage {
             Self::Heartbeat(payload) => {
                 map.serialize_entry("heartbeat", payload)?;
             }
+            Self::AuthenticatedRouteBinding(payload) => {
+                map.serialize_entry("authenticatedRouteBinding", payload)?;
+            }
             Self::Ping(payload) => {
                 map.serialize_entry("ping", payload)?;
             }
@@ -295,6 +310,9 @@ impl<'de> Deserialize<'de> for AppMessage {
             "heartbeat" => serde_json::from_value(payload)
                 .map(Self::Heartbeat)
                 .map_err(serde::de::Error::custom),
+            "authenticatedRouteBinding" => serde_json::from_value(payload)
+                .map(Self::AuthenticatedRouteBinding)
+                .map_err(serde::de::Error::custom),
             "ping" => serde_json::from_value(payload)
                 .map(Self::Ping)
                 .map_err(serde::de::Error::custom),
@@ -328,7 +346,7 @@ impl std::fmt::Debug for ClipboardPayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// One suite-specific PQC KEM public key advertised by a peer.
 pub struct KemPublicKeyInfo {
@@ -339,16 +357,46 @@ pub struct KemPublicKeyInfo {
     pub public_key: Vec<u8>,
 }
 
+/// Public protocol authority advertised in Apple's pairing bundle. Receiving
+/// this value never authorizes a key that differs from the active handshake.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolIdentityPublicKeyInfo {
+    /// Canonical protocol algorithm label.
+    pub protocol_signing_algorithm: String,
+    /// Exact encoded public key, serialized as Swift Data.
+    #[serde(with = "serde_base64")]
+    pub public_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for ProtocolIdentityPublicKeyInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProtocolIdentityPublicKeyInfo")
+            .field("public_key_bytes", &self.public_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Minimal identity bundle used to bootstrap PQC handshake:
 /// - provides peer KEM identity public keys (suiteWireId -> publicKey)
 /// - provides stable deviceId for trust store indexing
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingIdentityExchangePayload {
+    /// Account display name supplied by the authenticated session, never an email fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    /// Public Nebula account identifier for the peer's consent notice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nebula_id: Option<String>,
     /// Stable device identifier bound to the authenticated peer identity.
     pub device_id: String,
     /// Suite-indexed KEM authorities available for future PQC handshakes.
     pub kem_public_keys: Vec<KemPublicKeyInfo>,
+    /// Current protocol public keys. Absent only in the explicit legacy bundle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_identity_public_keys: Option<Vec<ProtocolIdentityPublicKeyInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional user-visible device name.
     pub device_name: Option<String>,
@@ -512,6 +560,12 @@ impl std::fmt::Debug for KemRefreshFailurePayload {
 #[serde(rename_all = "camelCase")]
 /// Authenticated liveness update with optional current device metadata.
 pub struct HeartbeatPayload {
+    /// Account display name for the remote consent notice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    /// Public Nebula account identifier; it is not a credential or trust grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nebula_id: Option<String>,
     /// Sender timestamp using Apple's reference epoch.
     pub sent_at: SwiftDateSeconds,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -756,6 +810,9 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_omits_optional_nil_fields() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
+            protocol_identity_public_keys: None,
             device_id: "dev1".to_string(),
             kem_public_keys: vec![KemPublicKeyInfo {
                 suite_wire_id: 1,
@@ -788,6 +845,9 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_serializes_remote_video_formats_when_present() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            account_display_name: None,
+            nebula_id: None,
+            protocol_identity_public_keys: None,
             device_id: "dev1".to_string(),
             kem_public_keys: Vec::new(),
             device_name: None,
@@ -828,6 +888,8 @@ mod tests {
         assert_eq!(
             decoded,
             AppMessage::Heartbeat(HeartbeatPayload {
+                account_display_name: None,
+                nebula_id: None,
                 sent_at: SwiftDateSeconds(0.0),
                 device_id: None,
                 device_name: None,
@@ -854,6 +916,9 @@ mod tests {
         assert_eq!(
             decoded,
             AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+                account_display_name: None,
+                nebula_id: None,
+                protocol_identity_public_keys: None,
                 device_id: "dev1".to_string(),
                 kem_public_keys: Vec::new(),
                 device_name: None,

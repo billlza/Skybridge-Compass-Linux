@@ -3,6 +3,7 @@
 //! Provides authentication methods compatible with macOS/Android implementations.
 //! Supports email, phone, and Nebula authentication methods.
 
+use super::credential_entry;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -15,7 +16,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Duration as TokioDuration;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::session::{PERSISTED_SESSION_SCHEMA_VERSION, PersistedSession};
 use super::{AuthSession, NebulaId, NebulaIdGenerator, SessionToken, UserProfile};
@@ -41,6 +42,15 @@ pub enum AuthError {
         status: u16,
         /// Stable local rejection category; never server-controlled response text.
         message: String,
+    },
+
+    /// Canonical profile synchronization failed; this is not token rejection.
+    #[error("Profile synchronization failed: HTTP {status} ({class})")]
+    ProfileSync {
+        /// HTTP status returned by the profile endpoint.
+        status: u16,
+        /// Stable local category, never response text.
+        class: &'static str,
     },
 
     /// Reading an authentication response body failed.
@@ -407,10 +417,8 @@ struct SupabaseUserMetadata {
 
 #[derive(Deserialize)]
 struct SupabaseProfileRow {
-    display_name: Option<String>,
+    id: String,
     full_name: Option<String>,
-    username: Option<String>,
-    nebula_id: Option<String>,
     avatar_url: Option<String>,
 }
 
@@ -527,6 +535,7 @@ impl AuthenticationService {
     /// Create with custom endpoints
     pub fn with_endpoints(endpoints: AuthEndpoint) -> Result<Self, AuthError> {
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
 
@@ -585,8 +594,8 @@ impl AuthenticationService {
     pub fn store_supabase_config(url: &str, anon_key: &str) -> Result<(), AuthError> {
         let config = SupabaseConfig::validated(url.to_string(), anon_key.to_string())?;
 
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let previous_url = Self::load_optional_credential(&url_entry)?;
         let previous_anon_key = Self::load_optional_credential(&anon_entry)?;
 
@@ -617,8 +626,8 @@ impl AuthenticationService {
 
     /// Remove Supabase configuration from keyring
     pub fn clear_supabase_config() -> Result<(), AuthError> {
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let url_result = Self::delete_optional_credential(&url_entry);
         let anon_result = Self::delete_optional_credential(&anon_entry);
         url_result.and(anon_result)
@@ -626,8 +635,8 @@ impl AuthenticationService {
 
     /// Load Supabase configuration from keyring
     pub fn load_supabase_config() -> Result<Option<SupabaseConfig>, AuthError> {
-        let url_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
-        let anon_entry = Entry::new(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
+        let url_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_URL)?;
+        let anon_entry = credential_entry(KEYRING_SERVICE, KEYRING_SUPABASE_ANON_KEY)?;
         let url = Self::load_optional_credential(&url_entry)?;
         let anon_key = Self::load_optional_credential(&anon_entry)?;
         match (url, anon_key) {
@@ -957,7 +966,7 @@ impl AuthenticationService {
         let persisted = PersistedSession::from_session(session, self.session_authority()?);
         let data = serde_json::to_string(&persisted)?;
 
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         entry.set_password(&data)?;
 
         debug!("Session persisted to secure storage");
@@ -977,12 +986,12 @@ impl AuthenticationService {
 
     /// Clear persisted session from secure storage
     fn clear_persisted_session(&self) -> Result<(), AuthError> {
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         Self::delete_optional_credential(&entry)
     }
 
     fn read_persisted_session(&self) -> Result<Option<AuthSession>, AuthError> {
-        let entry = Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
+        let entry = credential_entry(KEYRING_SERVICE, KEYRING_SESSION_USER)?;
         let Some(data) = Self::load_optional_credential(&entry)? else {
             return Ok(None);
         };
@@ -1211,135 +1220,6 @@ impl AuthenticationService {
         Some(raw)
     }
 
-    fn supabase_public_avatar_url(base_url: &str, user_id: &str) -> String {
-        format!(
-            "{}/storage/v1/object/public/avatars/{}.jpg",
-            base_url.trim_end_matches('/'),
-            user_id
-        )
-    }
-
-    async fn supabase_probe_public_avatar_url(
-        &self,
-        user_id: &str,
-    ) -> Result<Option<String>, AuthError> {
-        let config = self.require_supabase_config()?.clone();
-        let url = Self::supabase_public_avatar_url(&config.url, user_id);
-
-        match self.client.head(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    return Ok(Some(url));
-                }
-                if status != reqwest::StatusCode::METHOD_NOT_ALLOWED {
-                    debug!("Public avatar probe returned HTTP {}", status.as_u16());
-                    return Ok(None);
-                }
-            }
-            Err(err) => {
-                debug!("Public avatar probe HEAD failed: {}", err);
-            }
-        }
-
-        let resp = self
-            .client
-            .get(&url)
-            .header("Range", "bytes=0-0")
-            .send()
-            .await?;
-        let status = resp.status();
-        if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
-            Ok(Some(url))
-        } else {
-            debug!("Public avatar probe GET returned HTTP {}", status.as_u16());
-            Ok(None)
-        }
-    }
-
-    fn supabase_is_signed_storage_url(url: &str) -> bool {
-        url.contains("/storage/v1/object/sign/")
-    }
-
-    async fn supabase_create_signed_avatar_url(
-        &self,
-        user_id: &str,
-        access_token: &str,
-    ) -> Result<Option<String>, AuthError> {
-        let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint(&format!("storage/v1/object/sign/avatars/{}.jpg", user_id));
-
-        let response = self
-            .client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("apikey", &config.anon_key)
-            .header("Authorization", format!("Bearer {}", access_token))
-            .json(&serde_json::json!({ "expiresIn": 60 * 60 * 24 * 7 }))
-            .send()
-            .await?;
-
-        let response = read_bounded_auth_response(response).await?;
-        let status = response.status;
-        if !status.is_success() {
-            return Ok(None);
-        }
-
-        let value: serde_json::Value = serde_json::from_slice(&response.body)?;
-        let signed = value
-            .get("signedURL")
-            .and_then(|v| v.as_str())
-            .or_else(|| value.get("signedUrl").and_then(|v| v.as_str()))
-            .or_else(|| value.get("signed_url").and_then(|v| v.as_str()));
-        let Some(signed) = signed else {
-            return Ok(None);
-        };
-
-        Ok(self.normalize_avatar_url(&config.url, Some(signed.to_string())))
-    }
-
-    async fn supabase_update_user_metadata(
-        &self,
-        access_token: &str,
-        data: serde_json::Value,
-    ) -> Result<(), AuthError> {
-        let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint("auth/v1/user");
-        let response = self
-            .client
-            .put(endpoint)
-            .header("Content-Type", "application/json")
-            .header("apikey", &config.anon_key)
-            .header("Authorization", format!("Bearer {}", access_token))
-            .json(&serde_json::json!({ "data": data }))
-            .send()
-            .await?;
-
-        let response = read_bounded_auth_response(response).await?;
-        let status = response.status;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(auth_server_error(status))
-        }
-    }
-
-    async fn supabase_update_user_avatar_url(
-        &self,
-        access_token: &str,
-        avatar_url: &str,
-    ) -> Result<(), AuthError> {
-        let trimmed = avatar_url.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        self.supabase_update_user_metadata(
-            access_token,
-            serde_json::json!({ "avatar_url": trimmed }),
-        )
-        .await
-    }
-
     fn merge_profiles_row_into_user(
         &self,
         config: &SupabaseConfig,
@@ -1347,19 +1227,11 @@ impl AuthenticationService {
         row: SupabaseProfileRow,
     ) {
         let display = row
-            .display_name
-            .or(row.full_name)
-            .or(row.username)
+            .full_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(display) = display {
             user.display_name = Some(display);
-        }
-
-        if let Some(nid) = row.nebula_id.as_deref()
-            && let Ok(parsed) = NebulaId::parse(nid)
-        {
-            user.nebula_id = Some(parsed);
         }
 
         user.avatar_url = self
@@ -1373,97 +1245,47 @@ impl AuthenticationService {
         access_token: &str,
     ) -> Result<Option<SupabaseProfileRow>, AuthError> {
         let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint("rest/v1/profiles");
-        let select = "display_name,full_name,username,nebula_id,avatar_url";
-
-        for (index, filter) in [
-            format!("id=eq.{}", user_id),
-            format!("user_id=eq.{}", user_id),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let url = format!("{endpoint}?{filter}&select={select}&limit=1");
-            let resp = self
-                .client
-                .get(&url)
-                .header("apikey", &config.anon_key)
-                .header("Authorization", format!("Bearer {}", access_token))
-                .send()
-                .await?;
-            let resp = read_bounded_auth_response(resp).await?;
-            let status = resp.status;
-            if index == 0
-                && matches!(
-                    status,
-                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
-                )
-            {
-                continue;
-            }
-            if !status.is_success() {
-                return Err(auth_server_error(status));
-            }
-
-            let rows: Vec<SupabaseProfileRow> = serde_json::from_slice(&resp.body)?;
-            if let Some(row) = rows.into_iter().next() {
-                return Ok(Some(row));
-            }
-        }
-
-        Ok(None)
-    }
-
-    async fn supabase_upsert_profiles_row(
-        &self,
-        user: &UserProfile,
-        access_token: &str,
-    ) -> Result<(), AuthError> {
-        let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint("rest/v1/profiles?on_conflict=id");
-
-        let mut payload = serde_json::json!({
-            "id": user.user_id,
-            "updated_at": Utc::now().to_rfc3339(),
-        });
-        if let Some(name) = user
-            .display_name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            payload["display_name"] = serde_json::Value::String(name.trim().to_string());
-        }
-        if let Some(nid) = user.nebula_id.as_ref().map(|n| n.formatted.clone()) {
-            payload["nebula_id"] = serde_json::Value::String(nid);
-        }
-        if let Some(avatar) = user
-            .avatar_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !Self::supabase_is_signed_storage_url(avatar)
-        {
-            payload["avatar_url"] = serde_json::Value::String(avatar.to_string());
-        }
-
+        // The deployed Apple/backend contract uses user_profiles. The legacy
+        // profiles table does not have full_name/username/nebula_id, and clients
+        // must not create or repair server-owned profile rows during sign-in.
+        let mut endpoint = reqwest::Url::parse(&config.endpoint("rest/v1/user_profiles"))
+            .map_err(|_| AuthError::SupabaseConfigInvalid("Invalid profile endpoint".into()))?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("id", &format!("eq.{user_id}"))
+            .append_pair("select", "id,full_name,avatar_url")
+            .append_pair("limit", "2");
         let response = self
             .client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
+            .get(endpoint)
             .header("apikey", &config.anon_key)
-            .header("Prefer", "return=minimal")
-            .header("Authorization", format!("Bearer {}", access_token))
-            .json(&payload)
+            .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .await?;
-
         let response = read_bounded_auth_response(response).await?;
-        let status = response.status;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(auth_server_error(status))
+        if !response.status.is_success() {
+            return Err(AuthError::ProfileSync {
+                status: response.status.as_u16(),
+                class: auth_server_rejection_class(response.status),
+            });
         }
+        Self::decode_profile_row(&response.body, user_id)
+    }
+
+    fn decode_profile_row(
+        body: &[u8],
+        user_id: &str,
+    ) -> Result<Option<SupabaseProfileRow>, AuthError> {
+        let mut rows: Vec<SupabaseProfileRow> = serde_json::from_slice(body)?;
+        if rows.len() > 1 || rows.first().is_some_and(|row| row.id != user_id) {
+            return Err(AuthError::InvalidServerResponse(
+                "Profile does not match authenticated user".into(),
+            ));
+        }
+        // An account may legitimately have no projection yet; Auth is still the
+        // authority for its identity. Network/schema/permission errors above are
+        // never substituted with this absent-row state.
+        Ok(rows.pop())
     }
 
     fn random_base64_url(bytes: usize) -> String {
@@ -1502,14 +1324,6 @@ impl AuthenticationService {
         let session = self
             .handle_supabase_auth_response(response, Some(email))
             .await?;
-        if let Some(nebula_id) = session.user.nebula_id.as_ref() {
-            self.supabase_save_nebula_id(
-                &session.user.user_id,
-                &nebula_id.formatted,
-                session.token.access_token(),
-            )
-            .await?;
-        }
         self.install_session(session)
     }
 
@@ -1536,14 +1350,6 @@ impl AuthenticationService {
             .await?;
 
         let session = self.handle_supabase_auth_response(response, None).await?;
-        if let Some(nebula_id) = session.user.nebula_id.as_ref() {
-            self.supabase_save_nebula_id(
-                &session.user.user_id,
-                &nebula_id.formatted,
-                session.token.access_token(),
-            )
-            .await?;
-        }
         self.install_session(session)
     }
 
@@ -1622,12 +1428,6 @@ impl AuthenticationService {
         match serde_json::from_slice::<SupabaseSignUpOutcome>(&response.body)? {
             SupabaseSignUpOutcome::Authenticated(auth_response) => {
                 let session = self.build_session_from_supabase(*auth_response, Some(email))?;
-                self.supabase_save_nebula_id(
-                    &session.user.user_id,
-                    &nebula_id.formatted,
-                    session.token.access_token(),
-                )
-                .await?;
                 self.install_session(session)
             }
             SupabaseSignUpOutcome::PendingVerification(response)
@@ -1742,13 +1542,20 @@ impl AuthenticationService {
         let response = read_bounded_auth_response(response).await?;
         let status = response.status;
 
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::BAD_REQUEST
-        {
-            return Err(AuthError::InvalidCredentials);
-        }
-
         if !status.is_success() {
-            return Err(auth_server_error(status));
+            let code = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error_code")
+                        .and_then(|code| code.as_str())
+                        .map(str::to_owned)
+                });
+            match code.as_deref() {
+                Some("invalid_credentials") => return Err(AuthError::InvalidCredentials),
+                Some("email_not_confirmed") => return Err(AuthError::EmailVerificationRequired),
+                _ => return Err(auth_server_error(status)),
+            }
         }
 
         let auth_response: SupabaseAuthResponse = serde_json::from_slice(&response.body)?;
@@ -1769,63 +1576,8 @@ impl AuthenticationService {
             self.merge_profiles_row_into_user(cfg, &mut session.user, row);
         }
 
-        // Best-effort: macOS may have uploaded the avatar to Storage but failed to persist
-        // `user_metadata.avatar_url`. If so, probe the expected public object and repair metadata.
-        let avatar_missing = session
-            .user
-            .avatar_url
-            .as_deref()
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if avatar_missing {
-            let public_avatar = match self
-                .supabase_probe_public_avatar_url(&session.user.user_id)
-                .await
-            {
-                Ok(url) => url,
-                Err(error) => {
-                    warn!(%error, "public avatar probe failed");
-                    None
-                }
-            };
-            if let Some(url) = public_avatar {
-                session.user.avatar_url = Some(url.clone());
-                if let Err(error) = self
-                    .supabase_update_user_avatar_url(session.token.access_token(), &url)
-                    .await
-                {
-                    warn!(%error, "avatar metadata repair failed");
-                }
-            } else {
-                match self
-                    .supabase_create_signed_avatar_url(
-                        &session.user.user_id,
-                        session.token.access_token(),
-                    )
-                    .await
-                {
-                    Ok(Some(signed)) => {
-                        // UI fallback for private buckets. Do NOT persist into metadata
-                        // because a signed URL expires.
-                        session.user.avatar_url = Some(signed);
-                    }
-                    Ok(None) => {}
-                    Err(error) => warn!(%error, "avatar lookup failed"),
-                }
-            }
-        }
-
-        // macOS parity: some flows may only store nebula_id in `rest/v1/users`, not in user_metadata.
-        if session.user.nebula_id.is_none()
-            && let Some(nid) = self
-                .supabase_fetch_users_nebula_id(&session.user.user_id, session.token.access_token())
-                .await?
-        {
-            session.user.nebula_id = Some(NebulaId::parse(&nid)?);
-        }
-
-        self.supabase_upsert_profiles_row(&session.user, session.token.access_token())
-            .await?;
+        // Sign-in is read-only beyond the Auth session. Avatar uploads, profile
+        // edits and identity allocation belong to their explicit account flows.
 
         Ok(session)
     }
@@ -1847,69 +1599,6 @@ impl AuthenticationService {
 
         let user_profile = Self::build_supabase_profile(&auth_response.user, fallback_email)?;
         Ok(AuthSession::new(session_id, user_profile, token))
-    }
-
-    async fn supabase_save_nebula_id(
-        &self,
-        user_id: &str,
-        nebula_id: &str,
-        access_token: &str,
-    ) -> Result<(), AuthError> {
-        let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint("rest/v1/users");
-        let url = format!("{}?id=eq.{}", endpoint, user_id);
-        let response = self
-            .client
-            .patch(url)
-            .header("Content-Type", "application/json")
-            .header("apikey", &config.anon_key)
-            .header("Prefer", "return=representation")
-            .header("Authorization", format!("Bearer {}", access_token))
-            .json(&serde_json::json!({
-                "nebula_id": nebula_id,
-                "updated_at": Utc::now().to_rfc3339(),
-            }))
-            .send()
-            .await?;
-
-        let response = read_bounded_auth_response(response).await?;
-        let status = response.status;
-        if status.is_success() {
-            return Ok(());
-        }
-
-        Err(auth_server_error(status))
-    }
-
-    async fn supabase_fetch_users_nebula_id(
-        &self,
-        user_id: &str,
-        access_token: &str,
-    ) -> Result<Option<String>, AuthError> {
-        #[derive(Deserialize)]
-        struct UsersRow {
-            nebula_id: Option<String>,
-        }
-
-        let config = self.require_supabase_config()?.clone();
-        let endpoint = config.endpoint("rest/v1/users");
-        let url = format!("{}?select=nebula_id&id=eq.{}&limit=1", endpoint, user_id);
-        let response = self
-            .client
-            .get(url)
-            .header("apikey", &config.anon_key)
-            .header("Authorization", format!("Bearer {}", access_token))
-            .send()
-            .await?;
-
-        let response = read_bounded_auth_response(response).await?;
-        let status = response.status;
-        if !status.is_success() {
-            return Err(auth_server_error(status));
-        }
-
-        let rows = serde_json::from_slice::<Vec<UsersRow>>(&response.body)?;
-        Ok(rows.into_iter().next().and_then(|row| row.nebula_id))
     }
 
     async fn await_oauth_code(
@@ -2208,6 +1897,97 @@ mod tests {
         server.await.expect("join test auth server");
     }
 
+    #[tokio::test]
+    async fn canonical_profile_http_read_uses_subject_filter_without_legacy_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0_u8; 512];
+                let length = stream.read(&mut buffer).await.unwrap();
+                assert!(length > 0 && request.len() + length <= 8192);
+                request.extend_from_slice(&buffer[..length]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let line = request.lines().next().unwrap();
+            assert!(line.starts_with("GET /rest/v1/user_profiles?"), "{line}");
+            let url = reqwest::Url::parse(&format!(
+                "http://localhost{}",
+                line.split_whitespace().nth(1).unwrap()
+            ))
+            .unwrap();
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(query.get("id").map(String::as_str), Some("eq.account-a"));
+            assert_eq!(
+                query.get("select").map(String::as_str),
+                Some("id,full_name,avatar_url")
+            );
+            let body = br#"[{"id":"account-a","full_name":"Account name","avatar_url":null}]"#;
+            stream
+                .write_all(&raw_http_response(
+                    "200 OK",
+                    &format!("Content-Length: {}\r\nConnection: close\r\n", body.len()),
+                    body,
+                ))
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "profile reads must not trigger repair writes"
+            );
+        });
+        let service = AuthenticationService {
+            client: Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints: AuthEndpoint::default(),
+            id_generator: NebulaIdGenerator::auto().unwrap(),
+            current_session: None,
+            supabase_config: Some(SupabaseConfig {
+                url: format!("http://{address}"),
+                anon_key: "test-public-key".into(),
+            }),
+        };
+        let row = service
+            .supabase_fetch_profiles_row("account-a", "test-access-token")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.full_name.as_deref(), Some("Account name"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn canonical_profile_is_bound_to_authenticated_subject() {
+        let body = br#"[{"id":"account-a","full_name":"Name","avatar_url":null}]"#;
+        let row = AuthenticationService::decode_profile_row(body, "account-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.full_name.as_deref(), Some("Name"));
+        assert!(AuthenticationService::decode_profile_row(body, "account-b").is_err());
+        assert!(
+            AuthenticationService::decode_profile_row(br#"[{"id":"a"},{"id":"a"}]"#, "a").is_err()
+        );
+        assert!(
+            AuthenticationService::decode_profile_row(br#"[{"full_name":"Name"}]"#, "a").is_err()
+        );
+        assert!(
+            AuthenticationService::decode_profile_row(b"[]", "a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(AuthenticationService::decode_profile_row(b"{}", "a").is_err());
+    }
+
     #[test]
     fn signup_response_distinguishes_authenticated_and_pending_outcomes() {
         let authenticated: SupabaseSignUpOutcome = serde_json::from_str(
@@ -2419,6 +2199,12 @@ mod tests {
 
     #[test]
     fn only_explicit_refresh_rejection_is_destructive() {
+        assert!(!AuthenticationService::is_explicit_refresh_rejection(
+            &AuthError::ProfileSync {
+                status: 400,
+                class: "client"
+            }
+        ));
         assert!(AuthenticationService::is_explicit_refresh_rejection(
             &AuthError::InvalidCredentials
         ));

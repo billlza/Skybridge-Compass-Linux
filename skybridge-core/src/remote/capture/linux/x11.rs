@@ -18,6 +18,8 @@ use crate::remote::capture::{
     DisplayServer, PixelFormat, ScreenInfo,
 };
 
+use super::pixel_layout::PixelLayout;
+
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -151,7 +153,7 @@ pub struct X11Capture {
     capture_worker: Option<NativeCaptureWorker>,
     width: u32,
     height: u32,
-    depth: u8,
+    layout: Option<PixelLayout>,
 }
 
 impl X11Capture {
@@ -166,7 +168,7 @@ impl X11Capture {
             capture_worker: None,
             width: 0,
             height: 0,
-            depth: 0,
+            layout: None,
         }
     }
 
@@ -257,7 +259,7 @@ impl X11Capture {
         segment: &ShmSegment,
         region: Option<CaptureRegion>,
         screen_size: (u32, u32),
-        depth: u8,
+        layout: PixelLayout,
         frame_number: u64,
     ) -> Result<CapturedFrame, CaptureError> {
         let start = Instant::now();
@@ -283,34 +285,23 @@ impl X11Capture {
             )
             .map_err(|e| CaptureError::X11(e.to_string()))?;
 
-        cookie
+        let reply = cookie
             .reply()
             .map_err(|e| CaptureError::X11(e.to_string()))?;
 
         let capture_latency = start.elapsed().as_micros() as u64;
 
-        // Copy data from shared memory
-        let bytes_per_pixel = if depth > 24 {
-            4
-        } else if depth > 16 {
-            3
-        } else {
-            2
-        };
-        let data_size = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
-            .ok_or_else(|| CaptureError::X11("Captured frame size overflow".to_string()))?;
-        let data = segment
+        let expected = layout.buffer_size(u32::from(w), u32::from(h))?;
+        if reply.depth != layout.depth || reply.size as usize != expected {
+            return Err(CaptureError::X11(
+                "X11 image reply differs from negotiated layout".into(),
+            ));
+        }
+        let source = segment
             .as_slice()
-            .get(..data_size)
-            .ok_or_else(|| {
-                CaptureError::X11(format!(
-                    "X11 shared-memory frame is too small: {} < {data_size}",
-                    segment.size
-                ))
-            })?
-            .to_vec();
+            .get(..expected)
+            .ok_or_else(|| CaptureError::X11("X11 image exceeds shared memory".into()))?;
+        let data = layout.decode(source, u32::from(w), u32::from(h))?;
 
         let format = PixelFormat::Bgra8888;
 
@@ -329,23 +320,6 @@ impl X11Capture {
             capture_latency_us: capture_latency,
         })
     }
-}
-
-fn bytes_per_pixel_for_depth(depth: u8) -> usize {
-    if depth > 24 {
-        4
-    } else if depth > 16 {
-        3
-    } else {
-        2
-    }
-}
-
-fn capture_buffer_size(width: u32, height: u32, depth: u8) -> Result<usize, CaptureError> {
-    (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel_for_depth(depth)))
-        .ok_or_else(|| CaptureError::X11("X11 shared-memory buffer size overflow".to_string()))
 }
 
 fn notify_startup(
@@ -373,7 +347,7 @@ fn wait_until(deadline: Instant, stop_flag: &AtomicBool) -> bool {
 struct X11CaptureTarget {
     root: u32,
     screen_size: (u32, u32),
-    depth: u8,
+    layout: PixelLayout,
 }
 
 fn run_x11_capture_loop(
@@ -387,7 +361,7 @@ fn run_x11_capture_loop(
     let X11CaptureTarget {
         root,
         screen_size,
-        depth,
+        layout,
     } = target;
     let (conn, _) = match RustConnection::connect(None) {
         Ok(connection) => connection,
@@ -402,7 +376,7 @@ fn run_x11_capture_loop(
         }
     };
 
-    let buffer_size = capture_buffer_size(screen_size.0, screen_size.1, depth)?;
+    let buffer_size = layout.buffer_size(screen_size.0, screen_size.1)?;
     let segment = match ShmSegment::new(&conn, buffer_size) {
         Ok(segment) => segment,
         Err(error) => {
@@ -435,7 +409,7 @@ fn run_x11_capture_loop(
             &segment,
             config.region,
             screen_size,
-            depth,
+            layout,
             frame_number,
         ) {
             Ok(frame) => {
@@ -450,9 +424,7 @@ fn run_x11_capture_loop(
                 }
                 frame_number += 1;
             }
-            Err(error) => {
-                tracing::warn!("X11 frame capture failed: {error}");
-            }
+            Err(error) => break Err(error),
         }
     };
 
@@ -537,8 +509,9 @@ impl CaptureBackend for X11Capture {
         self.root_window = screen.root;
         self.width = screen.width_in_pixels as u32;
         self.height = screen.height_in_pixels as u32;
-        self.depth = screen.root_depth;
+        self.layout = Some(PixelLayout::from_setup(setup, screen)?);
         self.screen_num = screen_num;
+        let depth = screen.root_depth;
         self.connection = Some(conn);
         self.state = CaptureState::Ready;
 
@@ -546,7 +519,7 @@ impl CaptureBackend for X11Capture {
             "X11 capture initialized: {}x{} depth={} with MIT-SHM",
             self.width,
             self.height,
-            self.depth
+            depth
         );
         Ok(())
     }
@@ -588,7 +561,8 @@ impl CaptureBackend for X11Capture {
                 "Target frame rate must be greater than zero".to_string(),
             ));
         }
-        capture_buffer_size(self.width, self.height, self.depth)?;
+        let layout = self.layout.ok_or(CaptureError::NotInitialized)?;
+        layout.buffer_size(self.width, self.height)?;
 
         let (tx, rx) = mpsc::channel(config.target_fps as usize * 2);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -597,7 +571,6 @@ impl CaptureBackend for X11Capture {
         let root = self.root_window;
         let capture_width = self.width;
         let capture_height = self.height;
-        let depth = self.depth;
         let capture_config = config.clone();
         let pause_flag = Arc::clone(&self.pause_flag);
         let worker = NativeCaptureWorker::spawn("x11-capture", move |stop_flag| {
@@ -609,7 +582,7 @@ impl CaptureBackend for X11Capture {
                 X11CaptureTarget {
                     root,
                     screen_size: (capture_width, capture_height),
-                    depth,
+                    layout,
                 },
                 Some(ready_tx),
             )

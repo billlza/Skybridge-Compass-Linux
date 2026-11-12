@@ -1,0 +1,25 @@
+{
+  "source": "Sources/SkyBridgeCore/RemoteConnection/WebRTC/WebRTCSession.swift",
+  "source_sha256": "eada7e10d4a51ba58b905e01e15caf8388f655117a69de2e617e835a1e156c4f",
+  "methods_sha256": "362ff452e3bbdf7bdc8967fb08da36cdb6da74536a44b4e22436a33266229bc6",
+  "method": "Verbatim static encoder methods and header constant, minimal enclosing enum/error type; no WebRTC transport execution",
+  "swift": "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)\nTarget: arm64-apple-macosx26.0",
+  "frames": [
+    {
+      "chunks_hex": [
+        "534243320101002401020304050607080000000000000003000000210000000000000009537769667420736f75",
+        "53424332010000240102030405060708000000010000000300000021000000090000000e7263652d626f756e642073637265",
+        "53424332010200240102030405060708000000020000000300000021000000170000000a656e207061796c6f6164"
+      ],
+      "name": "nonuniform-three-chunk-frame",
+      "payload_hex": "537769667420736f757263652d626f756e642073637265656e207061796c6f6164"
+    },
+    {
+      "chunks_hex": [
+        "5342433201030024ffffffffffffffff000000000000000100000007000000000000000700ff5342433280"
+      ],
+      "name": "single-binary-frame",
+      "payload_hex": "00ff5342433280"
+    }
+  ]
+}

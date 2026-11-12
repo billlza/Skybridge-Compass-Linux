@@ -39,6 +39,8 @@ pub mod device;
 pub mod runtime;
 #[cfg(feature = "audio")]
 pub mod session;
+#[cfg(all(feature = "audio", target_os = "linux"))]
+pub mod system_capture;
 #[cfg(feature = "audio")]
 pub mod transport;
 
@@ -64,7 +66,9 @@ pub use codec::{AudioCodecError, AudioDecoder, AudioEncoder};
 #[cfg(feature = "audio")]
 pub use device::{AudioCaptureStream, AudioDeviceError, AudioPlaybackStream};
 #[cfg(feature = "audio")]
-pub use runtime::{AudioRuntimeError, AudioRuntimeTelemetry, AudioSessionRuntime};
+pub use runtime::{
+    AudioFlow, AudioRuntimeError, AudioRuntimeState, AudioRuntimeTelemetry, AudioSessionRuntime,
+};
 #[cfg(feature = "audio")]
 pub use session::{
     AudioReceiver, AudioSender, AudioSessionConfig, AudioSessionError, MediaSessionRole,

@@ -16,11 +16,14 @@ use base64::Engine as _;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use zbus::zvariant::{OwnedFd as PortalOwnedFd, OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, proxy};
+use zbus::{
+    Connection, ObjectPath, OwnedFd as PortalOwnedFd, OwnedObjectPath, OwnedVariant, Variant, proxy,
+};
 
 use crate::crypto::aead::{AeadProvider, AesGcmProvider, EncryptedData};
-use crate::remote::input::{KeyEvent, KeyEventType, MouseButton, MouseEvent, MouseEventType};
+use crate::remote::input::{
+    KeyCode, KeyEvent, KeyEventType, MouseButton, MouseEvent, MouseEventType,
+};
 
 const PORTAL_STATE_FILENAME: &str = "portal_state.json.enc";
 const PORTAL_STATE_AAD: &[u8] = b"skybridge.portal-state.v1";
@@ -148,40 +151,38 @@ impl From<crate::crypto::aead::AeadError> for PortalError {
 
 #[proxy(
     interface = "org.freedesktop.portal.Request",
-    default_service = "org.freedesktop.portal.Desktop",
-    gen_blocking = false
+    default_service = "org.freedesktop.portal.Desktop"
 )]
 trait Request {
     #[zbus(signal)]
-    fn response(&self, response: u32, results: HashMap<String, OwnedValue>) -> zbus::Result<()>;
+    fn response(&self, response: u32, results: HashMap<String, OwnedVariant>) -> zbus::Result<()>;
 }
 
 #[proxy(
     interface = "org.freedesktop.portal.RemoteDesktop",
     default_service = "org.freedesktop.portal.Desktop",
-    default_path = "/org/freedesktop/portal/desktop",
-    gen_blocking = false
+    default_path = "/org/freedesktop/portal/desktop"
 )]
 trait RemoteDesktop {
-    fn create_session(&self, options: HashMap<&str, Value<'_>>) -> zbus::Result<OwnedObjectPath>;
+    fn create_session(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<OwnedObjectPath>;
 
     fn select_devices(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
 
     fn start(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
+        session_handle: &ObjectPath<'_>,
         parent_window: &str,
-        options: HashMap<&str, Value<'_>>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
 
     fn notify_pointer_motion_absolute(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
         stream: u32,
         x: f64,
         y: f64,
@@ -189,25 +190,33 @@ trait RemoteDesktop {
 
     fn notify_pointer_button(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
         button: i32,
         state: u32,
     ) -> zbus::Result<()>;
 
     fn notify_pointer_axis(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
         dx: f64,
         dy: f64,
     ) -> zbus::Result<()>;
 
     fn notify_keyboard_keysym(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
         keysym: i32,
+        state: u32,
+    ) -> zbus::Result<()>;
+
+    fn notify_keyboard_keycode(
+        &self,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
+        keycode: i32,
         state: u32,
     ) -> zbus::Result<()>;
 }
@@ -215,27 +224,25 @@ trait RemoteDesktop {
 #[proxy(
     interface = "org.freedesktop.portal.ScreenCast",
     default_service = "org.freedesktop.portal.Desktop",
-    default_path = "/org/freedesktop/portal/desktop",
-    gen_blocking = false
+    default_path = "/org/freedesktop/portal/desktop"
 )]
 trait ScreenCast {
     fn select_sources(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
 
     fn open_pipe_wire_remote(
         &self,
-        session_handle: &zbus::zvariant::ObjectPath<'_>,
-        options: HashMap<&str, Value<'_>>,
+        session_handle: &ObjectPath<'_>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<PortalOwnedFd>;
 }
 
 #[proxy(
     interface = "org.freedesktop.portal.Session",
-    default_service = "org.freedesktop.portal.Desktop",
-    gen_blocking = false
+    default_service = "org.freedesktop.portal.Desktop"
 )]
 trait Session {
     fn close(&self) -> zbus::Result<()>;
@@ -514,9 +521,9 @@ pub(crate) async fn send_pointer_event(event: &MouseEvent) -> Result<(), PortalE
     let proxy = RemoteDesktopProxy::new(&context.connection)
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let session_path = zbus::zvariant::ObjectPath::try_from(context.session_handle.as_str())
+    let session_path = ObjectPath::try_from(context.session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let options: HashMap<&str, Variant<'_>> = HashMap::new();
 
     match &event.event_type {
         MouseEventType::Move { x, y } => {
@@ -596,17 +603,36 @@ pub(crate) async fn send_keyboard_event(event: &KeyEvent) -> Result<(), PortalEr
     let proxy = RemoteDesktopProxy::new(&context.connection)
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let session_path = zbus::zvariant::ObjectPath::try_from(context.session_handle.as_str())
+    let session_path = ObjectPath::try_from(context.session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
-    let state = match event.event_type {
-        KeyEventType::KeyDown | KeyEventType::KeyTyped => 1,
-        KeyEventType::KeyUp => 0,
+    let states: &[u32] = match event.event_type {
+        KeyEventType::KeyDown => &[1],
+        KeyEventType::KeyUp => &[0],
+        KeyEventType::KeyTyped => &[1, 0],
     };
-    proxy
-        .notify_keyboard_keysym(&session_path, options, event.keysym as i32, state)
-        .await
-        .map_err(|err| PortalError::Portal(err.to_string()))
+    for state in states {
+        match event.keycode {
+            KeyCode::Keysym(keysym) => {
+                let keysym = i32::try_from(keysym)
+                    .map_err(|_| PortalError::Portal("keysym exceeds portal range".into()))?;
+                proxy
+                    .notify_keyboard_keysym(&session_path, HashMap::new(), keysym, *state)
+                    .await
+            }
+            KeyCode::UsbHid(key) => {
+                proxy
+                    .notify_keyboard_keycode(
+                        &session_path,
+                        HashMap::new(),
+                        i32::from(key.evdev_code()),
+                        *state,
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| PortalError::Portal(error.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Closes the shared runtime portal session without discarding a failed owner.
@@ -623,7 +649,6 @@ async fn create_remote_desktop_session(
     let request_path = request_path_for_handle(conn, &handle_token)?;
     let request_proxy = RequestProxy::builder(conn)
         .path(request_path.clone())
-        .map_err(|err| PortalError::Portal(err.to_string()))?
         .build()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
@@ -631,11 +656,11 @@ async fn create_remote_desktop_session(
         .receive_response()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
     options.insert(
         "session_handle_token",
-        Value::from(session_handle_token.as_str()),
+        Variant::from(session_handle_token.as_str()),
     );
 
     let request = proxy
@@ -680,7 +705,6 @@ async fn select_remote_devices(
     let request_path = request_path_for_handle(conn, &handle_token)?;
     let request_proxy = RequestProxy::builder(conn)
         .path(request_path.clone())
-        .map_err(|err| PortalError::Portal(err.to_string()))?
         .build()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
@@ -688,15 +712,15 @@ async fn select_remote_devices(
         .receive_response()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
-    options.insert("types", Value::from(PORTAL_POINTER_KEYBOARD_TYPES));
-    options.insert("persist_mode", Value::from(PORTAL_PERSIST_MODE_TRANSIENT));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
+    options.insert("types", Variant::from(PORTAL_POINTER_KEYBOARD_TYPES));
+    options.insert("persist_mode", Variant::from(PORTAL_PERSIST_MODE_TRANSIENT));
     if let Some(restore_token) = restore_token {
-        options.insert("restore_token", Value::from(restore_token));
+        options.insert("restore_token", Variant::from(restore_token));
     }
 
-    let session_path = zbus::zvariant::ObjectPath::try_from(session_handle.as_str())
+    let session_path = ObjectPath::try_from(session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let request = proxy
         .select_devices(&session_path, options)
@@ -737,7 +761,6 @@ async fn select_monitor_source(
     let request_path = request_path_for_handle(conn, &handle_token)?;
     let request_proxy = RequestProxy::builder(conn)
         .path(request_path.clone())
-        .map_err(|err| PortalError::Portal(err.to_string()))?
         .build()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
@@ -745,16 +768,16 @@ async fn select_monitor_source(
         .receive_response()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
-    options.insert("types", Value::from(1u32));
-    options.insert("multiple", Value::from(false));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
+    options.insert("types", Variant::from(1u32));
+    options.insert("multiple", Variant::from(false));
     options.insert(
         "cursor_mode",
-        Value::from(if capture_cursor { 2u32 } else { 1u32 }),
+        Variant::from(if capture_cursor { 2u32 } else { 1u32 }),
     );
 
-    let session_path = zbus::zvariant::ObjectPath::try_from(session_handle.as_str())
+    let session_path = ObjectPath::try_from(session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let request = proxy
         .select_sources(&session_path, options)
@@ -794,7 +817,6 @@ async fn start_remote_desktop_session(
     let request_path = request_path_for_handle(conn, &handle_token)?;
     let request_proxy = RequestProxy::builder(conn)
         .path(request_path.clone())
-        .map_err(|err| PortalError::Portal(err.to_string()))?
         .build()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
@@ -802,10 +824,10 @@ async fn start_remote_desktop_session(
         .receive_response()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
 
-    let session_path = zbus::zvariant::ObjectPath::try_from(session_handle.as_str())
+    let session_path = ObjectPath::try_from(session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let request = proxy
         .start(&session_path, "", options)
@@ -851,7 +873,7 @@ async fn open_pipewire_remote(
     proxy: &ScreenCastProxy<'_>,
     session_handle: &OwnedObjectPath,
 ) -> Result<Option<OwnedFd>, PortalError> {
-    let session_path = zbus::zvariant::ObjectPath::try_from(session_handle.as_str())
+    let session_path = ObjectPath::try_from(session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let fd = proxy
         .open_pipe_wire_remote(&session_path, HashMap::new())
@@ -868,11 +890,10 @@ async fn close_portal_session(
     conn: &Connection,
     session_handle: &OwnedObjectPath,
 ) -> Result<(), PortalError> {
-    let session_path = zbus::zvariant::ObjectPath::try_from(session_handle.as_str())
+    let session_path = ObjectPath::try_from(session_handle.as_str())
         .map_err(|err| PortalError::Portal(err.to_string()))?;
     let proxy = SessionProxy::builder(conn)
         .path(session_path)
-        .map_err(|err| PortalError::Portal(err.to_string()))?
         .build()
         .await
         .map_err(|err| PortalError::Portal(err.to_string()))?;
@@ -899,8 +920,8 @@ fn portal_token(prefix: &str) -> String {
     format!("{}_{}", sanitized_prefix, uuid::Uuid::new_v4().simple())
 }
 
-fn parse_streams(streams: &OwnedValue) -> Result<PortalStreamInfo, PortalError> {
-    let parsed: Vec<(u32, HashMap<String, OwnedValue>)> = streams
+fn parse_streams(streams: &OwnedVariant) -> Result<PortalStreamInfo, PortalError> {
+    let parsed: Vec<(u32, HashMap<String, OwnedVariant>)> = streams
         .try_clone()
         .map_err(|err| PortalError::Portal(err.to_string()))?
         .try_into()
@@ -924,7 +945,7 @@ fn parse_streams(streams: &OwnedValue) -> Result<PortalStreamInfo, PortalError> 
     })
 }
 
-fn owned_path_from_value(value: &OwnedValue) -> Option<OwnedObjectPath> {
+fn owned_path_from_value(value: &OwnedVariant) -> Option<OwnedObjectPath> {
     value.try_clone().ok().and_then(|value| {
         OwnedObjectPath::try_from(value.clone()).ok().or_else(|| {
             String::try_from(value)
@@ -949,28 +970,28 @@ fn request_path_for_handle(
     OwnedObjectPath::try_from(path).map_err(|err| PortalError::Portal(err.to_string()))
 }
 
-fn string_from_value(value: &OwnedValue) -> Option<String> {
+fn string_from_value(value: &OwnedVariant) -> Option<String> {
     value
         .try_clone()
         .ok()
         .and_then(|value| String::try_from(value).ok())
 }
 
-fn u32_from_value(value: &OwnedValue) -> Option<u32> {
+fn u32_from_value(value: &OwnedVariant) -> Option<u32> {
     value
         .try_clone()
         .ok()
         .and_then(|value| u32::try_from(value).ok())
 }
 
-fn position_from_value(value: &OwnedValue) -> Option<(i32, i32)> {
+fn position_from_value(value: &OwnedVariant) -> Option<(i32, i32)> {
     value
         .try_clone()
         .ok()
         .and_then(|value| <(i32, i32)>::try_from(value).ok())
 }
 
-fn size_from_value(value: &OwnedValue) -> Option<(i32, i32)> {
+fn size_from_value(value: &OwnedVariant) -> Option<(i32, i32)> {
     value
         .try_clone()
         .ok()
@@ -1187,7 +1208,7 @@ mod tests {
     #[test]
     fn test_owned_path_from_string_variant() {
         let value =
-            Value::from("/org/freedesktop/portal/desktop/session/1_106/skybridge_session_test")
+            Variant::from("/org/freedesktop/portal/desktop/session/1_106/skybridge_session_test")
                 .try_to_owned()
                 .expect("owned");
         let path = owned_path_from_value(&value).expect("path");

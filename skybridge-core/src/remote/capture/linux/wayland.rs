@@ -213,7 +213,7 @@ fn encode_from_rgba(rgba: &[u8], width: u32, target: PixelFormat) -> Vec<u8> {
         PixelFormat::Rgba8888 => rgba.to_vec(),
         PixelFormat::Bgra8888 => {
             let mut bgra = Vec::with_capacity(rgba.len());
-            for chunk in rgba.chunks_exact(4) {
+            for chunk in rgba.as_chunks::<4>().0 {
                 bgra.push(chunk[2]);
                 bgra.push(chunk[1]);
                 bgra.push(chunk[0]);
@@ -224,7 +224,7 @@ fn encode_from_rgba(rgba: &[u8], width: u32, target: PixelFormat) -> Vec<u8> {
         PixelFormat::Rgb888 => {
             let mut rgb =
                 Vec::with_capacity((width as usize * 3) * (rgba.len() / (width as usize * 4)));
-            for chunk in rgba.chunks_exact(4) {
+            for chunk in rgba.as_chunks::<4>().0 {
                 rgb.push(chunk[0]);
                 rgb.push(chunk[1]);
                 rgb.push(chunk[2]);
@@ -234,7 +234,7 @@ fn encode_from_rgba(rgba: &[u8], width: u32, target: PixelFormat) -> Vec<u8> {
         PixelFormat::Bgr888 => {
             let mut bgr =
                 Vec::with_capacity((width as usize * 3) * (rgba.len() / (width as usize * 4)));
-            for chunk in rgba.chunks_exact(4) {
+            for chunk in rgba.as_chunks::<4>().0 {
                 bgr.push(chunk[2]);
                 bgr.push(chunk[1]);
                 bgr.push(chunk[0]);

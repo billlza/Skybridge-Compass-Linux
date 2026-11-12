@@ -1,0 +1,26 @@
+{
+  "source": "Sources/SkyBridgeCore/P2P/AppMessage.swift::AuthenticatedRouteBindingPayload",
+  "source_sha256": "0da39b5ff6820a0d044da3ebf43eb6785e66a177b049bb5ce8913de9d0efb3b8",
+  "payload_declaration_sha256": "286f76ef8431f5ded4b204b1bbb1fc3e8027387d39ea349509a4d59bede7cab5",
+  "provenance": "Production Codable payload compiled unchanged; dictionary key is the production AppMessage encode tag.",
+  "wire": {
+    "authenticatedRouteBinding": {
+      "endpointProvenance": "resolved-dns-sd-endpoint",
+      "expiresAt": 800000120,
+      "hostName": "fixture-mac.local",
+      "instanceName": "Fixture Mac._skybridge-xfer._tcp.local",
+      "kind": "fileTransfer",
+      "localDeviceId": "remote-device",
+      "nonce": "AAECAwQFBgcICQoLDA0ODw==",
+      "port": 44445,
+      "remoteDeviceId": "local-device",
+      "remoteProtocolPublicKeyFingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "routeAuthorityProtocolPublicKeyFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sentAt": 800000000,
+      "serviceType": "_skybridge-xfer._tcp",
+      "sessionHashHex": "0102030405060708",
+      "transcriptPrefixHex": "1112131415161718",
+      "version": 1
+    }
+  }
+}

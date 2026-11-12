@@ -10,13 +10,13 @@ use crate::utils;
 #[derive(Debug, Clone)]
 pub struct MonitorSnapshot {
     /// CPU utilization percent.
-    pub cpu_percent: f64,
+    pub cpu_percent: Option<f64>,
     /// Memory utilization percent.
-    pub memory_percent: f64,
+    pub memory_percent: Option<f64>,
     /// Network throughput in Mbps.
-    pub network_mbps: f64,
-    /// Thermal estimate in celsius.
-    pub thermal_c: f64,
+    pub network_mbps: Option<f64>,
+    /// Hottest exposed hardware sensor in Celsius; absent when no reading is available.
+    pub thermal_c: Option<f64>,
     /// Headline mode label.
     pub mode_label: String,
     /// Free-form alert lines.
@@ -26,16 +26,12 @@ pub struct MonitorSnapshot {
 impl Default for MonitorSnapshot {
     fn default() -> Self {
         Self {
-            cpu_percent: 0.0,
-            memory_percent: 0.0,
-            network_mbps: 0.0,
-            thermal_c: 0.0,
-            mode_label: "Telemetry stable".to_string(),
-            alerts: vec![
-                "Remote stream FPS stable above 58 fps".to_string(),
-                "No thermal throttling detected".to_string(),
-                "Transfer queue healthy · zero retries".to_string(),
-            ],
+            cpu_percent: None,
+            memory_percent: None,
+            network_mbps: None,
+            thermal_c: None,
+            mode_label: utils::text("Waiting for measurements").to_string(),
+            alerts: Vec::new(),
         }
     }
 }
@@ -63,7 +59,11 @@ impl MonitorPage {
             .css_classes(vec!["page-root".to_string()])
             .build();
 
-        let header = build_shell_header("System Monitor", "Telemetry stable", "status-discovering");
+        let header = build_shell_header(
+            "System Monitor",
+            utils::text("Waiting for measurements"),
+            "status-discovering",
+        );
         let pulse = utils::image_from_icon_name("activity-symbolic");
         pulse.add_css_class("page-header-decor");
         header.actions_box.prepend(&pulse);
@@ -104,7 +104,7 @@ impl MonitorPage {
             "monitor-card monitor-bandwidth",
         );
         let (thermal_card, thermal_value) = Self::create_stat_card(
-            "Thermal",
+            "Hottest sensor",
             "0°C",
             "emblem-system-symbolic",
             "monitor-card monitor-thermal",
@@ -130,7 +130,7 @@ impl MonitorPage {
             .spacing(8)
             .build();
         let panel_title = gtk::Label::builder()
-            .label("Live Snapshot")
+            .label(utils::text("Live Snapshot"))
             .css_classes(vec!["panel-title".to_string()])
             .xalign(0.0)
             .hexpand(true)
@@ -146,15 +146,9 @@ impl MonitorPage {
         let mut bars: Vec<gtk::ProgressBar> = Vec::new();
         let mut lines: Vec<gtk::Label> = Vec::new();
         for (text, css_class) in [
-            (
-                "Remote stream FPS stable above 58 fps",
-                "monitor-progress-good",
-            ),
-            ("No thermal throttling detected", "monitor-progress-accent"),
-            (
-                "Transfer queue healthy · zero retries",
-                "monitor-progress-warn",
-            ),
+            ("CPU utilization", "monitor-progress-good"),
+            ("Memory utilization", "monitor-progress-accent"),
+            ("Network throughput", "monitor-progress-warn"),
         ] {
             let line = gtk::Label::builder()
                 .label(text)
@@ -210,7 +204,7 @@ impl MonitorPage {
         card.append(&icon);
 
         let title_label = gtk::Label::builder()
-            .label(title)
+            .label(utils::text(title))
             .css_classes(vec!["card-title".to_string()])
             .xalign(0.0)
             .build();
@@ -228,31 +222,33 @@ impl MonitorPage {
 
     /// Update the shown snapshot.
     pub fn update_snapshot(&self, snapshot: &MonitorSnapshot) {
-        self.cpu_value
-            .set_text(&format!("{:.0}%", snapshot.cpu_percent));
+        let number = |value: Option<f64>, unit: &str| {
+            value
+                .map(|v| format!("{v:.1}{unit}"))
+                .unwrap_or_else(|| "—".into())
+        };
+        self.cpu_value.set_text(&number(snapshot.cpu_percent, "%"));
         self.memory_value
-            .set_text(&format!("{:.0}%", snapshot.memory_percent));
+            .set_text(&number(snapshot.memory_percent, "%"));
         self.network_value
-            .set_text(&format!("{:.0} Mb/s", snapshot.network_mbps));
+            .set_text(&number(snapshot.network_mbps, " Mb/s"));
         self.thermal_value
-            .set_text(&format!("{:.0}°C", snapshot.thermal_c));
-        self.summary_label.set_text("Active monitoring");
+            .set_text(&number(snapshot.thermal_c, "°C"));
+        self.summary_label
+            .set_text(utils::text("Host measurements"));
         self.top_status_label.set_text(&snapshot.mode_label);
-
-        let defaults = [
-            snapshot.cpu_percent / 100.0,
-            snapshot.memory_percent / 100.0,
-            (snapshot.network_mbps / 160.0).clamp(0.0, 1.0),
-        ];
-
-        for (index, bar) in self.bars.iter().enumerate() {
-            bar.set_fraction(defaults[index].clamp(0.0, 1.0));
-        }
-
-        for (index, line) in self.lines.iter().enumerate() {
-            if let Some(text) = snapshot.alerts.get(index) {
-                line.set_text(text);
+        for (bar, value) in self.bars.iter().zip([
+            snapshot.cpu_percent.map(|v| v / 100.0),
+            snapshot.memory_percent.map(|v| v / 100.0),
+            None,
+        ]) {
+            bar.set_visible(value.is_some());
+            if let Some(value) = value {
+                bar.set_fraction(value.clamp(0.0, 1.0));
             }
+        }
+        for (index, line) in self.lines.iter().enumerate() {
+            line.set_text(snapshot.alerts.get(index).map(String::as_str).unwrap_or(""));
         }
     }
 }

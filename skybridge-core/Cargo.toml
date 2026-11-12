@@ -17,6 +17,10 @@ name = "skybridge-webrtc-screen-receiver"
 path = "src/bin/skybridge_webrtc_screen_receiver.rs"
 required-features = ["webrtc"]
 
+[[example]]
+name = "audio_native_probe"
+required-features = ["audio"]
+
 [dependencies]
 # Async
 tokio.workspace = true
@@ -63,6 +67,7 @@ reqwest.workspace = true
 # Realtime audio (feature-gated)
 opus = { workspace = true, optional = true }
 cpal = { workspace = true, optional = true }
+crossbeam-queue = { version = "0.3.14", optional = true }
 
 # WebRTC (feature-gated)
 tokio-tungstenite = { workspace = true, optional = true }
@@ -88,9 +93,9 @@ hostname.workspace = true
 mime_guess.workspace = true
 
 # File transfer enhancements
-blake3 = "1.8"
-lz4_flex = "0.14"
-flate2 = "1.1"
+blake3 = "1.8.7"
+lz4_flex = "0.14.0"
+flate2 = "1.1.11"
 
 # Optional HEVC decode support (UltraStream)
 [features]
@@ -105,28 +110,36 @@ vaapi-real = ["ffmpeg"]
 # Opus realtime audio capture, encode, transport, and playback. The SBMA v2 wire
 # format, key schedule, replay window, and jitter buffer stay available without
 # this feature so wire-compatibility tests run in every configuration.
-audio = ["dep:opus", "dep:cpal"]
+audio = ["dep:opus", "dep:cpal", "dep:pipewire", "dep:crossbeam-queue"]
 webrtc = ["dep:tokio-tungstenite", "dep:url", "dep:webrtc"]
 
 # Linux native libraries for remote desktop
 [target.'cfg(target_os = "linux")'.dependencies]
 # D-Bus for portal access (Wayland screen capture/input)
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+dbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust", "vendored"] }
+zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 # PipeWire capture via portal-provided file descriptors
-lamco-pipewire = { version = "0.6.9" }
+lamco-pipewire = { version = "0.8.6" }
+pipewire = { version = "0.10.1", features = ["v0_3_65"], optional = true }
 # X11 support
-x11rb = { version = "0.14", features = ["shm", "xtest", "randr", "xfixes", "render", "allow-unsafe-code"] }
+x11rb = { version = "0.14.0", features = ["shm", "xtest", "xkb", "randr", "xfixes", "render", "allow-unsafe-code"] }
 # Unix system calls
-nix = { version = "0.31", features = ["fs", "mman", "ioctl"] }
+nix = { version = "0.31.3", features = ["fs", "mman", "ioctl"] }
 # Video encoding
-openh264 = "0.9"
+openh264 = "0.9.10"
 # HEVC decoding (optional)
-ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW for security-sensitive persistence lock files.
-libc = "0.2"
+libc = "0.2.191"
 
 [dev-dependencies]
-tokio-test = "0.4"
-tempfile = "3.27"
+tokio-test = "0.4.6"
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"

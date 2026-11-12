@@ -318,7 +318,7 @@ impl AppSecureBinding {
 }
 
 /// A packet that has been opened and authenticated.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenedAppPayload {
     /// Logical subsystem the payload belongs to.
     pub packet_type: AppSecurePacketType,
@@ -334,6 +334,17 @@ pub struct OpenedAppPayload {
     pub counter: u64,
     /// Recovered plaintext.
     pub payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for OpenedAppPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenedAppPayload")
+            .field("packet_type", &self.packet_type)
+            .field("counter", &self.counter)
+            .field("payload_bytes", &self.payload.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parsed header fields, before authentication.

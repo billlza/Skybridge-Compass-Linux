@@ -1,5 +1,6 @@
 //! Transfer Row Component
 
+use crate::utils;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
@@ -60,17 +61,19 @@ impl TransferRow {
             .build();
         root.append(&progress_bar);
 
-        Self {
+        let row = Self {
             widget: root,
             progress_bar,
             status_label,
-        }
+        };
+        row.update(transfer);
+        row
     }
 
     /// Update the transfer display
     pub fn update(&self, transfer: &FileTransfer) {
         self.progress_bar
-            .set_fraction(transfer.progress.percentage() / 100.0);
+            .set_fraction(if transfer.state == TransferState::Completed { 1.0 } else { (transfer.progress.percentage() / 100.0).clamp(0.0, 1.0) });
         self.progress_bar
             .set_text(Some(&Self::progress_text(transfer)));
         self.status_label.set_text(&Self::trailing_text(transfer));
@@ -80,20 +83,20 @@ impl TransferRow {
 
     fn progress_text(transfer: &FileTransfer) -> String {
         match transfer.state {
-            TransferState::Completed => "Completed".to_string(),
-            TransferState::Failed => "Failed".to_string(),
-            TransferState::Cancelled => "Cancelled".to_string(),
+            TransferState::Completed => utils::text("Completed").to_string(),
+            TransferState::Failed => utils::text("Failed").to_string(),
+            TransferState::Cancelled => utils::text("Cancelled").to_string(),
             _ => transfer.progress.format(),
         }
     }
 
     fn trailing_text(transfer: &FileTransfer) -> String {
         match transfer.state {
-            TransferState::Completed => "Completed".to_string(),
-            TransferState::Failed => "Failed".to_string(),
-            TransferState::Cancelled => "Cancelled".to_string(),
-            TransferState::Paused => "Paused".to_string(),
-            TransferState::Pending => "Pending".to_string(),
+            TransferState::Completed => utils::text("Completed").to_string(),
+            TransferState::Failed => utils::text("Failed").to_string(),
+            TransferState::Cancelled => utils::text("Cancelled").to_string(),
+            TransferState::Paused => utils::text("Paused").to_string(),
+            TransferState::Pending => utils::text("Pending").to_string(),
             TransferState::InProgress => format!(
                 "{} / {}",
                 Self::format_size(transfer.progress.bytes_transferred),

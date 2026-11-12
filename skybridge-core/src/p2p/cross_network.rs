@@ -7,8 +7,6 @@
 //! - After handshake completion: application bytes are AES-GCM encrypted and wrapped in SBP2.
 //! - The transport then applies the common 4-byte big-endian length framing.
 
-use crate::crypto::aead::EncryptedData;
-use crate::crypto::provider::CryptoProvider;
 use crate::crypto::signature::SignatureAlgorithm;
 #[cfg(any(feature = "webrtc", test))]
 use crate::crypto::suite::CryptoSuite;
@@ -24,6 +22,10 @@ use crate::p2p::types::{HandshakePolicy, P2PError, PeerIdentity, SessionKeys};
 use crate::p2p::{
     LocalCryptoSuitePolicy, PairingAdmissionCoordinator, PairingIdentityExchangePayload,
     TrustStore, ValidatedPairingIdentity,
+};
+use crate::webrtc::{
+    AppSecureCounter, AppSecurePacketType, AppSecureReplayWindow, OpenedAppPayload,
+    open_app_secure_envelope, seal_app_secure_envelope,
 };
 use std::collections::HashMap;
 #[cfg(any(feature = "webrtc", test))]
@@ -204,11 +206,23 @@ fn handshake_message_label(message: &HandshakeMessage) -> &'static str {
     }
 }
 
+/// Fixed application wire format selected by the owning transport before handshake.
+/// No packet or peer-controlled value can switch formats after construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationTransport {
+    /// Apple TCP control: nonce, AES-GCM ciphertext and tag.
+    TcpControl,
+    /// WebRTC: transcript-bound SBWC with authenticated subsystem and replay counter.
+    WebRtc,
+}
+
 /// Output produced by [`CrossNetworkChannel::push_inbound_chunk`].
 #[derive(Debug)]
 pub enum CrossNetworkInbound {
+    /// TCP control payload using the existing Apple TCP AEAD wire contract.
+    TcpAppPayload(Vec<u8>),
     /// A decrypted application payload (post-handshake).
-    AppPayload(Vec<u8>),
+    AppPayload(OpenedAppPayload),
     /// Outbound raw bytes that should be sent over the transport.
     ///
     /// - Handshake frames are **not encrypted** (macOS/iOS behavior).
@@ -243,7 +257,7 @@ pub enum RekeyRejection {
 
 struct TentativeRekeyTransport {
     keys: SessionKeys,
-    crypto: CryptoProvider,
+    crypto: crate::crypto::CryptoProvider,
 }
 
 /// A transport-agnostic cross-network channel.
@@ -253,6 +267,7 @@ struct TentativeRekeyTransport {
 /// - run the handshake state machine
 /// - decrypt/encrypt application payloads once the handshake is established
 pub struct CrossNetworkChannel {
+    application_transport: ApplicationTransport,
     decoder: FrameDecoder,
     driver: HandshakeDriver,
     #[cfg(any(feature = "webrtc", test))]
@@ -260,7 +275,9 @@ pub struct CrossNetworkChannel {
     exact_session_suites: Option<Vec<CryptoSuiteId>>,
     local_crypto_suite_policy: LocalCryptoSuitePolicy,
     keys: Option<SessionKeys>,
-    crypto: Option<CryptoProvider>,
+    crypto: Option<crate::crypto::CryptoProvider>,
+    app_send_counter: AppSecureCounter,
+    app_replay_window: AppSecureReplayWindow,
     local_identity: LocalIdentity,
     peer_device_id: Option<String>,
     expected_peer_fingerprint: Option<String>,
@@ -297,6 +314,7 @@ impl CrossNetworkChannel {
             policy,
             local_crypto_suite_policy,
             DEFAULT_MAX_FRAME_SIZE,
+            ApplicationTransport::WebRtc,
         )
     }
 
@@ -306,9 +324,11 @@ impl CrossNetworkChannel {
         policy: HandshakePolicy,
         local_crypto_suite_policy: LocalCryptoSuitePolicy,
         max_frame_size: usize,
+        application_transport: ApplicationTransport,
     ) -> Result<Self, P2PError> {
         let local_identity = identity.clone();
         Ok(Self {
+            application_transport,
             decoder: FrameDecoder::with_limit(max_frame_size),
             driver: HandshakeDriver::new_initiator_with_crypto_policy(
                 identity,
@@ -321,6 +341,8 @@ impl CrossNetworkChannel {
             local_crypto_suite_policy,
             keys: None,
             crypto: None,
+            app_send_counter: AppSecureCounter::new(),
+            app_replay_window: AppSecureReplayWindow::new(),
             local_identity,
             peer_device_id: None,
             expected_peer_fingerprint: None,
@@ -357,6 +379,7 @@ impl CrossNetworkChannel {
             policy,
             local_crypto_suite_policy,
             DEFAULT_MAX_FRAME_SIZE,
+            ApplicationTransport::WebRtc,
         )
     }
 
@@ -366,9 +389,11 @@ impl CrossNetworkChannel {
         policy: HandshakePolicy,
         local_crypto_suite_policy: LocalCryptoSuitePolicy,
         max_frame_size: usize,
+        application_transport: ApplicationTransport,
     ) -> Result<Self, P2PError> {
         let local_identity = identity.clone();
         Ok(Self {
+            application_transport,
             decoder: FrameDecoder::with_limit(max_frame_size),
             driver: HandshakeDriver::new_responder_with_crypto_policy(
                 identity,
@@ -381,6 +406,8 @@ impl CrossNetworkChannel {
             local_crypto_suite_policy,
             keys: None,
             crypto: None,
+            app_send_counter: AppSecureCounter::new(),
+            app_replay_window: AppSecureReplayWindow::new(),
             local_identity,
             peer_device_id: None,
             expected_peer_fingerprint: None,
@@ -398,18 +425,13 @@ impl CrossNetworkChannel {
         encode_outbound_handshake_message(&msg)
     }
 
-    /// Restrict this initiator-owned session to an exact, non-empty suite allowlist.
+    /// Restrict either handshake role to an exact, non-empty suite allowlist.
     ///
     /// The allowlist applies to the initial MessageA and every later inbound or outbound rekey.
     /// The persistent identity and its key material are not modified. It must be configured before
     /// [`Self::start_handshake`].
     #[cfg(any(feature = "webrtc", test))]
     pub fn set_exact_session_suites(&mut self, suites: Vec<CryptoSuiteId>) -> Result<(), P2PError> {
-        if !self.initial_handshake_initiator {
-            return Err(P2PError::Protocol(
-                "exact session suites require an initial-handshake initiator".to_string(),
-            ));
-        }
         if self.exact_session_suites.is_some() {
             return Err(P2PError::Protocol(
                 "exact session suites are already configured".to_string(),
@@ -433,7 +455,10 @@ impl CrossNetworkChannel {
                     .to_string(),
             ));
         }
-        self.driver.set_explicit_offered_suites(suites.clone());
+        self.driver.constrain_session_suites(suites.clone())?;
+        if self.initial_handshake_initiator {
+            self.driver.set_explicit_offered_suites(suites.clone());
+        }
         self.peer_kem_public_keys
             .retain(|suite, _| suites.contains(suite));
         self.driver
@@ -771,41 +796,111 @@ impl CrossNetworkChannel {
     /// The output of this function should be wrapped with the 4-byte length framing at the
     /// transport boundary (see `p2p::framing::encode_frame`).
     pub fn encrypt_app_payload(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, P2PError> {
+        if self.application_transport == ApplicationTransport::WebRtc {
+            return self.encrypt_app_payload_for(plaintext, AppSecurePacketType::AppControl);
+        }
         self.check_rekey_deadline()?;
         if self.rekey_in_progress() {
             return Err(P2PError::RekeyInProgress);
         }
-        let (keys, crypto) = self.transport_key_material()?;
-
-        // IMPORTANT: macOS/iOS use AES-GCM without AAD for cross-network payloads.
+        let (keys, crypto) = self.tcp_transport_key_material()?;
         let sealed = crypto.encrypt(&keys.send_control_key, plaintext, &[])?;
         wrap_traffic_padding_p2(&sealed.to_bytes())
     }
 
-    /// Try decrypting an application payload frame payload.
-    fn try_decrypt_app_payload(&self, ciphertext: &[u8]) -> Result<Vec<u8>, P2PError> {
-        let (keys, crypto) = self.transport_key_material()?;
+    /// Seal bytes for the exact application subsystem authenticated in SBWC.
+    pub fn encrypt_app_payload_for(
+        &mut self,
+        plaintext: &[u8],
+        packet_type: AppSecurePacketType,
+    ) -> Result<Vec<u8>, P2PError> {
+        if self.application_transport != ApplicationTransport::WebRtc {
+            return Err(P2PError::Protocol(
+                "SBWC subsystem send requires a WebRTC channel".to_string(),
+            ));
+        }
+        self.check_rekey_deadline()?;
+        if self.rekey_in_progress() {
+            return Err(P2PError::RekeyInProgress);
+        }
+        let counter = self
+            .app_send_counter
+            .next_counter()
+            .map_err(|error| P2PError::Protocol(error.to_string()))?;
+        let keys = self.transport_keys()?;
+        let sealed = seal_app_secure_envelope(
+            plaintext,
+            keys.app_secure_send_key(),
+            &keys.app_secure_binding(),
+            packet_type,
+            counter,
+        )
+        .map_err(|error| P2PError::Protocol(error.to_string()))?;
+        wrap_traffic_padding_p2(&sealed)
+    }
 
-        let encrypted = EncryptedData::from_bytes(ciphertext, 12)
-            .ok_or_else(|| P2PError::InvalidMessage("invalid encrypted payload".to_string()))?;
-
-        // IMPORTANT: empty AAD for macOS/iOS compatibility.
+    fn decrypt_tcp_app_payload(&self, ciphertext: &[u8]) -> Result<Vec<u8>, P2PError> {
+        let (keys, crypto) = self.tcp_transport_key_material()?;
+        let encrypted = crate::crypto::aead::EncryptedData::from_bytes(ciphertext, 12)
+            .ok_or_else(|| P2PError::InvalidMessage("invalid TCP encrypted payload".to_string()))?;
         crypto
             .decrypt(&keys.recv_control_key, &encrypted, &[])
             .map_err(P2PError::from)
     }
 
-    fn transport_key_material(&self) -> Result<(&SessionKeys, &CryptoProvider), P2PError> {
+    fn decrypt_app_payload(&mut self, ciphertext: &[u8]) -> Result<OpenedAppPayload, P2PError> {
+        self.decrypt_app_payload_for(ciphertext, &AppSecurePacketType::all())
+    }
+
+    fn decrypt_app_payload_for(
+        &mut self,
+        ciphertext: &[u8],
+        allowed: &[AppSecurePacketType],
+    ) -> Result<OpenedAppPayload, P2PError> {
+        let keys = self.transport_keys()?;
+        let opened = open_app_secure_envelope(
+            ciphertext,
+            keys.app_secure_receive_key(),
+            &keys.app_secure_binding(),
+            allowed,
+        )
+        .map_err(|error| P2PError::InvalidMessage(error.to_string()))?;
+        // Authenticate before recording a counter: forged headers cannot move
+        // the replay window. Only the committed transcript owns this window.
+        self.app_replay_window
+            .validate_and_record(&opened)
+            .map_err(|error| P2PError::InvalidMessage(error.to_string()))?;
+        Ok(opened)
+    }
+
+    fn tcp_transport_key_material(
+        &self,
+    ) -> Result<(&SessionKeys, &crate::crypto::CryptoProvider), P2PError> {
         if let Some(tentative) = self.tentative_rekey_transport.as_ref() {
             return Ok((&tentative.keys, &tentative.crypto));
         }
-
         let keys = self.keys.as_ref().ok_or(P2PError::SessionNotEstablished)?;
         let crypto = self
             .crypto
             .as_ref()
-            .ok_or_else(|| P2PError::Protocol("crypto provider missing".to_string()))?;
+            .ok_or_else(|| P2PError::Protocol("TCP crypto provider missing".to_string()))?;
         Ok((keys, crypto))
+    }
+
+    fn transport_keys(&self) -> Result<&SessionKeys, P2PError> {
+        if let Some(tentative) = self.tentative_rekey_transport.as_ref() {
+            return Ok(&tentative.keys);
+        }
+        self.keys.as_ref().ok_or(P2PError::SessionNotEstablished)
+    }
+
+    fn commit_application_keys(&mut self, keys: SessionKeys) {
+        // Call only after Finished verification. A fresh authenticated
+        // transcript starts a new counter and bounded set of replay lanes.
+        self.crypto = Some(crate::crypto::CryptoProvider::new(keys.suite_id));
+        self.keys = Some(keys);
+        self.app_send_counter = AppSecureCounter::new();
+        self.app_replay_window = AppSecureReplayWindow::new();
     }
 
     fn fail_after_tentative_rekey(&mut self, error: P2PError) -> P2PError {
@@ -817,6 +912,7 @@ impl CrossNetworkChannel {
         // caller cannot accidentally continue after the terminal error.
         self.keys = None;
         self.crypto = None;
+        self.app_replay_window = AppSecureReplayWindow::new();
         P2PError::HandshakeFailed {
             reason: format!("rekey failed after tentative transport key activation: {error}"),
         }
@@ -856,6 +952,32 @@ impl CrossNetworkChannel {
         Err(error)
     }
 
+    /// Completed ciphertext from the dedicated video channel. It cannot carry a
+    /// handshake or change application subsystem, and shares the committed
+    /// session's existing replay window with control-channel remote frames.
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn push_inbound_screen_payload(
+        &mut self,
+        ciphertext: &[u8],
+    ) -> Result<Vec<CrossNetworkInbound>, P2PError> {
+        if self.application_transport != ApplicationTransport::WebRtc || !self.is_established() {
+            return Err(P2PError::SessionNotEstablished);
+        }
+        if ciphertext.is_empty() || ciphertext.len() > DEFAULT_MAX_FRAME_SIZE {
+            return Err(P2PError::InvalidMessage(
+                "dedicated screen payload exceeds frame bounds".into(),
+            ));
+        }
+        self.check_rekey_deadline()?;
+        if self.rekey_in_progress() {
+            return Err(self.terminalize_active_rekey_error(P2PError::RekeyInProgress));
+        }
+        let ciphertext = unwrap_traffic_padding_p2_if_needed(ciphertext)?;
+        let opened =
+            self.decrypt_app_payload_for(ciphertext, &[AppSecurePacketType::RemoteDesktop])?;
+        Ok(vec![CrossNetworkInbound::AppPayload(opened)])
+    }
+
     /// Push an inbound transport chunk (may contain partial frames / multiple frames).
     ///
     /// Returns a sequence of events: outbound frames and/or decrypted app payloads.
@@ -883,9 +1005,25 @@ impl CrossNetworkChannel {
                 Err(error) => return Err(self.terminalize_active_rekey_error(error)),
             };
 
-            // If we have keys, attempt decrypt-first (macOS/iOS behavior).
+            // Established application traffic must use the authenticated SBWC format.
             if self.keys.is_some() {
-                if let Ok(plaintext) = self.try_decrypt_app_payload(frame) {
+                let tcp_payload = if self.application_transport == ApplicationTransport::TcpControl
+                {
+                    self.decrypt_tcp_app_payload(frame).ok()
+                } else {
+                    None
+                };
+                if let Some(payload) = tcp_payload {
+                    if self.rekey_in_progress() {
+                        let error = P2PError::Protocol("TCP application payload received while rekey Finished verification is pending".to_string());
+                        return Err(self.terminalize_active_rekey_error(error));
+                    }
+                    out.push(CrossNetworkInbound::TcpAppPayload(payload));
+                    continue;
+                }
+                if self.application_transport == ApplicationTransport::WebRtc
+                    && frame.starts_with(b"SBWC")
+                {
                     if self.rekey_in_progress() {
                         let error = P2PError::Protocol(
                             "application payload received while rekey Finished verification is pending"
@@ -893,7 +1031,10 @@ impl CrossNetworkChannel {
                         );
                         return Err(self.terminalize_active_rekey_error(error));
                     }
-                    out.push(CrossNetworkInbound::AppPayload(plaintext));
+                    let opened = self
+                        .decrypt_app_payload(frame)
+                        .map_err(|error| self.terminalize_active_rekey_error(error))?;
+                    out.push(CrossNetworkInbound::AppPayload(opened));
                     continue;
                 }
 
@@ -1080,8 +1221,7 @@ impl CrossNetworkChannel {
                         };
                         return Err(self.terminalize_active_rekey_error(error));
                     };
-                    self.crypto = Some(CryptoProvider::new(keys.suite_id));
-                    self.keys = Some(keys.clone());
+                    self.commit_application_keys(keys.clone());
                     self.tentative_rekey_transport = None;
                     self.rekey_deadline = None;
                     self.driver = driver;
@@ -1105,7 +1245,7 @@ impl CrossNetworkChannel {
                             // behavior, but do not expose or persist these keys
                             // before Finished verification succeeds.
                             self.tentative_rekey_transport = Some(TentativeRekeyTransport {
-                                crypto: CryptoProvider::new(keys.suite_id),
+                                crypto: crate::crypto::CryptoProvider::new(keys.suite_id),
                                 keys,
                             });
                         }
@@ -1138,8 +1278,7 @@ impl CrossNetworkChannel {
                     .map(|k| k.transcript_hash != keys.transcript_hash)
                     .unwrap_or(true);
                 if should_update {
-                    self.crypto = Some(CryptoProvider::new(keys.suite_id));
-                    self.keys = Some(keys.clone());
+                    self.commit_application_keys(keys.clone());
                     out.push(CrossNetworkInbound::HandshakeEstablished(keys));
                 }
             }
@@ -1382,7 +1521,7 @@ mod tests {
         assert!(application_events.into_iter().any(|event| matches!(
             event,
             CrossNetworkInbound::AppPayload(payload)
-                if payload == b"classic session remains usable"
+                if payload.payload == b"classic session remains usable"
         )));
         assert!(
             initiator
@@ -1508,7 +1647,15 @@ mod tests {
         assert!(
             responder
                 .set_exact_session_suites(CryptoSuiteId::classic().to_vec())
-                .is_err()
+                .is_ok()
+        );
+        assert!(responder.advertised_pqc_kem_public_keys().is_empty());
+        assert!(
+            responder
+                .driver
+                .ordered_locally_allowed_suites()
+                .iter()
+                .all(|suite| CryptoSuiteId::classic().contains(suite))
         );
     }
 
@@ -1562,7 +1709,7 @@ mod tests {
                 | CrossNetworkInbound::RekeyCommitted(_) => {
                     panic!("responder published keys before Finished verification")
                 }
-                CrossNetworkInbound::AppPayload(_) => {
+                CrossNetworkInbound::AppPayload(_) | CrossNetworkInbound::TcpAppPayload(_) => {
                     panic!("rekey MessageA was misclassified as application data")
                 }
                 CrossNetworkInbound::RekeyRejected(reason) => {
@@ -1729,7 +1876,7 @@ mod tests {
         let mut got = None;
         for e in out_r {
             if let CrossNetworkInbound::AppPayload(p) = e {
-                got = Some(p);
+                got = Some(p.payload);
             }
         }
         assert_eq!(got.unwrap(), plaintext);
@@ -1741,8 +1888,15 @@ mod tests {
         let init_identity = make_hybrid_identity("hybrid-initiator-01");
         let resp_identity = make_hybrid_identity("hybrid-responder-01");
 
-        let (_, mut responder) =
+        let (mut original_initiator, mut responder) =
             establish_pair(init_identity.clone(), resp_identity.clone(), policy).await;
+        let old_packet = original_initiator
+            .encrypt_app_payload(b"before rekey")
+            .unwrap();
+        responder
+            .push_inbound_chunk(&encode_frame(&old_packet).unwrap())
+            .await
+            .unwrap();
 
         let before = responder.session_keys().unwrap().transcript_hash.clone();
 
@@ -1817,10 +1971,17 @@ mod tests {
         let mut got = None;
         for e in out_r {
             if let CrossNetworkInbound::AppPayload(p) = e {
-                got = Some(p);
+                got = Some(p.payload);
             }
         }
         assert_eq!(got.unwrap(), plaintext);
+        assert!(
+            responder
+                .push_inbound_chunk(&encode_frame(&old_packet).unwrap())
+                .await
+                .is_err(),
+            "a packet from the previous transcript must remain inadmissible after replay state resets"
+        );
     }
 
     #[tokio::test]
@@ -1938,15 +2099,15 @@ mod tests {
             .driver
             .session_keys()
             .expect("initiator derived tentative keys");
-        let tentative_crypto = CryptoProvider::new(tentative_keys.suite_id);
-        let sealed = tentative_crypto
-            .encrypt(
-                &tentative_keys.send_control_key,
-                b"early inbound application data",
-                &[],
-            )
-            .unwrap();
-        let early_payload = wrap_traffic_padding_p2(&sealed.to_bytes()).unwrap();
+        let sealed = seal_app_secure_envelope(
+            b"early inbound application data",
+            tentative_keys.app_secure_send_key(),
+            &tentative_keys.app_secure_binding(),
+            AppSecurePacketType::AppControl,
+            1,
+        )
+        .unwrap();
+        let early_payload = wrap_traffic_padding_p2(&sealed).unwrap();
         let error = responder
             .push_inbound_chunk(&encode_frame(&early_payload).unwrap())
             .await
@@ -2021,7 +2182,7 @@ mod tests {
         assert!(application_events.into_iter().any(|event| matches!(
             event,
             CrossNetworkInbound::AppPayload(payload)
-                if payload == b"classic session remains usable"
+                if payload.payload == b"classic session remains usable"
         )));
     }
 
@@ -2081,7 +2242,7 @@ mod tests {
         assert!(application_events.into_iter().any(|event| matches!(
             event,
             CrossNetworkInbound::AppPayload(payload)
-                if payload == b"classic session remains usable"
+                if payload.payload == b"classic session remains usable"
         )));
     }
 
@@ -2316,7 +2477,7 @@ mod tests {
         assert!(events.into_iter().any(|event| matches!(
             event,
             CrossNetworkInbound::AppPayload(payload)
-                if payload == b"classic session remains usable"
+                if payload.payload == b"classic session remains usable"
         )));
     }
 
@@ -2438,5 +2599,163 @@ mod tests {
             responder.push_inbound_chunk(&invalid).await,
             Err(P2PError::InvalidMessage(message)) if message.contains("invalid frame length")
         ));
+    }
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn screen_channel_restricts_subsystems_and_shares_authenticated_replay_state() {
+        let (mut sender, mut receiver) = establish_pair(
+            make_identity("screen-sender-identity"),
+            make_identity("screen-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let file = sender
+            .encrypt_app_payload_for(b"not a screen", AppSecurePacketType::FileTransfer)
+            .unwrap();
+        assert!(receiver.push_inbound_screen_payload(&file).is_err());
+        // Rejection on the wrong lane must not poison that lane's authenticated counter.
+        let file_events = receiver
+            .push_inbound_chunk(&encode_frame(&file).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(file_events.as_slice(), [CrossNetworkInbound::AppPayload(p)] if p.packet_type == AppSecurePacketType::FileTransfer)
+        );
+        let screen = sender
+            .encrypt_app_payload_for(b"screen pixels", AppSecurePacketType::RemoteDesktop)
+            .unwrap();
+        let events = receiver.push_inbound_screen_payload(&screen).unwrap();
+        assert!(
+            matches!(events.as_slice(), [CrossNetworkInbound::AppPayload(p)] if p.packet_type == AppSecurePacketType::RemoteDesktop && p.payload == b"screen pixels")
+        );
+        assert!(
+            receiver
+                .push_inbound_chunk(&encode_frame(&screen).unwrap())
+                .await
+                .is_err(),
+            "same ciphertext cannot replay across DataChannels"
+        );
+        let next = sender
+            .encrypt_app_payload_for(b"next pixels", AppSecurePacketType::RemoteDesktop)
+            .unwrap();
+        let mut forged = unwrap_traffic_padding_p2_if_needed(&next).unwrap().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(receiver.push_inbound_screen_payload(&forged).is_err());
+        assert!(
+            receiver.push_inbound_screen_payload(&next).is_ok(),
+            "failed authentication must not advance replay state"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_channel_uses_the_apple_authenticated_app_envelope() {
+        let (mut sender, receiver) = establish_pair(
+            make_identity("sbwc-sender-identity"),
+            make_identity("sbwc-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let frame = sender.encrypt_app_payload(b"application message").unwrap();
+        let packet = unwrap_traffic_padding_p2_if_needed(&frame).unwrap();
+        let keys = receiver.session_keys().unwrap();
+        let opened = crate::webrtc::open_app_secure_envelope(
+            packet,
+            keys.app_secure_receive_key(),
+            &keys.app_secure_binding(),
+            &[crate::webrtc::AppSecurePacketType::AppControl],
+        )
+        .expect("the live sender must emit Apple's SBWC envelope, not bare AEAD");
+        assert_eq!(opened.payload, b"application message");
+        assert_eq!(opened.counter, 1);
+    }
+
+    #[tokio::test]
+    async fn live_channel_authenticates_before_replay_admission_and_preserves_subsystem() {
+        let (mut sender, mut receiver) = establish_pair(
+            make_identity("sbwc-sender-identity"),
+            make_identity("sbwc-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let wrapped = sender
+            .encrypt_app_payload_for(b"file payload", AppSecurePacketType::FileTransfer)
+            .unwrap();
+        let packet = unwrap_traffic_padding_p2_if_needed(&wrapped).unwrap();
+        let mut forged = packet.to_vec();
+        forged[28..36].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(
+            receiver
+                .push_inbound_chunk(&encode_frame(&forged).unwrap())
+                .await
+                .is_err()
+        );
+        let framed = encode_frame(&wrapped).unwrap();
+        let events = receiver.push_inbound_chunk(&framed).await.unwrap();
+        assert!(
+            matches!(events.as_slice(), [CrossNetworkInbound::AppPayload(opened)]
+            if opened.packet_type == AppSecurePacketType::FileTransfer && opened.counter == 1 && opened.payload == b"file payload")
+        );
+        assert!(matches!(receiver.push_inbound_chunk(&framed).await,
+            Err(P2PError::InvalidMessage(message)) if message.contains("duplicate-counter")));
+        let next = sender.encrypt_app_payload(b"control payload").unwrap();
+        let events = receiver
+            .push_inbound_chunk(&encode_frame(&next).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(events.as_slice(), [CrossNetworkInbound::AppPayload(opened)]
+            if opened.packet_type == AppSecurePacketType::AppControl && opened.counter == 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_channel_rejects_legacy_bare_aead() {
+        use crate::crypto::CryptoProvider;
+        let (sender, mut receiver) = establish_pair(
+            make_identity("sbwc-sender-identity"),
+            make_identity("sbwc-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let keys = sender.session_keys().unwrap();
+        let provider = CryptoProvider::new(keys.suite_id);
+        let bare = provider
+            .encrypt(keys.app_secure_send_key(), b"legacy payload", &[])
+            .unwrap();
+        let framed = encode_frame(&bare.to_bytes()).unwrap();
+        assert!(receiver.push_inbound_chunk(&framed).await.is_err());
+    }
+    #[tokio::test]
+    async fn tcp_contract_remains_distinct_from_webrtc_sbwc() {
+        let (mut sender, mut receiver) = establish_pair(
+            make_identity("tcp-sender-identity"),
+            make_identity("tcp-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        // The production TCP constructor selects this format before handshake.
+        sender.application_transport = ApplicationTransport::TcpControl;
+        receiver.application_transport = ApplicationTransport::TcpControl;
+        let wire = sender.encrypt_app_payload(b"TCP control").unwrap();
+        let packet = unwrap_traffic_padding_p2_if_needed(&wire).unwrap();
+        let keys = receiver.session_keys().unwrap();
+        let ciphertext = crate::crypto::aead::EncryptedData::from_bytes(packet, 12).unwrap();
+        let plaintext = crate::crypto::CryptoProvider::new(keys.suite_id)
+            .decrypt(&keys.recv_control_key, &ciphertext, &[])
+            .unwrap();
+        assert_eq!(plaintext, b"TCP control");
+        let events = receiver
+            .push_inbound_chunk(&encode_frame(&wire).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(events.as_slice(), [CrossNetworkInbound::TcpAppPayload(bytes)] if bytes == b"TCP control")
+        );
+        assert!(
+            sender
+                .encrypt_app_payload_for(b"not TCP", AppSecurePacketType::AppControl)
+                .is_err()
+        );
     }
 }

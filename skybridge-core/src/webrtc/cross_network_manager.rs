@@ -32,13 +32,18 @@ use crate::webrtc::{
     validate_current_path_origin, websocket_url_matches_origin,
 };
 
-use super::session::TeardownCoordinator;
+use super::AppSecurePacketType;
+use super::join_bootstrap::JoinBootstrap;
+use super::screen_channel::ScreenChannelDecoder;
+use super::session::{DataChannelLane, TeardownCoordinator};
 
 const MAX_INBOUND_QUEUED_CHUNKS: usize = 128;
 const MAX_INBOUND_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTBOUND_QUEUED_PAYLOADS: usize = 128;
 const MAX_OUTBOUND_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-const APP_ENCRYPTION_OVERHEAD_BYTES: usize = 12 + 16;
+// SBWC header/tag plus the outer SBP2 magic and length.
+const APP_ENCRYPTION_OVERHEAD_BYTES: usize =
+    super::APP_SECURE_HEADER_LEN + super::APP_SECURE_TAG_LEN + 8;
 const MAX_OUTBOUND_APP_PAYLOAD_BYTES: usize =
     DEFAULT_MAX_FRAME_SIZE - APP_ENCRYPTION_OVERHEAD_BYTES;
 const MAX_REMOTE_SIGNALING_SDP_BYTES: usize = 64 * 1024;
@@ -57,11 +62,14 @@ const MAX_CLEANUP_ERROR_DETAIL_BYTES: usize = 512;
 
 struct BufferedInboundChunk {
     bytes: Vec<u8>,
+    lane: DataChannelLane,
     _retained_byte_permit: OwnedSemaphorePermit,
 }
 
 struct BufferedOutboundPayload {
     bytes: Vec<u8>,
+    packet_type: AppSecurePacketType,
+    completion: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     _retained_byte_permit: OwnedSemaphorePermit,
 }
 
@@ -76,6 +84,8 @@ struct RemoteIceCandidateKey {
 struct ValidatedRemoteSdp {
     sdp: String,
     media_sections: Vec<ValidatedRemoteSdpMediaSection>,
+    negotiation_lines: Vec<String>,
+    embedded_candidates: Vec<RemoteIceCandidateKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +150,20 @@ impl OutboundAppQueue {
         }
     }
 
-    fn try_send(&self, bytes: Vec<u8>) -> Result<(), OutboundAppQueueError> {
+    fn try_send(
+        &self,
+        bytes: Vec<u8>,
+        packet_type: AppSecurePacketType,
+    ) -> Result<(), OutboundAppQueueError> {
+        self.enqueue(bytes, packet_type, None)
+    }
+
+    fn enqueue(
+        &self,
+        bytes: Vec<u8>,
+        packet_type: AppSecurePacketType,
+        completion: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) -> Result<(), OutboundAppQueueError> {
         if bytes.is_empty() {
             return Err(OutboundAppQueueError::Empty);
         }
@@ -167,6 +190,8 @@ impl OutboundAppQueue {
             })?;
         let payload = BufferedOutboundPayload {
             bytes,
+            packet_type,
+            completion,
             _retained_byte_permit: retained_byte_permit,
         };
         self.sender.try_send(payload).map_err(|err| match err {
@@ -220,6 +245,8 @@ pub enum CrossNetworkEvent {
     AppPayload {
         /// Owning signaling session.
         session_id: String,
+        /// Authenticated logical subsystem; receivers must preserve it when routing.
+        packet_type: AppSecurePacketType,
         /// Decrypted application payload.
         data: Vec<u8>,
     },
@@ -289,6 +316,8 @@ pub struct WebRtcCrossNetworkHandle {
     callback: Option<CrossNetworkCallback>,
     session_id: String,
     session: Arc<WebRtcSession>,
+    local_device_id: String,
+    local_protocol_fingerprint: String,
     channel: Arc<Mutex<CrossNetworkChannel>>,
     channel_send_lock: Arc<Mutex<()>>,
     rekey_notify: Arc<Notify>,
@@ -296,6 +325,7 @@ pub struct WebRtcCrossNetworkHandle {
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
     signaling_task: SyncMutex<Option<WebRtcSignalingTask>>,
     teardown: TeardownCoordinator,
+    consumed_media_sessions: SyncMutex<std::collections::HashSet<String>>,
 }
 
 /// Cross-network WebRTC manager.
@@ -389,12 +419,12 @@ fn build_initial_channel(
     let (security_policy, control_path_suites) =
         security_policy.for_control_path_signing_algorithm(control_path_signing_algorithm)?;
     let mut channel = match role {
-        WebRtcRole::Offerer => CrossNetworkChannel::new_responder_with_crypto_policy(
+        WebRtcRole::Offerer => CrossNetworkChannel::new_initiator_with_crypto_policy(
             identity,
             security_policy.handshake,
             security_policy.local_crypto_suite_policy,
         ),
-        WebRtcRole::Answerer => CrossNetworkChannel::new_initiator_with_crypto_policy(
+        WebRtcRole::Answerer => CrossNetworkChannel::new_responder_with_crypto_policy(
             identity,
             security_policy.handshake,
             security_policy.local_crypto_suite_policy,
@@ -412,28 +442,39 @@ fn build_initial_channel(
             "runtime suite selection escaped the authority-bound control-path policy"
         ));
     }
-    match role {
-        WebRtcRole::Offerer if exact_offered_suites.is_some() => {
-            return Err(anyhow::anyhow!(
-                "exact offered suites require the protocol-handshake initiator role"
-            ));
-        }
-        WebRtcRole::Offerer => {}
-        WebRtcRole::Answerer => {
-            let suites = exact_offered_suites.unwrap_or_else(|| actual_control_path_suites.clone());
-            if suites
-                .iter()
-                .any(|suite| !actual_control_path_suites.contains(suite))
-            {
-                return Err(anyhow::anyhow!(
-                    "exact offered suites are outside the frozen control-path policy"
-                ));
-            }
-            channel.set_exact_session_suites(suites)?;
-        }
+    let suites = exact_offered_suites.unwrap_or_else(|| actual_control_path_suites.clone());
+    if suites
+        .iter()
+        .any(|suite| !actual_control_path_suites.contains(suite))
+    {
+        return Err(anyhow::anyhow!(
+            "exact session suites are outside the frozen control-path policy"
+        ));
     }
+    channel.set_exact_session_suites(suites)?;
     channel.use_persistent_rekey_authorities();
     Ok(channel)
+}
+
+async fn await_join_bootstrap(
+    ready: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    if *ready.borrow() {
+        return Ok(());
+    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            ready
+                .changed()
+                .await
+                .map_err(|_| "join bootstrap owner closed")?;
+            if *ready.borrow_and_update() {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "remote handshake bootstrap did not arrive before its deadline")?
 }
 
 fn validate_current_path_authority_algorithm(
@@ -552,6 +593,8 @@ fn parse_remote_signaling_sdp(sdp: String) -> Result<ValidatedRemoteSdp, &'stati
     let mut current_mid: Option<String> = None;
     let mut media_sections = Vec::new();
     let mut seen_mids = HashSet::new();
+    let mut negotiation_lines = Vec::new();
+    let mut embedded_candidates = Vec::new();
     for raw_line in sdp.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.contains('\r') {
@@ -584,6 +627,17 @@ fn parse_remote_signaling_sdp(sdp: String) -> Result<ValidatedRemoteSdp, &'stati
         has_origin |= line.starts_with("o=");
         has_session_name |= line.starts_with("s=");
         has_timing |= line.starts_with("t=");
+
+        // JSEP's current local description can be re-emitted after gathering.
+        // Only candidate information may differ without a new negotiation:
+        // DTLS identity, ICE generation, media order and all other attributes
+        // remain part of the exact comparison, including the origin version.
+        if !line.starts_with("a=candidate:") && line != "a=end-of-candidates" {
+            negotiation_lines.push(line.to_string());
+        }
+        if line == "a=end-of-candidates" && media_section_count == 0 {
+            return Err("remote SDP has a session-level end-of-candidates");
+        }
 
         if line.starts_with("m=") {
             if media_section_count > 0 {
@@ -630,7 +684,14 @@ fn parse_remote_signaling_sdp(sdp: String) -> Result<ValidatedRemoteSdp, &'stati
             if embedded_candidate_count > MAX_REMOTE_ICE_CANDIDATES {
                 return Err("remote SDP exceeds the embedded ICE candidate budget");
             }
-            normalize_remote_ice_candidate(line)?;
+            let candidate = normalize_remote_ice_candidate(line)?;
+            let index = u16::try_from(media_section_count - 1)
+                .map_err(|_| "remote SDP media index exceeds the ICE index range")?;
+            embedded_candidates.push(RemoteIceCandidateKey {
+                candidate,
+                sdp_mid: None,
+                sdp_mline_index: index,
+            });
         }
     }
     if first_line != Some("v=0") {
@@ -650,9 +711,18 @@ fn parse_remote_signaling_sdp(sdp: String) -> Result<ValidatedRemoteSdp, &'stati
     }
     let mid = current_mid.ok_or("remote SDP media section is missing a=mid")?;
     media_sections.push(ValidatedRemoteSdpMediaSection { mid });
+    for candidate in &mut embedded_candidates {
+        candidate.sdp_mid = Some(
+            media_sections[usize::from(candidate.sdp_mline_index)]
+                .mid
+                .clone(),
+        );
+    }
     Ok(ValidatedRemoteSdp {
         sdp,
         media_sections,
+        negotiation_lines,
+        embedded_candidates,
     })
 }
 
@@ -767,6 +837,7 @@ fn validated_remote_sdp_payload(
 enum RemoteSdpTransition {
     Apply(ValidatedRemoteSdp),
     IgnoreExactDuplicate,
+    Candidates(ValidatedRemoteSdp),
 }
 
 fn validated_remote_sdp_transition(
@@ -785,6 +856,9 @@ fn validated_remote_sdp_transition(
     let validated = validated_remote_sdp_payload(payload)?;
     match accepted {
         Some(existing) if existing == &validated => Ok(RemoteSdpTransition::IgnoreExactDuplicate),
+        Some(existing) if existing.negotiation_lines == validated.negotiation_lines => {
+            Ok(RemoteSdpTransition::Candidates(validated))
+        }
         Some(_) => Err("conflicting remote SDP was received after synchronization"),
         None => Ok(RemoteSdpTransition::Apply(validated)),
     }
@@ -842,6 +916,43 @@ fn should_apply_remote_ice_candidate(
         return Err("remote ICE candidate count exceeds the session budget");
     }
     Ok(true)
+}
+
+fn additional_sdp_candidates(
+    description: &ValidatedRemoteSdp,
+    seen: &HashSet<RemoteIceCandidateKey>,
+) -> Result<Vec<RemoteIceCandidateKey>, &'static str> {
+    let mut admitted = seen.clone();
+    let mut additions = Vec::new();
+    for candidate in &description.embedded_candidates {
+        description.validate_candidate(candidate)?;
+        if should_apply_remote_ice_candidate(&admitted, candidate)? {
+            admitted.insert(candidate.clone());
+            additions.push(candidate.clone());
+        }
+    }
+    Ok(additions)
+}
+
+async fn apply_gathered_sdp_candidates(
+    session: &WebRtcSession,
+    description: &ValidatedRemoteSdp,
+    seen: &mut HashSet<RemoteIceCandidateKey>,
+) -> Result<(), String> {
+    // Validate the combined session budget before applying any part of a batch.
+    let additions = additional_sdp_candidates(description, seen).map_err(str::to_string)?;
+    for key in additions {
+        session
+            .add_remote_ice_candidate(IceCandidate {
+                candidate: key.candidate.clone(),
+                sdp_mid: key.sdp_mid.clone(),
+                sdp_mline_index: Some(key.sdp_mline_index),
+            })
+            .await
+            .map_err(|error| format!("gathered SDP candidate application failed: {error}"))?;
+        seen.insert(key);
+    }
+    Ok(())
 }
 
 async fn apply_pending_remote_ice_candidates(
@@ -1433,7 +1544,7 @@ impl WebRtcCrossNetworkManager {
             format!("WebRTC starting ({:?})", role),
         );
 
-        if role == WebRtcRole::Answerer
+        if role == WebRtcRole::Offerer
             && (peer_device_id_hint.is_some() || expected_peer_fingerprint.is_some())
         {
             enforce_outbound_trust_policy(
@@ -1443,6 +1554,15 @@ impl WebRtcCrossNetworkManager {
             )?;
         }
 
+        let local_signing_key = identity
+            .signing_public_key(control_path_signing_algorithm)
+            .ok_or_else(|| anyhow::anyhow!("local signaling authority key is unavailable"))?
+            .to_vec();
+        let local_protocol_fingerprint =
+            crate::crypto::signature::compute_authoritative_public_key_fingerprint(
+                control_path_signing_algorithm,
+                &local_signing_key,
+            );
         // Build and validate the protocol channel before acquiring signaling or WebRTC resources.
         // The exact allowlist is applied once, while the initiator driver is still idle.
         let channel = Arc::new(Mutex::new(build_initial_channel(
@@ -1453,6 +1573,26 @@ impl WebRtcCrossNetworkManager {
             exact_offered_suites,
         )?));
 
+        let local_join_payload = WebRtcSignalingPayload {
+            protocol_signing_algorithm: Some(control_path_signing_algorithm.protocol_name().into()),
+            protocol_public_key_fingerprint: Some(local_protocol_fingerprint.clone()),
+            protocol_public_key_bytes: Some(local_signing_key),
+            kem_public_keys: Some(
+                channel
+                    .lock()
+                    .await
+                    .advertised_pqc_kem_public_keys()
+                    .into_iter()
+                    .map(|(suite, public_key)| crate::p2p::KemPublicKeyInfo {
+                        suite_wire_id: suite.wire_id(),
+                        public_key,
+                    })
+                    .collect(),
+            ),
+            platform: Some("Ubuntu".into()),
+            os_version: crate::p2p::local_ubuntu_version_id(),
+            ..Default::default()
+        };
         // Signaling
         let signaling = WebRtcSignalingClient::connect(signaling_cfg, &session_id).await?;
         let (sig_tx, mut sig_rx, sig_task) = signaling.split();
@@ -1507,8 +1647,9 @@ impl WebRtcCrossNetworkManager {
         let transport_ready = Arc::new(AtomicBool::new(false));
         let signaling_synchronized = Arc::new(AtomicBool::new(false));
         let latest_local_offer = Arc::new(SyncMutex::new(None::<String>));
+        let (join_ready_tx, join_ready_rx) = tokio::sync::watch::channel(false);
 
-        let (answerer_ready_tx, answerer_handshake_task) = if role == WebRtcRole::Answerer {
+        let (initiator_ready_tx, initiator_handshake_task) = if role == WebRtcRole::Offerer {
             let (ready_tx, mut ready_rx) = mpsc::channel::<()>(1);
             let sid = session_id.clone();
             let mgr = self.callback.clone();
@@ -1516,6 +1657,7 @@ impl WebRtcCrossNetworkManager {
             let session_sender = Arc::clone(&session);
             let resolved_hint = Arc::clone(&resolved_hint);
             let closed = Arc::clone(&closed);
+            let mut join_ready = join_ready_rx.clone();
             let task = tokio::spawn(async move {
                 let Some(()) = ready_rx.recv().await else {
                     if !closed.load(Ordering::SeqCst) {
@@ -1534,6 +1676,10 @@ impl WebRtcCrossNetworkManager {
                     return;
                 }
 
+                if let Err(error) = await_join_bootstrap(&mut join_ready).await {
+                    fail_session_task(&mgr, &sid, &closed, &session_sender, error).await;
+                    return;
+                }
                 let (peer_device_id, expected_peer_fingerprint) = {
                     let state = resolved_hint.lock().await;
                     (
@@ -1604,7 +1750,7 @@ impl WebRtcCrossNetworkManager {
                         session_id: sid.clone(),
                     });
                 }
-                if let Some(ready_tx) = &answerer_ready_tx
+                if let Some(ready_tx) = &initiator_ready_tx
                     && let Err(error) = ready_tx.try_send(())
                 {
                     fail_session_callback(
@@ -1637,57 +1783,59 @@ impl WebRtcCrossNetworkManager {
             let mgr = self.callback.clone();
             let closed = Arc::clone(&closed);
             let session_for_overflow = Arc::downgrade(&session);
-            *session.on_data.lock().await = Some(Box::new(move |bytes: Vec<u8>| {
-                let Some(session_for_overflow) = session_for_overflow.upgrade() else {
-                    emit_session_failure(
-                        &mgr,
-                        &sid,
-                        &closed,
-                        "WebRTC session owner was released before inbound data delivery",
-                    );
-                    return;
-                };
-                let byte_count = match u32::try_from(bytes.len()) {
-                    Ok(byte_count) if byte_count > 0 => byte_count,
-                    _ => {
-                        fail_inbound_callback(
+            *session.on_data.lock().await =
+                Some(Box::new(move |bytes: Vec<u8>, lane: DataChannelLane| {
+                    let Some(session_for_overflow) = session_for_overflow.upgrade() else {
+                        emit_session_failure(
                             &mgr,
                             &sid,
                             &closed,
-                            &session_for_overflow,
-                            "empty or unrepresentable inbound DataChannel chunk",
+                            "WebRTC session owner was released before inbound data delivery",
                         );
                         return;
-                    }
-                };
-                let retained_byte_permit =
-                    match Arc::clone(&inbound_byte_budget).try_acquire_many_owned(byte_count) {
-                        Ok(permit) => permit,
-                        Err(_) => {
+                    };
+                    let byte_count = match u32::try_from(bytes.len()) {
+                        Ok(byte_count) if byte_count > 0 => byte_count,
+                        _ => {
                             fail_inbound_callback(
                                 &mgr,
                                 &sid,
                                 &closed,
                                 &session_for_overflow,
-                                "inbound DataChannel byte budget exceeded",
+                                "empty or unrepresentable inbound DataChannel chunk",
                             );
                             return;
                         }
                     };
-                let buffered = BufferedInboundChunk {
-                    bytes,
-                    _retained_byte_permit: retained_byte_permit,
-                };
-                if inbound_tx.try_send(buffered).is_err() {
-                    fail_inbound_callback(
-                        &mgr,
-                        &sid,
-                        &closed,
-                        &session_for_overflow,
-                        "inbound DataChannel queue limit exceeded",
-                    );
-                }
-            }));
+                    let retained_byte_permit =
+                        match Arc::clone(&inbound_byte_budget).try_acquire_many_owned(byte_count) {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                fail_inbound_callback(
+                                    &mgr,
+                                    &sid,
+                                    &closed,
+                                    &session_for_overflow,
+                                    "inbound DataChannel byte budget exceeded",
+                                );
+                                return;
+                            }
+                        };
+                    let buffered = BufferedInboundChunk {
+                        bytes,
+                        lane,
+                        _retained_byte_permit: retained_byte_permit,
+                    };
+                    if inbound_tx.try_send(buffered).is_err() {
+                        fail_inbound_callback(
+                            &mgr,
+                            &sid,
+                            &closed,
+                            &session_for_overflow,
+                            "inbound DataChannel queue limit exceeded",
+                        );
+                    }
+                }));
         }
 
         let inbound_task: JoinHandle<()> = {
@@ -1699,13 +1847,52 @@ impl WebRtcCrossNetworkManager {
             let rekey_notify = Arc::clone(&rekey_notify);
             let channel_send_lock = Arc::clone(&channel_send_lock);
             let closed = Arc::clone(&closed);
+            let mut join_ready = join_ready_rx;
             tokio::spawn(async move {
-                while let Some(buffered) = inbound_rx.recv().await {
+                let mut screen_decoder = ScreenChannelDecoder::new();
+                let mut expiry = tokio::time::interval(Duration::from_secs(1));
+                expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
                     if closed.load(Ordering::SeqCst) {
                         break;
                     }
+                    let buffered = tokio::select! {
+                        message = inbound_rx.recv() => match message { Some(message) => message, None => break },
+                        _ = expiry.tick() => {
+                            if let Err(error) = screen_decoder.expire(std::time::Instant::now()) {
+                                fail_session_task(&mgr, &sid, &closed, &session_sender, &error.to_string()).await;
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(error) = await_join_bootstrap(&mut join_ready).await {
+                        fail_session_task(&mgr, &sid, &closed, &session_sender, error).await;
+                        break;
+                    }
                     let mut ch = chan.lock().await;
-                    match ch.push_inbound_chunk(&buffered.bytes).await {
+                    let result = match buffered.lane {
+                        DataChannelLane::Control => ch.push_inbound_chunk(&buffered.bytes).await,
+                        DataChannelLane::Screen => {
+                            if !ch.is_established() {
+                                Err(P2PError::SessionNotEstablished)
+                            } else {
+                                screen_decoder
+                                    .push(&buffered.bytes, std::time::Instant::now())
+                                    .and_then(|frames| {
+                                        let mut events = Vec::new();
+                                        for frame in frames {
+                                            events.extend(ch.push_inbound_screen_payload(&frame)?);
+                                        }
+                                        Ok(events)
+                                    })
+                            }
+                        }
+                    };
+                    match result {
                         Ok(events) => {
                             if ch.rekey_in_progress() {
                                 rekey_notify.notify_waiters();
@@ -1785,11 +1972,17 @@ impl WebRtcCrossNetworkManager {
                                         }
                                         rekey_notify.notify_waiters();
                                     }
+                                    CrossNetworkInbound::TcpAppPayload(_) => {
+                                        fatal_error =
+                                            Some("TCP payload routed to WebRTC".to_string());
+                                        break;
+                                    }
                                     CrossNetworkInbound::AppPayload(p) => {
                                         if let Some(cb) = &mgr {
                                             cb(CrossNetworkEvent::AppPayload {
                                                 session_id: sid.clone(),
-                                                data: p,
+                                                packet_type: p.packet_type,
+                                                data: p.payload,
                                             });
                                         }
                                     }
@@ -1916,7 +2109,7 @@ impl WebRtcCrossNetworkManager {
             let failure = format!("start WebRTC session: {error}");
             emit_session_failure(&self.callback, &session_id, &closed, &failure);
             let mut startup_tasks = vec![inbound_task];
-            if let Some(task) = answerer_handshake_task {
+            if let Some(task) = initiator_handshake_task {
                 startup_tasks.push(task);
             }
             let cleanup_errors =
@@ -1929,12 +2122,13 @@ impl WebRtcCrossNetworkManager {
             session_id.clone(),
             local_device_id.clone(),
             WebRtcSignalingType::Join,
-        );
+        )
+        .with_payload(local_join_payload.clone());
         if let Err(error) = sig_tx.send(join_env) {
             let failure = format!("signaling join submission failed: {error}");
             emit_session_failure(&self.callback, &session_id, &closed, &failure);
             let mut startup_tasks = vec![inbound_task];
-            if let Some(task) = answerer_handshake_task {
+            if let Some(task) = initiator_handshake_task {
                 startup_tasks.push(task);
             }
             let cleanup_errors =
@@ -1943,6 +2137,7 @@ impl WebRtcCrossNetworkManager {
         }
         emit_status(&self.callback, &session_id, "Signaling sent: join");
         let join_heartbeat_task = {
+            let local_join_payload = local_join_payload.clone();
             let sid = session_id.clone();
             let from = local_device_id.clone();
             let sig_tx_join = sig_tx.clone();
@@ -1963,7 +2158,8 @@ impl WebRtcCrossNetworkManager {
                         sid.clone(),
                         from.clone(),
                         WebRtcSignalingType::Join,
-                    );
+                    )
+                    .with_payload(local_join_payload.clone());
                     if let Err(error) = sig_tx_join.send(env) {
                         let failure =
                             format!("signaling join-heartbeat submission failed: {error}");
@@ -2032,6 +2228,7 @@ impl WebRtcCrossNetworkManager {
             let mut remote_ice_candidates = HashSet::new();
             let mut pending_remote_ice_candidates = Vec::new();
             let mut accepted_remote_sdp: Option<ValidatedRemoteSdp> = None;
+            let mut accepted_join: Option<JoinBootstrap> = None;
             tokio::spawn(async move {
                 // For answerer, we may receive offer before DC is ready; that's fine.
                 while let Some(inbound) = sig_rx.recv().await {
@@ -2110,6 +2307,25 @@ impl WebRtcCrossNetworkManager {
                                 accepted_remote_sdp.as_ref(),
                             ) {
                                 Ok(RemoteSdpTransition::Apply(sdp)) => sdp,
+                                Ok(RemoteSdpTransition::Candidates(sdp)) => {
+                                    if let Err(error) = apply_gathered_sdp_candidates(
+                                        session.as_ref(),
+                                        &sdp,
+                                        &mut remote_ice_candidates,
+                                    )
+                                    .await
+                                    {
+                                        fail_session_task(&mgr, &sid, &closed, &session, &error)
+                                            .await;
+                                        break;
+                                    }
+                                    emit_status(
+                                        &mgr,
+                                        &sid,
+                                        "Applied gathered remote ICE candidates without renegotiation",
+                                    );
+                                    continue;
+                                }
                                 Ok(RemoteSdpTransition::IgnoreExactDuplicate) => {
                                     emit_status(&mgr, &sid, "Ignored exact duplicate remote offer");
                                     continue;
@@ -2147,6 +2363,14 @@ impl WebRtcCrossNetworkManager {
                                 fail_session_task(&mgr, &sid, &closed, &session, &error).await;
                                 break;
                             }
+                            match additional_sdp_candidates(&validated_sdp, &remote_ice_candidates)
+                            {
+                                Ok(embedded) => remote_ice_candidates.extend(embedded),
+                                Err(error) => {
+                                    fail_session_task(&mgr, &sid, &closed, &session, error).await;
+                                    break;
+                                }
+                            }
                             accepted_remote_sdp = Some(validated_sdp);
                             signaling_synchronized.store(true, Ordering::SeqCst);
                         }
@@ -2163,6 +2387,25 @@ impl WebRtcCrossNetworkManager {
                                 accepted_remote_sdp.as_ref(),
                             ) {
                                 Ok(RemoteSdpTransition::Apply(sdp)) => sdp,
+                                Ok(RemoteSdpTransition::Candidates(sdp)) => {
+                                    if let Err(error) = apply_gathered_sdp_candidates(
+                                        session.as_ref(),
+                                        &sdp,
+                                        &mut remote_ice_candidates,
+                                    )
+                                    .await
+                                    {
+                                        fail_session_task(&mgr, &sid, &closed, &session, &error)
+                                            .await;
+                                        break;
+                                    }
+                                    emit_status(
+                                        &mgr,
+                                        &sid,
+                                        "Applied gathered remote ICE candidates without renegotiation",
+                                    );
+                                    continue;
+                                }
                                 Ok(RemoteSdpTransition::IgnoreExactDuplicate) => {
                                     emit_status(
                                         &mgr,
@@ -2192,6 +2435,14 @@ impl WebRtcCrossNetworkManager {
                             {
                                 fail_session_task(&mgr, &sid, &closed, &session, &error).await;
                                 break;
+                            }
+                            match additional_sdp_candidates(&validated_sdp, &remote_ice_candidates)
+                            {
+                                Ok(embedded) => remote_ice_candidates.extend(embedded),
+                                Err(error) => {
+                                    fail_session_task(&mgr, &sid, &closed, &session, error).await;
+                                    break;
+                                }
                             }
                             accepted_remote_sdp = Some(validated_sdp);
                             signaling_synchronized.store(true, Ordering::SeqCst);
@@ -2244,6 +2495,48 @@ impl WebRtcCrossNetworkManager {
                             remote_ice_candidates.insert(candidate_key);
                         }
                         WebRtcSignalingType::Join => {
+                            let bootstrap = match JoinBootstrap::validate(
+                                env.payload.as_ref(),
+                                expected_peer_signing_algorithm,
+                                expected_peer_fingerprint.as_deref(),
+                            ) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    fail_session_task(&mgr, &sid, &closed, &session, error).await;
+                                    break;
+                                }
+                            };
+                            if accepted_join
+                                .as_ref()
+                                .is_some_and(|previous| previous != &bootstrap)
+                            {
+                                fail_session_task(
+                                    &mgr,
+                                    &sid,
+                                    &closed,
+                                    &session,
+                                    "join bootstrap changed within the signaling lease",
+                                )
+                                .await;
+                                break;
+                            }
+                            if accepted_join.is_none() {
+                                // This pin is session-local. The handshake must prove
+                                // private-key possession; persistent trust still needs SAS.
+                                let mut channel = chan.lock().await;
+                                channel.set_expected_peer_authority(
+                                    bootstrap.algorithm,
+                                    bootstrap.fingerprint.clone(),
+                                );
+                                channel.set_peer_kem_public_keys(bootstrap.keys.clone());
+                                drop(channel);
+                                if let Some(hint) = resolved_hint.lock().await.as_mut() {
+                                    hint.expected_peer_fingerprint =
+                                        Some(bootstrap.fingerprint.clone());
+                                }
+                                accepted_join = Some(bootstrap);
+                                join_ready_tx.send_replace(true);
+                            }
                             emit_status(
                                 &mgr,
                                 &sid,
@@ -2327,6 +2620,13 @@ impl WebRtcCrossNetworkManager {
                     if closed.load(Ordering::SeqCst) {
                         break;
                     }
+                    if payload
+                        .completion
+                        .as_ref()
+                        .is_some_and(|completion| completion.is_closed())
+                    {
+                        continue;
+                    }
                     // Wait until handshake established.
                     loop {
                         let notified = handshake_notify.notified();
@@ -2345,7 +2645,7 @@ impl WebRtcCrossNetworkManager {
                         tokio::pin!(rekey_committed);
                         rekey_committed.as_mut().enable();
                         let mut ch = chan.lock().await;
-                        match ch.encrypt_app_payload(&payload.bytes) {
+                        match ch.encrypt_app_payload_for(&payload.bytes, payload.packet_type) {
                             Ok(sealed) => {
                                 let framed = match encode_frame(&sealed) {
                                     Ok(framed) => framed,
@@ -2371,6 +2671,11 @@ impl WebRtcCrossNetworkManager {
                             }
                         }
                     };
+                    if let Some(completion) = payload.completion {
+                        // A cancelled caller no longer owns a completion. The actual
+                        // send result still controls session failure below.
+                        let _ = completion.send(send_result.clone());
+                    }
                     if let Err(error) = send_result {
                         fail_session_task(&mgr, &sid, &closed, &session, &error).await;
                         break;
@@ -2414,7 +2719,7 @@ impl WebRtcCrossNetworkManager {
         if let Some(task) = offer_resend_task {
             tasks.push(task);
         }
-        if let Some(task) = answerer_handshake_task {
+        if let Some(task) = initiator_handshake_task {
             tasks.push(task);
         }
 
@@ -2423,6 +2728,8 @@ impl WebRtcCrossNetworkManager {
             callback: self.callback.clone(),
             session_id,
             session,
+            local_device_id,
+            local_protocol_fingerprint,
             channel,
             channel_send_lock,
             rekey_notify,
@@ -2430,20 +2737,62 @@ impl WebRtcCrossNetworkManager {
             tasks: SyncMutex::new(tasks),
             signaling_task: SyncMutex::new(Some(sig_task)),
             teardown: TeardownCoordinator::with_timeout(WEBRTC_MANAGER_TEARDOWN_TIMEOUT),
+            consumed_media_sessions: SyncMutex::new(std::collections::HashSet::new()),
         })
     }
 }
 
 impl WebRtcCrossNetworkHandle {
+    /// Complete after the ordered DataChannel send, rather than queue admission.
+    /// This is a local delivery boundary; applications still need a peer receipt.
+    pub async fn send_app_payload_and_wait(
+        &self,
+        data: Vec<u8>,
+        packet_type: AppSecurePacketType,
+    ) -> anyhow::Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            anyhow::bail!("webrtc session is closed");
+        }
+        let (completion, result) = tokio::sync::oneshot::channel();
+        self.app_send.enqueue(data, packet_type, Some(completion))?;
+        match tokio::time::timeout(Duration::from_secs(10), result).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(anyhow::anyhow!(error)),
+            Ok(Err(_)) => anyhow::bail!("WebRTC send owner ended before delivery completed"),
+            Err(_) => {
+                // A timed-out send may have emitted a prefix. Retire the framed
+                // transport before allowing another application operation.
+                let cleanup = self.close().await;
+                match cleanup {
+                    Ok(()) => {
+                        anyhow::bail!("WebRTC application send exceeded its delivery deadline")
+                    }
+                    Err(error) => {
+                        anyhow::bail!("WebRTC application send timed out; close failed: {error}")
+                    }
+                }
+            }
+        }
+    }
+
     /// Send a plaintext application payload over the encrypted channel.
     ///
     /// This will be AES-GCM encrypted with the negotiated `SessionKeys` and framed
     /// with a 4-byte big-endian length prefix (macOS/iOS compatible).
     pub fn send_app_payload(&self, data: Vec<u8>) -> anyhow::Result<()> {
+        self.send_app_payload_for(data, AppSecurePacketType::AppControl)
+    }
+
+    /// Queue a payload with its authenticated SBWC subsystem discriminator.
+    pub fn send_app_payload_for(
+        &self,
+        data: Vec<u8>,
+        packet_type: AppSecurePacketType,
+    ) -> anyhow::Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(anyhow::anyhow!("webrtc session is closed"));
         }
-        if let Err(error) = self.app_send.try_send(data) {
+        if let Err(error) = self.app_send.try_send(data, packet_type) {
             let failure =
                 format!("WebRTC app-send queue rejected a payload and closed the session: {error}");
             if emit_session_failure(
@@ -2469,6 +2818,35 @@ impl WebRtcCrossNetworkHandle {
         self.channel.lock().await.peer_identity().cloned()
     }
 
+    /// Verify an advisory endpoint against this frozen local signaling authority,
+    /// the committed peer authority, and the current authenticated key epoch.
+    /// This neither grants persistent trust nor changes the active transport.
+    pub async fn validate_authenticated_route_binding(
+        &self,
+        payload: &crate::p2p::AuthenticatedRouteBindingPayload,
+    ) -> anyhow::Result<crate::p2p::AuthenticatedRouteKind> {
+        if self.is_closed() {
+            anyhow::bail!("route binding arrived after the session closed");
+        }
+        let channel = self.channel.lock().await;
+        let keys = channel
+            .session_keys()
+            .ok_or(P2PError::SessionNotEstablished)?;
+        let peer = channel
+            .peer_identity()
+            .ok_or_else(|| anyhow::anyhow!("route binding requires an authenticated peer"))?;
+        payload
+            .validate(crate::p2p::RouteBindingContext {
+                local_device_id: &self.local_device_id,
+                local_fingerprint: &self.local_protocol_fingerprint,
+                remote_device_id: &peer.device_id,
+                remote_fingerprint: &peer.public_key_fingerprint,
+                binding: keys.app_secure_binding(),
+                now: crate::p2p::SwiftDateSeconds::now(),
+            })
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Validate a pairing bundle against the exact identity and transcript of
     /// this session. This does not grant persistent trust.
     pub async fn validate_pairing_identity(
@@ -2489,6 +2867,61 @@ impl WebRtcCrossNetworkHandle {
             .await
             .session_keys()
             .map(|keys| keys.suite_id)
+    }
+
+    /// Derive a fresh media context from the committed traffic keys. A media ID
+    /// is consumed once per control session so restarting a sender cannot reuse
+    /// its AES-GCM nonce sequence under the same derived key.
+    pub async fn bind_media_keys(
+        &self,
+        media_session_id: &str,
+    ) -> anyhow::Result<(
+        crate::media::MediaKeyMaterial,
+        Vec<u8>,
+        crate::media::MediaEndpointRole,
+    )> {
+        if self.is_closed() || uuid::Uuid::parse_str(media_session_id).is_err() {
+            return Err(anyhow::anyhow!(
+                "media requires a fresh UUID and an active authenticated session"
+            ));
+        }
+        let channel = self.channel.lock().await;
+        let keys = channel
+            .session_keys()
+            .ok_or_else(|| anyhow::anyhow!("media requires committed session keys"))?;
+        let role = match keys.role {
+            crate::p2p::HandshakeRole::Initiator => crate::media::MediaEndpointRole::Initiator,
+            crate::p2p::HandshakeRole::Responder => crate::media::MediaEndpointRole::Responder,
+        };
+        let canonical = uuid::Uuid::parse_str(media_session_id)?.to_string();
+        let mut consumed = self.consumed_media_sessions.lock();
+        if consumed.len() >= 128 || !consumed.insert(canonical) {
+            return Err(anyhow::anyhow!(
+                "media session ID was reused or the session limit was reached"
+            ));
+        }
+        // SBMA v2's initial media epoch is zero; a fresh transcript and media UUID
+        // bind key changes without confusing the control key's local epoch counter.
+        let material = crate::media::MediaKeyMaterial::derive(
+            &keys.send_control_key,
+            &keys.recv_control_key,
+            media_session_id,
+            &keys.transcript_hash,
+            0,
+            role,
+        )?;
+        Ok((material, keys.transcript_hash.clone(), role))
+    }
+
+    /// True only while the exact handshake transcript remains committed.
+    pub async fn media_binding_is_current(&self, transcript: &[u8]) -> bool {
+        !self.is_closed()
+            && self
+                .channel
+                .lock()
+                .await
+                .session_keys()
+                .is_some_and(|keys| keys.transcript_hash == transcript)
     }
 
     /// Return the exact PQC KEM capability bundle permitted by this frozen session.
@@ -2611,6 +3044,7 @@ impl Drop for WebRtcCrossNetworkHandle {
 
 #[cfg(test)]
 mod tests {
+    use super::AppSecurePacketType;
     use std::io;
     use std::sync::Arc;
 
@@ -2695,6 +3129,7 @@ mod tests {
         let event = CrossNetworkEvent::AppPayload {
             session_id: "session-capability-sentinel".to_string(),
             data: b"application-payload-sentinel".to_vec(),
+            packet_type: AppSecurePacketType::AppControl,
         };
         let debug = format!("{event:?}");
         assert!(debug.contains("payload_bytes: 28"));
@@ -2780,7 +3215,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_offered_suites_are_session_scoped_and_answerer_initiator_only() {
+    fn exact_session_suites_are_frozen_for_both_webrtc_roles() {
         let all_suites = CryptoSuiteId::all();
         let identity =
             LocalIdentity::generate("manager-exact-001".to_string(), all_suites).unwrap();
@@ -2866,6 +3301,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webrtc_offerer_starts_the_initial_protocol_handshake_like_apple() {
+        let identity =
+            LocalIdentity::generate("offerer-role-regression".into(), CryptoSuiteId::classic())
+                .unwrap();
+        let security = ConnectionSecurityPolicy::with_local_crypto_suite_policy(
+            HandshakePolicy {
+                require_pqc: false,
+                allow_classic_fallback: false,
+                minimum_tier: crate::p2p::CryptoTier::Classic,
+                require_secure_enclave_pop: false,
+            },
+            crate::p2p::LocalCryptoSuitePolicy::ClassicOnly,
+            ConnectionTrustPolicy::default(),
+        );
+        let mut offerer = super::build_initial_channel(
+            WebRtcRole::Offerer,
+            identity,
+            security,
+            SignatureAlgorithm::Ed25519,
+            None,
+        )
+        .unwrap();
+        assert!(
+            offerer.start_handshake().await.is_ok(),
+            "Apple offerer sends MessageA; Linux must use the same role contract"
+        );
+    }
+
+    #[tokio::test]
     async fn webrtc_initial_channel_uses_frozen_local_policy_for_message_and_kem_bundle() {
         let identity =
             LocalIdentity::generate("webrtc-local-classic".to_string(), CryptoSuiteId::all())
@@ -2881,7 +3345,7 @@ mod tests {
             ConnectionTrustPolicy::default(),
         );
         let mut channel = super::build_initial_channel(
-            WebRtcRole::Answerer,
+            WebRtcRole::Offerer,
             identity,
             security_policy,
             SignatureAlgorithm::Ed25519,
@@ -2956,12 +3420,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webrtc_offerer_responder_rejects_cross_algorithm_bootstrap() {
+    async fn webrtc_answerer_responder_rejects_cross_algorithm_bootstrap() {
         let local_identity =
             LocalIdentity::generate("webrtc-pqc-responder".to_string(), CryptoSuiteId::all())
                 .unwrap();
         let mut responder = super::build_initial_channel(
-            WebRtcRole::Offerer,
+            WebRtcRole::Answerer,
             local_identity,
             ConnectionSecurityPolicy::new(
                 HandshakePolicy::default_policy(),
@@ -3226,6 +3690,7 @@ mod tests {
             candidate: Some("candidate:1".to_string()),
             sdp_mid: None,
             sdp_m_line_index: None,
+            ..Default::default()
         };
         assert!(validated_remote_sdp_payload(Some(mixed_payload)).is_err());
     }
@@ -3320,7 +3785,9 @@ mod tests {
         .expect("answerer accepts the first offer")
         {
             RemoteSdpTransition::Apply(sdp) => sdp,
-            RemoteSdpTransition::IgnoreExactDuplicate => panic!("first SDP cannot be duplicate"),
+            RemoteSdpTransition::IgnoreExactDuplicate | RemoteSdpTransition::Candidates(_) => {
+                panic!("first SDP must be applied")
+            }
         };
         assert!(matches!(
             validated_remote_sdp_transition(
@@ -3370,6 +3837,91 @@ mod tests {
             ),
             Ok(RemoteSdpTransition::Apply(_))
         ));
+    }
+
+    #[test]
+    fn gathered_sdp_candidates_do_not_restart_an_accepted_description() {
+        let initial = minimal_sdp();
+        let accepted =
+            validated_remote_sdp_payload(Some(WebRtcSignalingPayload::sdp(initial.clone())))
+                .unwrap();
+        let gathered = format!(
+            "{initial}a=candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host\na=end-of-candidates\n"
+        );
+        assert!(
+            validated_remote_sdp_transition(
+                WebRtcRole::Offerer,
+                WebRtcSignalingType::Answer,
+                Some(WebRtcSignalingPayload::sdp(gathered)),
+                Some(&accepted),
+            )
+            .is_ok(),
+            "the same answer enriched with gathered ICE candidates must remain usable"
+        );
+    }
+
+    #[test]
+    fn gathered_sdp_cannot_change_identity_generation_or_media() {
+        let initial = minimal_sdp();
+        let accepted =
+            validated_remote_sdp_payload(Some(WebRtcSignalingPayload::sdp(initial.clone())))
+                .unwrap();
+        for (old, new) in [
+            ("o=-", "o=new-origin"),
+            ("ice-ufrag:u", "ice-ufrag:v"),
+            ("ice-pwd:p", "ice-pwd:q"),
+            ("AA:AA", "BB:BB"),
+            ("a=mid:0", "a=mid:1"),
+            ("webrtc-datachannel", "different-protocol"),
+        ] {
+            let changed = format!(
+                "{}a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\n",
+                initial.replace(old, new)
+            );
+            assert!(
+                validated_remote_sdp_transition(
+                    WebRtcRole::Offerer,
+                    WebRtcSignalingType::Answer,
+                    Some(WebRtcSignalingPayload::sdp(changed)),
+                    Some(&accepted)
+                )
+                .is_err(),
+                "accepted changed {old}"
+            );
+        }
+    }
+
+    #[test]
+    fn gathered_sdp_shares_the_session_candidate_budget_and_deduplicates() {
+        let initial = minimal_sdp();
+        let gathered = format!(
+            "{initial}a=candidate:1 1 udp 1 192.0.2.1 5000 typ host\na=candidate:1 1 udp 1 192.0.2.1 5000 typ host\n"
+        );
+        let description =
+            validated_remote_sdp_payload(Some(WebRtcSignalingPayload::sdp(gathered))).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let additions = super::additional_sdp_candidates(&description, &seen).unwrap();
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].sdp_mid.as_deref(), Some("0"));
+        assert_eq!(additions[0].sdp_mline_index, 0);
+        seen.extend(additions);
+        assert!(
+            super::additional_sdp_candidates(&description, &seen)
+                .unwrap()
+                .is_empty()
+        );
+        for index in 1..super::MAX_REMOTE_ICE_CANDIDATES {
+            seen.insert(super::RemoteIceCandidateKey {
+                candidate: format!("candidate:{index} 1 udp 1 192.0.2.2 5001 typ host"),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: 0,
+            });
+        }
+        let extra = validated_remote_sdp_payload(Some(WebRtcSignalingPayload::sdp(format!(
+            "{initial}a=candidate:new 1 udp 1 192.0.2.3 5002 typ host\n"
+        ))))
+        .unwrap();
+        assert!(super::additional_sdp_candidates(&extra, &seen).is_err());
     }
 
     #[test]
@@ -3449,11 +4001,11 @@ mod tests {
     fn outbound_queue_rejects_empty_and_oversized_payloads() {
         let (queue, _receiver) = outbound_queue(2, 16, 8);
         assert_eq!(
-            queue.try_send(Vec::new()),
+            queue.try_send(Vec::new(), AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::Empty)
         );
         assert_eq!(
-            queue.try_send(vec![0; 9]),
+            queue.try_send(vec![0; 9], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::Oversize {
                 actual: 9,
                 maximum: 8,
@@ -3464,14 +4016,16 @@ mod tests {
     #[test]
     fn outbound_queue_distinguishes_full_and_closed() {
         let (queue, receiver) = outbound_queue(1, 16, 8);
-        queue.try_send(vec![1]).unwrap();
+        queue
+            .try_send(vec![1], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![2]),
+            queue.try_send(vec![2], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::QueueFull)
         );
         drop(receiver);
         assert_eq!(
-            queue.try_send(vec![3]),
+            queue.try_send(vec![3], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::QueueClosed)
         );
     }
@@ -3479,16 +4033,18 @@ mod tests {
     #[test]
     fn outbound_queue_distinguishes_exhausted_and_closed_byte_budget() {
         let (queue, _receiver) = outbound_queue(2, 3, 3);
-        queue.try_send(vec![1, 2]).unwrap();
+        queue
+            .try_send(vec![1, 2], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![3, 4]),
+            queue.try_send(vec![3, 4], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetExhausted)
         );
 
         let (closed_queue, _receiver) = outbound_queue(1, 3, 3);
         closed_queue.retained_byte_budget.close();
         assert_eq!(
-            closed_queue.try_send(vec![1]),
+            closed_queue.try_send(vec![1], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetClosed)
         );
     }
@@ -3496,12 +4052,16 @@ mod tests {
     #[tokio::test]
     async fn outbound_byte_budget_is_released_with_dequeued_payload() {
         let (queue, mut receiver) = outbound_queue(2, 2, 2);
-        queue.try_send(vec![1, 2]).unwrap();
+        queue
+            .try_send(vec![1, 2], AppSecurePacketType::AppControl)
+            .unwrap();
         assert_eq!(
-            queue.try_send(vec![3]),
+            queue.try_send(vec![3], AppSecurePacketType::AppControl),
             Err(OutboundAppQueueError::RetainedByteBudgetExhausted)
         );
         drop(receiver.recv().await.unwrap());
-        queue.try_send(vec![3]).unwrap();
+        queue
+            .try_send(vec![3], AppSecurePacketType::AppControl)
+            .unwrap();
     }
 }

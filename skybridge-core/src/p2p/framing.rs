@@ -97,6 +97,11 @@ impl FrameDecoder {
         Ok(frames)
     }
 
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
     /// Clear any buffered partial data (e.g., on transport reset).
     pub fn clear(&mut self) {
         self.buf.clear();

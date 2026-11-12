@@ -10,20 +10,25 @@ use std::{
 /// The application owns image loading; a retired account can never publish its image.
 pub(crate) struct Controller {
     runtime: Arc<tokio::runtime::Runtime>,
-    picture: glib::WeakRef<gtk4::Picture>,
-    monogram: glib::WeakRef<gtk4::Label>,
+    pictures: Vec<(glib::WeakRef<gtk4::Picture>, glib::WeakRef<gtk4::Label>)>,
     generation: Cell<u64>,
     key: RefCell<Option<(String, Option<String>)>>,
     task: RefCell<Option<tokio::task::AbortHandle>>,
 }
 
 impl Controller {
-    pub(crate) fn new(page: &SettingsPage, runtime: Arc<tokio::runtime::Runtime>) -> Rc<Self> {
+    pub(crate) fn new(
+        page: &SettingsPage,
+        runtime: Arc<tokio::runtime::Runtime>,
+        sidebar: (&gtk4::Picture, &gtk4::Label),
+    ) -> Rc<Self> {
         let (picture, monogram) = page.avatar_widgets();
         Rc::new(Self {
             runtime,
-            picture: picture.downgrade(),
-            monogram: monogram.downgrade(),
+            pictures: vec![
+                (picture.downgrade(), monogram.downgrade()),
+                (sidebar.0.downgrade(), sidebar.1.downgrade()),
+            ],
             generation: Cell::new(0),
             key: RefCell::new(None),
             task: RefCell::new(None),
@@ -32,6 +37,22 @@ impl Controller {
 
     pub(crate) fn update(self: &Rc<Self>, session: Option<&AuthSession>) {
         let key = session.map(|s| (s.user.user_id.clone(), s.user.avatar_url.clone()));
+        let initial = session
+            .and_then(|session| {
+                session
+                    .user
+                    .display_name
+                    .as_deref()
+                    .or(session.user.email.as_deref())
+            })
+            .and_then(|name| name.chars().next())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "U".into());
+        for (_, monogram) in &self.pictures {
+            if let Some(monogram) = monogram.upgrade() {
+                monogram.set_text(&initial);
+            }
+        }
         if *self.key.borrow() == key {
             return;
         }
@@ -40,13 +61,16 @@ impl Controller {
         if let Some(task) = self.task.borrow_mut().take() {
             task.abort();
         }
-        if let Some(picture) = self.picture.upgrade() {
-            picture.set_visible(false);
-            picture.set_paintable(gtk4::gdk::Paintable::NONE);
-        }
-        if let Some(monogram) = self.monogram.upgrade() {
-            monogram.set_visible(true);
-            monogram.set_tooltip_text(None);
+        for (picture, monogram) in &self.pictures {
+            if let Some(picture) = picture.upgrade() {
+                picture.set_visible(false);
+                picture.set_paintable(gtk4::gdk::Paintable::NONE);
+            }
+            if let Some(monogram) = monogram.upgrade() {
+                monogram.set_text(&initial);
+                monogram.set_visible(true);
+                monogram.set_tooltip_text(None);
+            }
         }
         let Some((_, Some(url))) = key else {
             return;
@@ -84,22 +108,26 @@ impl Controller {
             };
             match texture {
                 Ok(texture) => {
-                    if let Some(picture) = this.picture.upgrade() {
-                        picture.set_paintable(Some(&texture));
-                        picture.set_visible(true);
-                    }
-                    if let Some(monogram) = this.monogram.upgrade() {
-                        monogram.set_visible(false);
+                    for (picture, monogram) in &this.pictures {
+                        if let Some(picture) = picture.upgrade() {
+                            picture.set_paintable(Some(&texture));
+                            picture.set_visible(true);
+                        }
+                        if let Some(monogram) = monogram.upgrade() {
+                            monogram.set_visible(false);
+                        }
                     }
                 }
                 Err(class) => {
                     tracing::warn!(error_class = class, "Profile image unavailable");
-                    if let Some(monogram) = this.monogram.upgrade() {
-                        monogram.set_tooltip_text(Some(skybridge_ui::utils::localized_text(
-                            "头像加载失败",
-                            "Profile image failed to load",
-                            "プロフィール画像を読み込めませんでした",
-                        )));
+                    for (_, monogram) in &this.pictures {
+                        if let Some(monogram) = monogram.upgrade() {
+                            monogram.set_tooltip_text(Some(skybridge_ui::utils::localized_text(
+                                "头像加载失败",
+                                "Profile image failed to load",
+                                "プロフィール画像を読み込めませんでした",
+                            )));
+                        }
                     }
                 }
             }

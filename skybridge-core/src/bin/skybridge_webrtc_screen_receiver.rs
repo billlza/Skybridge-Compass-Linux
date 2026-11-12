@@ -24,11 +24,10 @@ use skybridge_core::remote::{
     supported_remote_video_formats,
 };
 use skybridge_core::webrtc::{
-    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, RemoteMessageTypeWire,
-    RemoteMessageWire, ScreenDataWire, SignalingControlClient, SignalingUserAuthContext,
-    SignalingVersionInfo, WebRtcCrossNetworkHandle, WebRtcCrossNetworkManager,
-    WebRtcSignalingClientConfig, WebRtcStartParams, preferred_turn_uri_for_webrtc_rs,
-    should_initiate_pqc_rekey, signaling_websocket_url,
+    CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, ScreenDataWire, SignalingControlClient,
+    SignalingUserAuthContext, SignalingVersionInfo, WebRtcCrossNetworkHandle,
+    WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
+    preferred_turn_uri_for_webrtc_rs, should_initiate_pqc_rekey, signaling_websocket_url,
 };
 use tokio::time::{Instant, interval};
 use tracing::info;
@@ -263,6 +262,8 @@ async fn main() -> Result<()> {
             }
             _ = heartbeat.tick() => {
                 let hb = AppMessage::Heartbeat(HeartbeatPayload {
+                    account_display_name: None,
+                    nebula_id: None,
                     sent_at: SwiftDateSeconds::now(),
                     device_id: Some(identity.device_id().to_string()),
                     device_name: Some(config.device_name.clone()),
@@ -375,13 +376,17 @@ async fn main() -> Result<()> {
                     CrossNetworkEvent::Failed { error, .. } => {
                         bail!("webrtc failed: {error}");
                     }
-                    CrossNetworkEvent::AppPayload { data, .. } => {
+                    CrossNetworkEvent::AppPayload { data, packet_type, .. } => {
+                        let decoded = skybridge_core::webrtc::decode_application_payload(packet_type, &data)?;
                         app_payloads_seen += 1;
                         if app_payloads_seen <= 5 {
                             reporter.append(format!("app-payload bytes={}", data.len()))?;
                         }
-                        if let Ok(app_msg) = serde_json::from_slice::<AppMessage>(&data) {
+                        if let skybridge_core::webrtc::DecodedApplicationPayload::Control(app_msg) = decoded {
                             match app_msg {
+                                AppMessage::AuthenticatedRouteBinding(payload) => {
+                                    handle.validate_authenticated_route_binding(&payload).await?;
+                                }
                                 AppMessage::PairingIdentityExchange(payload) => {
                                     require_pairing_matches_authenticated_peer(
                                         handle.as_ref(),
@@ -430,24 +435,15 @@ async fn main() -> Result<()> {
                             continue;
                         }
 
-                        let msg: RemoteMessageWire = serde_json::from_slice(&data)
-                            .context("malformed authenticated remote payload")?;
-
+                        let screen = match decoded {
+                            skybridge_core::webrtc::DecodedApplicationPayload::Screen(screen) => screen,
+                            skybridge_core::webrtc::DecodedApplicationPayload::Remote(_) => continue,
+                            _ => bail!("screen receiver received a different authenticated subsystem"),
+                        };
                         remote_messages_seen += 1;
                         if remote_messages_seen <= 10 {
-                            reporter.append(format!(
-                                "remote-message type={:?} bytes={}",
-                                msg.msg_type,
-                                data.len()
-                            ))?;
+                            reporter.append(format!("screen-message bytes={}", data.len()))?;
                         }
-
-                        if msg.msg_type != RemoteMessageTypeWire::ScreenData {
-                            continue;
-                        }
-
-                        let screen: ScreenDataWire = serde_json::from_slice(&msg.payload)
-                            .context("malformed authenticated screenData")?;
 
                         let format = normalized_format(&screen);
                         if format != last_format {
@@ -778,6 +774,9 @@ async fn build_pairing_identity_exchange(
     remote_video_formats: &[String],
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        account_display_name: None,
+        nebula_id: None,
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys: handle.advertised_pqc_kem_public_keys().await,
         device_name: Some(device_name.to_string()),

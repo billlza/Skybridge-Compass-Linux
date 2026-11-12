@@ -1,0 +1,534 @@
+use super::*;
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use sha2::{Digest, Sha256};
+use skybridge_core::webrtc::MAX_CLIPBOARD_BYTES;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+type ClipboardOwner = Rc<RefCell<Option<(Arc<Entry>, u64)>>>;
+fn digest(payload: &RemoteClipboardWire) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(payload.canonical_mime().as_bytes());
+    hash.update([0]);
+    hash.update(&payload.data);
+    hash.finalize().into()
+}
+fn validate_image(payload: &RemoteClipboardWire) -> Result<(), String> {
+    if payload.mime_type.starts_with("text/") {
+        return Ok(());
+    }
+    let format = match payload.mime_type.as_str() {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/tiff" => image::ImageFormat::Tiff,
+        _ => return Err("unsupported clipboard image".into()),
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&payload.data), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|_| "clipboard image is invalid or exceeds its decoded memory budget")?;
+    Ok(())
+}
+
+pub(super) async fn run_clipboard_bridge(
+    registry: Arc<Registry>,
+    mut requests: mpsc::Receiver<ClipboardWrite>,
+) {
+    let Some(display) = gdk::Display::default() else {
+        while let Some(request) = requests.recv().await {
+            let _ = request
+                .reply
+                .send(Err("desktop clipboard is unavailable".into()));
+        }
+        return;
+    };
+    let clipboard = display.clipboard();
+    let owner: ClipboardOwner = Rc::new(RefCell::new(None));
+    let last_digest = Rc::new(RefCell::new(None));
+    let serial = Rc::new(Cell::new(0_u64));
+    let signal = clipboard.connect_changed({
+        let owner = owner.clone();
+        let last_digest = last_digest.clone();
+        let serial = serial.clone();
+        move |clipboard| {
+            let Some((entry, generation)) = owner.borrow().clone() else {
+                return;
+            };
+            if !entry.clipboard_owner(generation) {
+                return;
+            }
+            let next = serial.get().wrapping_add(1);
+            serial.set(next);
+            let clipboard = clipboard.clone();
+            let serial = serial.clone();
+            let last_digest = last_digest.clone();
+            glib::MainContext::default().spawn_local(async move {
+                glib::timeout_future(Duration::from_millis(100)).await;
+                if serial.get() != next || !entry.clipboard_owner(generation) {
+                    return;
+                }
+                let formats = clipboard.formats();
+                let supported = [
+                    "text/plain;charset=utf-8",
+                    "text/plain",
+                    "text/uri-list",
+                    "image/png",
+                    "image/jpeg",
+                    "image/tiff",
+                ];
+                let accepted: Vec<&str> = supported
+                    .into_iter()
+                    .filter(|mime| formats.contain_mime_type(mime))
+                    .collect();
+                if accepted.is_empty() {
+                    return;
+                } // A clipboard without an implemented format is not a transport failure.
+                let read = async {
+                    let (stream, mime) = clipboard
+                        .read_future(&accepted, glib::Priority::DEFAULT)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let content = async {
+                        let mut data = Vec::new();
+                        loop {
+                            let next = stream
+                                .read_bytes_future(
+                                    (MAX_CLIPBOARD_BYTES + 1 - data.len()).min(64 * 1024),
+                                    glib::Priority::DEFAULT,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if next.is_empty() {
+                                break;
+                            }
+                            data.extend_from_slice(&next);
+                            if data.len() > MAX_CLIPBOARD_BYTES {
+                                return Err("剪贴板内容超过 8 MB".to_string());
+                            }
+                        }
+                        let payload = RemoteClipboardWire {
+                            mime_type: mime.to_string(),
+                            data,
+                            sent_at: now()?,
+                        };
+                        payload.validate().map_err(str::to_string)?;
+                        validate_image(&payload)?;
+                        Ok::<_, String>(payload)
+                    }
+                    .await;
+                    let cleanup = stream
+                        .close_future(glib::Priority::DEFAULT)
+                        .await
+                        .map_err(|e| e.to_string());
+                    match (content, cleanup) {
+                        (Ok(payload), Ok(())) => Ok(payload),
+                        (Err(reason), Ok(())) | (Ok(_), Err(reason)) => Err(reason),
+                        (Err(reason), Err(cleanup)) => {
+                            Err(format!("{reason}; clipboard cleanup failed: {cleanup}"))
+                        }
+                    }
+                };
+                let result = glib::future_with_timeout(Duration::from_secs(3), read).await;
+                if serial.get() != next || !entry.clipboard_owner(generation) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(payload)) => {
+                        let hash = digest(&payload);
+                        if last_digest.borrow().as_ref() == Some(&hash) {
+                            return;
+                        }
+                        match entry.send(Command::Clipboard(payload)) {
+                            Ok(()) => *last_digest.borrow_mut() = Some(hash),
+                            Err(reason) => entry.snapshot.lock().status = reason,
+                        }
+                    }
+                    Ok(Err(reason)) => {
+                        entry.snapshot.lock().status = format!("剪贴板读取失败：{reason}")
+                    }
+                    Err(_) => entry.snapshot.lock().status = "剪贴板读取超时".into(),
+                }
+            });
+        }
+    });
+    let mut tick = glib::interval_stream(Duration::from_millis(100)).fuse();
+    use futures::StreamExt;
+    loop {
+        if registry.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let request = futures::select_biased! {
+            request = futures::FutureExt::fuse(requests.recv()) => match request { Some(request) => Some(request), None => break },
+            _ = tick.next() => None,
+        };
+        let active: Vec<_> = registry
+            .entries
+            .lock()
+            .values()
+            .filter_map(|entry| {
+                let snapshot = entry.snapshot.lock().clone();
+                entry
+                    .clipboard_owner(snapshot.generation)
+                    .then(|| (entry.clone(), snapshot.generation))
+            })
+            .collect();
+        // One pasteboard has one owner; never fan its contents out to multiple peers.
+        let next_owner = if active.len() == 1 {
+            active.into_iter().next()
+        } else {
+            None
+        };
+        let changed = owner.borrow().as_ref().map(|(e, g)| (e.token, *g))
+            != next_owner.as_ref().map(|(e, g)| (e.token, *g));
+        if changed {
+            *owner.borrow_mut() = next_owner;
+            *last_digest.borrow_mut() = None;
+            serial.set(serial.get().wrapping_add(1));
+        }
+        let Some(request) = request else {
+            continue;
+        };
+        let exact_owner = owner.borrow().as_ref().is_some_and(|(entry, generation)| {
+            entry.token == request.entry.token && *generation == request.generation
+        });
+        let result = (|| {
+            if request.reply.is_closed()
+                || !exact_owner
+                || !request.entry.clipboard_owner(request.generation)
+            {
+                return Err("clipboard owner was revoked or is ambiguous".to_string());
+            }
+            request.payload.validate().map_err(str::to_string)?;
+            validate_image(&request.payload)?;
+            let content = gdk::ContentProvider::for_bytes(
+                request.payload.canonical_mime(),
+                &glib::Bytes::from_owned(request.payload.data.clone()),
+            );
+            // Main-context check and application are synchronous. A replacement
+            // stream cannot apply a stale asynchronous clipboard read afterwards.
+            *last_digest.borrow_mut() = Some(digest(&request.payload));
+            clipboard
+                .set_content(Some(&content))
+                .map_err(|e| e.to_string())
+        })();
+        let _ = request.reply.send(result);
+    }
+    clipboard.disconnect(signal);
+}
+
+pub(crate) fn install_ui(
+    registry: Arc<Registry>,
+    app: &libadwaita::Application,
+    page: &skybridge_ui::RemotePage,
+) {
+    app.connect_shutdown({
+        let registry = registry.clone();
+        move |_| registry.stopped.store(true, Ordering::Release)
+    });
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let choices = gtk::StringList::new(&[]);
+    let dropdown = gtk::DropDown::new(Some(choices.clone()), None::<gtk::Expression>);
+    dropdown.set_hexpand(true);
+    row.append(&dropdown);
+    let start = gtk::Button::with_label("查看屏幕");
+    let stop = gtk::Button::with_label("停止");
+    row.append(&start);
+    row.append(&stop);
+    page.session_controls.append(&row);
+    let clipboard = gtk::CheckButton::with_label("同步此会话的剪贴板（文字与图片）");
+    let audio = gtk::CheckButton::with_label("播放对端系统声音");
+    page.session_controls.append(&clipboard);
+    page.session_controls.append(&audio);
+    let status = gtk::Label::new(Some("连接并核验设备后，可在此请求远程屏幕"));
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+    page.session_controls.append(&status);
+    page.session_controls.set_visible(true);
+    let status_action =
+        gio::SimpleAction::new_stateful("remote-session-status", None, &"idle".to_variant());
+    status_action.set_enabled(false);
+    app.add_action(&status_action);
+    let selected = {
+        let registry = registry.clone();
+        let dropdown = dropdown.clone();
+        move || {
+            dropdown
+                .selected_item()
+                .and_downcast::<gtk::StringObject>()
+                .and_then(|item| registry.get(&item.string()))
+        }
+    };
+    let start_action = gio::SimpleAction::new("request-screen", Some(glib::VariantTy::STRING));
+    start_action.connect_activate({
+        let registry = registry.clone();
+        let clipboard = clipboard.clone();
+        let audio = audio.clone();
+        let status = status.clone();
+        move |_, parameter| {
+            let result = parameter
+                .and_then(|value| value.str())
+                .and_then(|id| registry.get(id))
+                .ok_or("所选会话已结束".to_string())
+                .and_then(|entry| {
+                    entry.send(Command::Start {
+                        clipboard: clipboard.is_active(),
+                        audio: audio.is_active(),
+                    })
+                });
+            if let Err(error) = result {
+                status.set_text(&error);
+            }
+        }
+    });
+    app.add_action(&start_action);
+    start.connect_clicked({
+        let selected = selected.clone();
+        let action = start_action.clone();
+        move |_| {
+            if let Some(entry) = selected() {
+                action.activate(Some(&entry.session.to_variant()));
+            }
+        }
+    });
+    stop.connect_clicked({
+        let selected = selected.clone();
+        let status = status.clone();
+        move |_| {
+            if let Some(entry) = selected()
+                && let Err(error) = entry.send(Command::Stop)
+            {
+                status.set_text(&error);
+            }
+        }
+    });
+    glib::timeout_add_local(Duration::from_millis(250), move || {
+        if registry.stopped.load(Ordering::Acquire) {
+            return glib::ControlFlow::Break;
+        }
+        let current: Vec<String> = (0..choices.n_items())
+            .filter_map(|i| choices.string(i).map(|s| s.to_string()))
+            .collect();
+        let targets = registry.targets();
+        if current != targets {
+            let old = selected().map(|entry| entry.session.clone());
+            choices.splice(
+                0,
+                choices.n_items(),
+                &targets.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            if let Some(index) = old.and_then(|id| targets.iter().position(|target| target == &id))
+            {
+                dropdown.set_selected(index as u32);
+            }
+        }
+        let entry = selected();
+        start.set_sensitive(entry.is_some());
+        stop.set_sensitive(entry.is_some());
+        if let Some(entry) = entry {
+            let snapshot = entry.snapshot.lock().clone();
+            status.set_text(&snapshot.status);
+            status_action.set_state(
+                &(if snapshot.viewing {
+                    "viewing"
+                } else {
+                    "connected"
+                })
+                .to_variant(),
+            );
+        } else {
+            status_action.set_state(&"idle".to_variant());
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+pub(crate) fn install_input(
+    picture: &gtk::Picture,
+    registry: Arc<Registry>,
+    source: Rc<dyn Fn() -> Option<String>>,
+) {
+    picture.set_focusable(true);
+    picture.set_tooltip_text(Some("点击画面控制远端；Ctrl+Alt+Esc 停止控制"));
+    let target: Rc<dyn Fn() -> Option<Arc<Entry>>> =
+        Rc::new(move || source().and_then(|id| registry.get(&id)));
+    let key = gtk::EventControllerKey::new();
+    key.connect_key_pressed({
+        let target = target.clone();
+        move |_, key, hardware, modifiers| {
+            let Some(entry) = target().filter(|entry| entry.snapshot.lock().keyboard) else {
+                return glib::Propagation::Proceed;
+            };
+            let command = if key == gdk::Key::Escape
+                && modifiers.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+            {
+                Command::Stop
+            } else {
+                Command::Key {
+                    hardware,
+                    down: true,
+                }
+            };
+            if let Err(error) = entry.send(command) {
+                entry.snapshot.lock().status = error;
+            }
+            glib::Propagation::Stop
+        }
+    });
+    key.connect_key_released({
+        let target = target.clone();
+        move |_, _, hardware, _| {
+            if let Some(entry) = target().filter(|entry| entry.snapshot.lock().keyboard)
+                && let Err(error) = entry.send(Command::Key {
+                    hardware,
+                    down: false,
+                })
+            {
+                entry.snapshot.lock().status = error;
+            }
+        }
+    });
+    picture.add_controller(key);
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave({
+        let target = target.clone();
+        move |_| {
+            release(&target);
+        }
+    });
+    picture.add_controller(focus);
+    picture.connect_unmap({
+        let target = target.clone();
+        move |_| {
+            release(&target);
+        }
+    });
+    let motion = gtk::EventControllerMotion::new();
+    let position = Rc::new(Cell::new((0.5, 0.5)));
+    motion.connect_motion({
+        let picture = picture.downgrade();
+        let target = target.clone();
+        let position = position.clone();
+        let last = Cell::new(std::time::Instant::now());
+        move |_, x, y| {
+            let Some(picture) = picture.upgrade().filter(|picture| picture.has_focus()) else {
+                return;
+            };
+            let Some(point) = normalized_point(&picture, x, y) else {
+                return;
+            };
+            position.set(point);
+            if last.get().elapsed() < Duration::from_millis(16) {
+                return;
+            }
+            last.set(std::time::Instant::now());
+            pointer(&target, MouseEventTypeWire::MouseMoved, point);
+        }
+    });
+    picture.add_controller(motion);
+    let click = gtk::GestureClick::new();
+    click.set_button(0);
+    click.connect_pressed({
+        let picture = picture.downgrade();
+        let target = target.clone();
+        let position = position.clone();
+        move |gesture, _, x, y| {
+            let Some(picture) = picture.upgrade() else {
+                return;
+            };
+            let Some(point) = normalized_point(&picture, x, y) else {
+                return;
+            };
+            picture.grab_focus();
+            position.set(point);
+            match gesture.current_button() {
+                1 => pointer(&target, MouseEventTypeWire::LeftMouseDown, point),
+                3 => pointer(&target, MouseEventTypeWire::RightMouseDown, point),
+                _ => {}
+            }
+        }
+    });
+    click.connect_released({
+        let target = target.clone();
+        let position = position.clone();
+        move |gesture, _, _, _| match gesture.current_button() {
+            1 => pointer(&target, MouseEventTypeWire::LeftMouseUp, position.get()),
+            3 => pointer(&target, MouseEventTypeWire::RightMouseUp, position.get()),
+            _ => {}
+        }
+    });
+    picture.add_controller(click);
+    let scroll = gtk::EventControllerScroll::new(
+        gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+    );
+    scroll.connect_scroll(move |_, _, dy| {
+        if !target().is_some_and(|entry| entry.snapshot.lock().keyboard) {
+            return glib::Propagation::Proceed;
+        }
+        if dy != 0.0 {
+            pointer(
+                &target,
+                if dy < 0.0 {
+                    MouseEventTypeWire::ScrollUp
+                } else {
+                    MouseEventTypeWire::ScrollDown
+                },
+                position.get(),
+            );
+        }
+        glib::Propagation::Stop
+    });
+    picture.add_controller(scroll);
+}
+fn release(target: &Rc<dyn Fn() -> Option<Arc<Entry>>>) {
+    if let Some(entry) = target()
+        && let Err(error) = entry.send(Command::ReleaseInput)
+    {
+        entry.snapshot.lock().status = error;
+    }
+}
+fn pointer(
+    target: &Rc<dyn Fn() -> Option<Arc<Entry>>>,
+    kind: MouseEventTypeWire,
+    point: (f64, f64),
+) {
+    if let Some(entry) = target().filter(|entry| entry.snapshot.lock().keyboard) {
+        let result = now().and_then(|timestamp| {
+            entry.send(Command::Mouse(MouseEventWire {
+                event_type: kind,
+                x: point.0,
+                y: point.1,
+                timestamp,
+            }))
+        });
+        if let Err(error) = result {
+            entry.snapshot.lock().status = error;
+        }
+    }
+}
+fn normalized_point(picture: &gtk::Picture, x: f64, y: f64) -> Option<(f64, f64)> {
+    let paint = picture.paintable()?;
+    let (width, height) = (
+        f64::from(paint.intrinsic_width()),
+        f64::from(paint.intrinsic_height()),
+    );
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let scale = (f64::from(picture.width()) / width).min(f64::from(picture.height()) / height);
+    if scale <= 0.0 {
+        return None;
+    }
+    let (draw_width, draw_height) = (width * scale, height * scale);
+    let point = (
+        (x - (f64::from(picture.width()) - draw_width) / 2.0) / draw_width,
+        (y - (f64::from(picture.height()) - draw_height) / 2.0) / draw_height,
+    );
+    ((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)).then_some(point)
+}

@@ -494,6 +494,22 @@ impl LocalIdentity {
             .map(|kp| kp.public_key.as_slice())
     }
 
+    /// Advertise only locally owned protocol authorities, never private keys or
+    /// the separate Secure Enclave proof-of-possession identity.
+    pub fn advertised_protocol_identity_keys(&self) -> Vec<super::ProtocolIdentityPublicKeyInfo> {
+        [SignatureAlgorithm::MlDsa65, SignatureAlgorithm::Ed25519]
+            .into_iter()
+            .filter_map(|algorithm| {
+                self.signing_public_key(algorithm).map(|public_key| {
+                    super::ProtocolIdentityPublicKeyInfo {
+                        protocol_signing_algorithm: algorithm.protocol_name().to_owned(),
+                        public_key: public_key.to_vec(),
+                    }
+                })
+            })
+            .collect()
+    }
+
     /// Preferred signing algorithm for discovery and handshake
     pub fn primary_signing_algorithm(&self) -> SignatureAlgorithm {
         if self.supported_suites.iter().any(|suite| suite.is_pqc()) {
@@ -675,6 +691,8 @@ pub struct HandshakeDriver {
     /// to mirror a peer's current-path suite exactly instead of advertising a
     /// broader local preference set.
     explicit_offered_suites: Option<Vec<CryptoSuiteId>>,
+    /// Immutable session restriction, including responder suite selection.
+    session_suite_allowlist: Option<Vec<CryptoSuiteId>>,
     /// Peer KEM public keys (for PQC encapsulation)
     peer_kem_public_keys: HashMap<CryptoSuiteId, Vec<u8>>,
     /// Stored PQC shared secrets from MessageA encapsulation
@@ -748,6 +766,7 @@ impl HandshakeDriver {
             runtime_crypto_profile,
             offered_suites: Vec::new(),
             explicit_offered_suites: None,
+            session_suite_allowlist: None,
             peer_kem_public_keys: HashMap::new(),
             pqc_shared_secrets: HashMap::new(),
             classic_ephemeral_keypair: None,
@@ -843,6 +862,7 @@ impl HandshakeDriver {
             runtime_crypto_profile,
             offered_suites: Vec::new(),
             explicit_offered_suites: None,
+            session_suite_allowlist: None,
             peer_kem_public_keys: HashMap::new(),
             pqc_shared_secrets: HashMap::new(),
             classic_ephemeral_keypair: None,
@@ -888,6 +908,26 @@ impl HandshakeDriver {
         } else {
             Some(suites)
         };
+    }
+
+    #[cfg(any(feature = "webrtc", test))]
+    pub(crate) fn constrain_session_suites(
+        &mut self,
+        suites: Vec<CryptoSuiteId>,
+    ) -> Result<(), P2PError> {
+        if self.session_suite_allowlist.is_some()
+            || !matches!(self.state, HandshakeState::Idle)
+            || suites.is_empty()
+            || suites
+                .iter()
+                .any(|suite| !self.locally_allows_suite(*suite))
+        {
+            return Err(P2PError::Protocol(
+                "session suites must be permitted and frozen before the handshake".into(),
+            ));
+        }
+        self.session_suite_allowlist = Some(suites);
+        Ok(())
     }
 
     /// Set peer KEM public keys (must be called before start for PQC attempt)
@@ -1083,6 +1123,10 @@ impl HandshakeDriver {
             && Self::runtime_allows_suite(self.runtime_crypto_profile, suite)
             && self.local_crypto_suite_policy.allows_suite(suite)
             && self.policy.allows_suite(suite)
+            && self
+                .session_suite_allowlist
+                .as_ref()
+                .is_none_or(|suites| suites.contains(&suite))
     }
 
     pub(crate) fn ordered_locally_allowed_suites(&self) -> Vec<CryptoSuiteId> {
@@ -3013,7 +3057,10 @@ impl HandshakeDriver {
             });
         }
 
-        info!("Handshake completed successfully");
+        info!(
+            suite_wire_id = session_keys.suite_id.wire_id(),
+            "Peer Finished verified"
+        );
 
         // If we're the responder, send our Finished message
         let response = if self.role == HandshakeRole::Responder {
@@ -3036,6 +3083,37 @@ impl HandshakeDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_protocol_keys_are_the_same_public_authorities_used_by_handshakes() {
+        let identity = LocalIdentity::generate(
+            "pairing-key-device".into(),
+            &[
+                CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
+                CryptoSuiteId::X25519Aes256GcmEd25519,
+            ],
+        )
+        .unwrap();
+        let keys = identity.advertised_protocol_identity_keys();
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            let algorithm =
+                SignatureAlgorithm::from_protocol_name(&key.protocol_signing_algorithm).unwrap();
+            assert_eq!(
+                key.public_key,
+                identity.signing_public_key(algorithm).unwrap()
+            );
+            assert_eq!(key.public_key.len(), algorithm.public_key_size());
+            let wire = serde_json::to_value(&key).unwrap();
+            assert_eq!(wire["protocolSigningAlgorithm"], algorithm.protocol_name());
+            assert_eq!(wire.as_object().unwrap().len(), 2);
+            assert_eq!(
+                serde_json::from_value::<super::super::ProtocolIdentityPublicKeyInfo>(wire)
+                    .unwrap(),
+                key
+            );
+        }
+    }
 
     #[test]
     fn secret_bearing_identity_and_session_debug_output_is_redacted() {

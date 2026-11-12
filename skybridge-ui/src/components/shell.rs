@@ -47,7 +47,16 @@ fn shell_px(variant: ShellVariant, reference: i32) -> i32 {
 
 /// Returns the shell layout metrics for the current scale factor.
 pub fn shell_layout_metrics(variant: ShellVariant) -> ShellLayoutMetrics {
-    let reference = REFERENCE_SHELL_LAYOUT;
+    let reference = match variant {
+        ShellVariant::Runtime => ShellLayoutMetrics {
+            outer_frame_margin: 0,
+            content_inset: 0,
+            sidebar_width: 280,
+            topbar_height: 64,
+            ..REFERENCE_SHELL_LAYOUT
+        },
+        ShellVariant::Capture => REFERENCE_SHELL_LAYOUT,
+    };
     ShellLayoutMetrics {
         outer_frame_margin: shell_px(variant, reference.outer_frame_margin),
         content_inset: shell_px(variant, reference.content_inset),
@@ -133,6 +142,8 @@ pub struct SidebarModel<'a> {
 }
 
 pub struct SidebarParts {
+    pub avatar_picture: gtk::Picture,
+    pub avatar_monogram: gtk::Label,
     pub widget: gtk::Box,
     pub user_name: gtk::Label,
     pub user_id: gtk::Label,
@@ -231,7 +242,7 @@ pub fn build_shell_header_with_variant(
     }
 
     let title_label = gtk::Label::builder()
-        .label(title)
+        .label(utils::text(title))
         .xalign(0.0)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "page-title".to_string(),
@@ -268,7 +279,7 @@ pub fn build_shell_header_with_variant(
         ])
         .build();
     let status_label = gtk::Label::builder()
-        .label(status_text)
+        .label(utils::text(status_text))
         .max_width_chars(if matches!(variant, ShellVariant::Capture) {
             42
         } else {
@@ -283,24 +294,6 @@ pub fn build_shell_header_with_variant(
     status_capsule.append(&status_dot);
     status_capsule.append(&status_label);
     actions_box.append(&status_capsule);
-
-    let fps_chip = gtk::Label::builder()
-        .label("120 FPS")
-        .css_classes(vec![
-            match variant {
-                ShellVariant::Runtime => "status-pill".to_string(),
-                ShellVariant::Capture => "baseline-status-chip".to_string(),
-            },
-            match variant {
-                ShellVariant::Runtime => "caption".to_string(),
-                ShellVariant::Capture => "baseline-status-chip-label".to_string(),
-            },
-        ])
-        .build();
-    actions_box.append(&fps_chip);
-
-    let bell_button = build_icon_button(variant, "bell-symbolic", "Notifications");
-    actions_box.append(&bell_button);
 
     let theme_button = build_theme_button(variant);
     actions_box.append(&theme_button);
@@ -382,8 +375,8 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         } else {
             12
         })
-        .width_request(inner_width)
-        .halign(gtk::Align::Start)
+        .width_request(inner_width - 36)
+        .halign(gtk::Align::Fill)
         .hexpand(false)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "sidebar-header".to_string(),
@@ -402,13 +395,9 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
 
     match variant {
         ShellVariant::Runtime => {
-            let app_icon = utils::brand_logo_image(40);
+            let app_icon = utils::brand_logo_image(44);
             app_icon.add_css_class("sidebar-brand-icon");
-            let brand_bg = gtk::Box::builder()
-                .css_classes(vec!["liquid-glass-card".to_string()])
-                .build();
-            brand_bg.append(&app_icon);
-            header_row.append(&brand_bg);
+            header_row.append(&app_icon);
         }
         ShellVariant::Capture => {
             let badge = gtk::Box::builder()
@@ -516,8 +505,8 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
     let footer = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(metrics.footer_spacing)
-        .width_request(inner_width)
-        .halign(gtk::Align::Start)
+        .width_request(inner_width - 32)
+        .halign(gtk::Align::Fill)
         .hexpand(false)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "user-profile".to_string(),
@@ -528,7 +517,7 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         footer.add_css_class("sidebar-footer");
     }
 
-    let avatar = gtk::Box::builder()
+    let avatar = gtk::Overlay::builder()
         .width_request(metrics.footer_avatar)
         .height_request(metrics.footer_avatar)
         .css_classes(vec![match variant {
@@ -544,13 +533,31 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
             ShellVariant::Capture => "baseline-avatar-label".to_string(),
         }])
         .build();
-    avatar.append(&avatar_label);
-    footer.append(&avatar);
+    avatar.set_child(Some(&avatar_label));
+    avatar.set_overflow(gtk::Overflow::Hidden);
+    let avatar_picture = gtk::Picture::builder()
+        .width_request(metrics.footer_avatar)
+        .height_request(metrics.footer_avatar)
+        .can_shrink(true)
+        .visible(false)
+        .build();
+    avatar_picture.set_content_fit(gtk::ContentFit::Cover);
+    avatar.add_overlay(&avatar_picture);
+    let avatar_button = gtk::Button::builder()
+        .child(&avatar)
+        .has_frame(false)
+        .tooltip_text(utils::text("Account profile"))
+        .build();
+    avatar_button.add_css_class("flat");
+    avatar_button.add_css_class("sidebar-avatar-button");
+    avatar_button.set_action_name(Some("app.navigate"));
+    avatar_button.set_action_target_value(Some(&"settings".to_variant()));
+    footer.append(&avatar_button);
 
     let user_info = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
-        .width_request((model.width_request - 108).max(92))
+        .width_request((model.width_request - 168).max(80))
         .hexpand(false)
         .valign(gtk::Align::Center)
         .build();
@@ -593,6 +600,8 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
     content.append(&footer);
 
     SidebarParts {
+        avatar_picture,
+        avatar_monogram: avatar_label,
         widget,
         user_name,
         user_id,
@@ -622,7 +631,7 @@ fn build_theme_button(variant: ShellVariant) -> gtk::Button {
 
 fn build_icon_button(variant: ShellVariant, icon_name: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::builder()
-        .tooltip_text(tooltip)
+        .tooltip_text(utils::text(tooltip))
         .has_frame(false)
         .build();
     button.add_css_class("flat");
@@ -658,6 +667,7 @@ fn build_nav_item(
     let icon: gtk::Widget = match variant {
         ShellVariant::Runtime => {
             let image = utils::image_from_icon_name(item.icon_name);
+            image.set_pixel_size(24);
             image.add_css_class("nav-icon");
             image.upcast()
         }

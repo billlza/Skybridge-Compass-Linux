@@ -261,7 +261,9 @@ impl SenderCapabilityResolver {
             HardwareEncoder::Vaapi => Self {
                 encoder,
                 h264: true,
-                hevc: true,
+                // The implemented VAAPI backend opens h264_vaapi exclusively.
+                // Driver support for HEVC does not implement a HEVC sender here.
+                hevc: false,
                 av1: false,
             },
             HardwareEncoder::Software | HardwareEncoder::Auto => Self {
@@ -956,6 +958,16 @@ mod tests {
         if HardwareEncoder::vaapi_real_enabled() {
             let probe = SenderCapabilityResolver::probe(HardwareEncoder::Vaapi);
             assert_eq!(probe.encoder, HardwareEncoder::Vaapi);
+            assert!(!probe.hevc);
+            assert!(probe.h264);
+            assert_eq!(
+                probe.resolve_requested_codec(VideoCodec::Auto, false),
+                VideoCodec::H264
+            );
+            assert_eq!(
+                probe.resolve_requested_codec(VideoCodec::H265, false),
+                VideoCodec::H264
+            );
             return;
         }
         let probe = SenderCapabilityResolver::probe(HardwareEncoder::Vaapi);

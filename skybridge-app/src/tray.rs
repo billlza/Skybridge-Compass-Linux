@@ -8,6 +8,14 @@ const TRAY_STARTING: u8 = 0;
 const TRAY_ONLINE: u8 = 1;
 const TRAY_OFFLINE: u8 = 2;
 const TRAY_STOPPED: u8 = 3;
+const TRAY_FAILED: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayReadiness {
+    Disabled,
+    AwaitingDesktopHost,
+    Visible,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TrayAvailability {
@@ -22,7 +30,7 @@ impl TrayAvailability {
     pub fn mark_spawned(&self) {
         let _ = self.state.compare_exchange(
             TRAY_STARTING,
-            TRAY_ONLINE,
+            TRAY_OFFLINE,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -43,6 +51,26 @@ impl TrayAvailability {
     fn mark_offline(&self) {
         self.state.store(TRAY_OFFLINE, Ordering::Release);
     }
+
+    fn mark_failed(&self) {
+        self.state.store(TRAY_FAILED, Ordering::Release);
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == TRAY_FAILED
+    }
+
+    pub fn readiness(&self) -> Result<TrayReadiness, String> {
+        match self.state.load(Ordering::Acquire) {
+            TRAY_ONLINE => Ok(TrayReadiness::Visible),
+            TRAY_STARTING | TRAY_OFFLINE => Ok(TrayReadiness::AwaitingDesktopHost),
+            TRAY_STOPPED => Ok(TrayReadiness::Disabled),
+            TRAY_FAILED => {
+                Err("system tray watcher failed; its error was reported by the owner".to_string())
+            }
+            _ => Err("system tray has an invalid lifecycle state".to_string()),
+        }
+    }
 }
 
 fn tray_icon_pixmap() -> Result<ksni::Icon, image::ImageError> {
@@ -52,7 +80,7 @@ fn tray_icon_pixmap() -> Result<ksni::Icon, image::ImageError> {
     )?;
     let (width, height) = image.dimensions();
     let mut data = image.into_rgba8().into_vec();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     Ok(ksni::Icon {
@@ -130,9 +158,22 @@ impl ksni::Tray for CompassTray {
     }
 
     fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
-        self.availability.mark_offline();
-        tracing::warn!(?reason, "system tray watcher is unavailable");
-        true
+        match reason {
+            ksni::OfflineReason::No
+            | ksni::OfflineReason::Error(ksni::Error::WontShow)
+            | ksni::OfflineReason::Error(ksni::Error::Watcher(zbus::fdo::Error::ServiceUnknown(
+                _,
+            ))) => {
+                self.availability.mark_offline();
+                tracing::info!("system tray is awaiting a desktop StatusNotifier host");
+                true
+            }
+            reason => {
+                self.availability.mark_failed();
+                tracing::error!(?reason, "system tray watcher failed");
+                false
+            }
+        }
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -184,7 +225,9 @@ impl ksni::Tray for CompassTray {
 }
 
 pub async fn spawn_tray(tray: CompassTray) -> Result<ksni::Handle<CompassTray>, ksni::Error> {
-    tray.spawn().await
+    // Keep one registered owner across shell startup/restarts. Only the
+    // watcher_online callback proves that an icon is actually available.
+    tray.assume_sni_available(true).spawn().await
 }
 
 #[cfg(test)]
@@ -203,5 +246,46 @@ mod tests {
         assert!(availability.is_online());
         availability.mark_stopped();
         assert!(!availability.is_online());
+    }
+
+    #[test]
+    fn desktop_host_absence_is_distinct_from_permission_failure() {
+        let availability = TrayAvailability::default();
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        let tray = CompassTray::new(sender, true, availability.clone()).unwrap();
+        assert!(ksni::Tray::watcher_offline(
+            &tray,
+            ksni::OfflineReason::Error(ksni::Error::Watcher(zbus::fdo::Error::ServiceUnknown(
+                "no desktop host".into()
+            )))
+        ));
+        availability.mark_spawned();
+        assert_eq!(
+            availability.readiness().unwrap(),
+            TrayReadiness::AwaitingDesktopHost
+        );
+        assert!(!availability.is_online());
+        assert!(!ksni::Tray::watcher_offline(
+            &tray,
+            ksni::OfflineReason::Error(ksni::Error::Watcher(zbus::fdo::Error::AccessDenied(
+                "registration denied".into()
+            )))
+        ));
+        availability.mark_spawned();
+        assert!(availability.has_failed());
+        assert!(availability.readiness().is_err());
+    }
+
+    #[test]
+    fn registration_alone_does_not_claim_a_visible_tray() {
+        let availability = TrayAvailability::default();
+        availability.mark_starting();
+        availability.mark_spawned();
+        assert_eq!(
+            availability.readiness().unwrap(),
+            TrayReadiness::AwaitingDesktopHost
+        );
+        availability.mark_online();
+        assert_eq!(availability.readiness().unwrap(), TrayReadiness::Visible);
     }
 }

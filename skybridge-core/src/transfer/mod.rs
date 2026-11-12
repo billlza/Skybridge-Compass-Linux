@@ -10,6 +10,8 @@ mod engine;
 mod inbound;
 mod incoming;
 mod keys;
+#[cfg(unix)]
+mod outgoing;
 mod server;
 mod types;
 mod wire;
@@ -27,6 +29,8 @@ pub use incoming::{
 };
 pub(crate) use keys::TransferKeyLease;
 pub use keys::TransferKeyStore;
+#[cfg(unix)]
+pub use outgoing::PreparedOutgoingFile;
 pub use server::{FileTransferServer, FileTransferServerConfig};
 pub use types::{
     ChunkInfo, ChunkStatus, CompressionStrategy, FileMetadata, FileTransfer, TransferConfig,

@@ -21,8 +21,8 @@ pub fn build_usb_inventory_panel_with_variant(
     let empty_state = build_empty_state(
         variant,
         "usb-symbolic",
-        "No USB devices",
-        "Attached device inventory will appear here",
+        crate::utils::text("No USB devices"),
+        crate::utils::text("USB devices attached to this Linux host appear here"),
     );
     if matches!(variant, ShellVariant::Runtime) {
         empty_state.widget.set_size_request(-1, 320);

@@ -12,9 +12,10 @@ use skybridge_core::remote::{
 };
 use skybridge_core::webrtc::ScreenDataWire;
 
-const MAXIMUM_DIMENSION: usize = 5_120;
-const MAXIMUM_PIXEL_COUNT: usize = 5_120 * 2_880;
-const MAXIMUM_ENCODED_BYTES: usize = 8 * 1_024 * 1_024;
+use skybridge_core::webrtc::{
+    MAX_SCREEN_DIMENSION as MAXIMUM_DIMENSION, MAX_SCREEN_ENCODED_BYTES as MAXIMUM_ENCODED_BYTES,
+    MAX_SCREEN_PIXELS as MAXIMUM_PIXEL_COUNT,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ValidatedDimensions {
@@ -582,7 +583,7 @@ fn decode_jpeg_to_bgra(
     let mut bgra = Vec::with_capacity(decoded_dimensions.bgra_len);
     match decoded_info.pixel_format {
         PixelFormat::RGB24 => {
-            for chunk in pixels.chunks_exact(3) {
+            for chunk in pixels.as_chunks::<3>().0 {
                 bgra.extend_from_slice(&[chunk[2], chunk[1], chunk[0], 0xFF]);
             }
         }
@@ -700,6 +701,42 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn apple_binary_frame_reaches_the_native_decoder_worker() {
+        use skybridge_core::webrtc::{
+            AppSecurePacketType, DecodedApplicationPayload, decode_application_payload,
+        };
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../skybridge-core/tests/fixtures/apple-screen-frame-wire.json"
+        ))
+        .unwrap();
+        let wire_hex = vectors["frames"][1]["hex"].as_str().unwrap();
+        let bytes: Vec<u8> = wire_hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let DecodedApplicationPayload::Screen(screen) =
+            decode_application_payload(AppSecurePacketType::RemoteDesktop, &bytes).unwrap()
+        else {
+            panic!("Apple binary video must enter the video worker");
+        };
+        let mut worker = RemoteJsonVideoWorker::new("apple-binary-video").unwrap();
+        let frame = worker
+            .decode_screen_data(screen, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((frame.width, frame.height), (3, 2));
+        assert_eq!(frame.bgra, (0_u8..24).collect::<Vec<_>>());
+        worker
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
 
     struct LocalDecoderProbe {
         sequence: Rc<Cell<u8>>,
@@ -1250,7 +1287,9 @@ mod tests {
         );
         JPEG_HEX
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let pair = std::str::from_utf8(pair).expect("ASCII hex");
                 u8::from_str_radix(pair, 16).expect("valid hex byte")

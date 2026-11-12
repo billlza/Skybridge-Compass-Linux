@@ -1,6 +1,6 @@
 #!/bin/sh
 # This checkout only publishes to its own platform repository.
 case "$2" in
-  git@github.com:billlza/Skybridge-Compass-Linux.git|ssh://git@github.com/billlza/Skybridge-Compass-Linux.git) exit 0 ;;
+  git@github.com:billlza/Skybridge-Compass-Linux.git|ssh://git@github.com/billlza/Skybridge-Compass-Linux.git|https://github.com/billlza/Skybridge-Compass-Linux.git) exit 0 ;;
   *) echo "Push rejected: use the Skybridge-Compass-Linux repository." >&2; exit 1 ;;
 esac

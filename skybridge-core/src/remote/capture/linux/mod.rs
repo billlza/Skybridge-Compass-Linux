@@ -2,6 +2,7 @@
 //!
 //! Provides X11 capture via MIT-SHM and Wayland capture via xdg-desktop-portal.
 
+mod pixel_layout;
 mod wayland;
 mod x11;
 

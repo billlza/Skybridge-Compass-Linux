@@ -43,7 +43,7 @@ SkyBridge Compass Ubuntu/
 ## Requirements
 
 - Ubuntu 24.04+ or a Linux distribution providing GTK 4.14 and libadwaita 1.5
-- Rust 1.92+
+- Rust 1.99.1 (pinned by `rust-toolchain.toml`)
 - GTK4 4.14+
 - libadwaita 1.5+
 
@@ -110,8 +110,7 @@ sudo apt install -y \
 
 curl https://sh.rustup.rs -sSf | sh -s -- -y
 source "$HOME/.cargo/env"
-rustup toolchain install 1.92.0
-rustup default 1.92.0
+rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
 
 git clone git@github.com:billlza/Skybridge-Compass-Linux.git skybridge-compass-ubuntu
 cd skybridge-compass-ubuntu

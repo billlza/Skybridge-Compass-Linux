@@ -268,8 +268,17 @@ async fn main() -> Result<()> {
                 CrossNetworkEvent::Failed { error, .. } => {
                     bail!("webrtc failed: {error}");
                 }
-                CrossNetworkEvent::AppPayload { data, .. } => {
-                    if let Ok(app_msg) = serde_json::from_slice::<AppMessage>(&data) {
+                CrossNetworkEvent::AppPayload {
+                    data, packet_type, ..
+                } => {
+                    let decoded =
+                        skybridge_core::webrtc::decode_application_payload(packet_type, &data)?;
+                    if let skybridge_core::webrtc::DecodedApplicationPayload::Control(app_msg) =
+                        decoded
+                    {
+                        if let AppMessage::AuthenticatedRouteBinding(payload) = &app_msg {
+                            handle.validate_authenticated_route_binding(payload).await?;
+                        }
                         if let AppMessage::PairingIdentityExchange(payload) = app_msg {
                             require_pairing_matches_authenticated_peer(handle.as_ref(), &payload)
                                 .await?;
@@ -289,11 +298,10 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    let msg: CrossNetworkFileTransferMessage = match serde_json::from_slice(&data) {
-                        Ok(msg) => msg,
-                        Err(err) => {
-                            bail!("invalid file payload: {err}");
-                        }
+                    let skybridge_core::webrtc::DecodedApplicationPayload::FileTransfer(msg) =
+                        decoded
+                    else {
+                        bail!("file receiver received a different authenticated subsystem");
                     };
                     if msg.version != 1 {
                         bail!("unsupported file wire version {}", msg.version);
@@ -376,7 +384,7 @@ async fn main() -> Result<()> {
                                 CrossNetworkFileTransferOp::MetadataAck,
                                 transfer_id,
                             );
-                            send_json(handle.as_ref(), &ack).await?;
+                            send_file_json(handle.as_ref(), &ack).await?;
                             info!("metadata accepted file={} size={}", file_name, file_size);
                         }
                         CrossNetworkFileTransferOp::Chunk => {
@@ -440,7 +448,7 @@ async fn main() -> Result<()> {
                                 Some(i64::try_from(state.transaction.bytes_written()).map_err(
                                     |_| anyhow!("received byte count is not representable"),
                                 )?);
-                            send_json(handle.as_ref(), &ack).await?;
+                            send_file_json(handle.as_ref(), &ack).await?;
                         }
                         CrossNetworkFileTransferOp::Complete => {
                             if msg.sender_device_id.is_some()
@@ -483,7 +491,7 @@ async fn main() -> Result<()> {
                                     .map_err(|_| anyhow!("committed size is not representable"))?,
                             );
                             ack.file_sha256 = Some(committed.sha256().to_vec());
-                            send_json(handle.as_ref(), &ack).await?;
+                            send_file_json(handle.as_ref(), &ack).await?;
                             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                             ensure_event_mailbox_healthy(&mut evt_terminal_rx)?;
                             return Ok(ReceiveSuccess {
@@ -685,6 +693,17 @@ async fn send_json<T: Serialize>(handle: &WebRtcCrossNetworkHandle, value: &T) -
     Ok(())
 }
 
+async fn send_file_json(
+    handle: &WebRtcCrossNetworkHandle,
+    value: &CrossNetworkFileTransferMessage,
+) -> Result<()> {
+    handle.send_app_payload_for(
+        serde_json::to_vec(value)?,
+        skybridge_core::webrtc::AppSecurePacketType::FileTransfer,
+    )?;
+    Ok(())
+}
+
 async fn maybe_start_outbound_pqc_rekey(
     handle: &WebRtcCrossNetworkHandle,
     identity: &LocalIdentity,
@@ -741,6 +760,9 @@ async fn build_pairing_identity_exchange(
     device_name: &str,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        account_display_name: None,
+        nebula_id: None,
+        protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
         kem_public_keys: handle.advertised_pqc_kem_public_keys().await,
         device_name: Some(device_name.to_string()),

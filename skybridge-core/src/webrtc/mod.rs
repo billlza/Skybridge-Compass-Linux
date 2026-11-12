@@ -4,13 +4,24 @@
 //! the optional transport implementation so non-WebRTC builds stay lightweight.
 
 mod app_secure_envelope;
+mod application_payload;
 mod file_transfer_wire;
+#[cfg(feature = "webrtc")]
+mod join_bootstrap;
 mod remote_wire;
+#[cfg(feature = "webrtc")]
+mod screen_channel;
+mod screen_frame_wire;
 mod serde_bytes_flex;
 mod signaling;
 #[cfg(feature = "webrtc")]
 mod signaling_rest;
 mod stream_config_wire;
+
+pub use screen_frame_wire::{
+    MAX_SCREEN_DIMENSION, MAX_SCREEN_ENCODED_BYTES, MAX_SCREEN_PIXELS, ScreenFrameWireError,
+    decode_binary_screen_frame,
+};
 
 #[cfg(feature = "webrtc")]
 mod cross_network_manager;
@@ -30,7 +41,12 @@ pub use app_secure_envelope::{
     seal as seal_app_secure_envelope, session_id_hash as app_secure_session_id_hash,
     transcript_prefix as app_secure_transcript_prefix,
 };
-pub use file_transfer_wire::{CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp};
+pub use application_payload::{
+    ApplicationPayloadError, DecodedApplicationPayload, decode_application_payload,
+};
+pub use file_transfer_wire::{
+    CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, FileResponseExpectation,
+};
 pub use remote_wire::{
     KeyboardEventTypeWire, KeyboardEventWire, MouseEventTypeWire, MouseEventWire,
     RemoteMessageTypeWire, RemoteMessageWire, ScreenDataWire,
@@ -79,3 +95,9 @@ pub use signaling_ws::{
 pub use turn_uri::{
     TurnUriSelectionError, preferred_turn_uri_for_webrtc_rs, preferred_turn_uri_with_override,
 };
+
+/// Bounded remote clipboard schema and byte budget.
+pub use remote_wire::{MAX_CLIPBOARD_BYTES, RemoteClipboardWire, decode_clipboard_base64};
+
+#[cfg(feature = "webrtc")]
+pub use signaling_rest::{MediaRelayLease, MediaRelayRole};

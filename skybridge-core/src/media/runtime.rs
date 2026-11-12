@@ -1,313 +1,531 @@
-//! Async driver joining the audio devices, the codec, and the transport.
-//!
-//! [`AudioSessionRuntime`] owns exactly two tasks for one session — one that
-//! captures, encodes, seals, and sends; one that receives, opens, reorders,
-//! decodes, and plays — plus a relay keepalive when the endpoint is relayed.
-//! All three stop together, and dropping the handle stops them.
-//!
-//! The runtime is intentionally the only place that touches wall-clock time and
-//! sockets. Every decision that affects the wire is made in [`super::session`],
-//! which is fully deterministic and unit-tested.
-
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use parking_lot::Mutex;
-use thiserror::Error;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-
-use super::device::{AudioCaptureStream, AudioDeviceError, AudioPlaybackStream};
+//! One explicitly negotiated audio direction, with owned devices and a joined
+//! terminal result. System-audio sending never opens the default microphone.
+use super::device::{AudioDeviceError, AudioPlaybackStream};
 use super::keys::MediaKeyMaterial;
 use super::profile::{AudioMode, AudioProfile, MediaTelemetry};
 use super::session::{AudioReceiver, AudioSender, AudioSessionConfig, AudioSessionError};
 use super::transport::{
     MediaTransportError, RELAY_BINDING_REFRESH_INTERVAL, RelayBindPolicy, UdpMediaTransport,
 };
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
-/// Failures raised while starting or running an audio session.
+/// Direction granted by the stream configuration and local permission decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFlow {
+    /// Capture the default output monitor and send authenticated audio.
+    SendSystemAudio,
+    /// Receive authenticated audio and play it on the default output.
+    ReceivePlayback,
+}
+
+/// Observable terminal state; a failed worker is never reported as running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioRuntimeState {
+    /// Resources are ready; media effects await the exact stream acknowledgement.
+    Prepared,
+    /// Native resources opened and the transport was bound.
+    Running,
+    /// The worker and its native resources stopped successfully.
+    Stopped,
+    /// Runtime or cleanup failure with its diagnostic context.
+    Failed(String),
+}
+
+/// Start, runtime and cleanup failures.
 #[derive(Debug, Error)]
 pub enum AudioRuntimeError {
-    /// A capture or playback device could not be opened.
+    /// Native capture or playback failure.
     #[error(transparent)]
     Device(#[from] AudioDeviceError),
-
-    /// The transport could not be established or bound.
+    /// Socket or relay binding failure.
     #[error(transparent)]
     Transport(#[from] MediaTransportError),
-
-    /// The codec or packet pipeline could not be built.
+    /// Codec or packet pipeline failure.
     #[error(transparent)]
     Session(#[from] AudioSessionError),
+    /// Readiness, ownership, lease or cleanup failure.
+    #[error("audio session failed: {0}")]
+    Lifecycle(String),
 }
 
-/// Live counters for one running session.
+/// Counters sampled from the actual device and packet pipeline.
 #[derive(Debug, Clone, Default)]
 pub struct AudioRuntimeTelemetry {
-    /// Sender-side counters.
+    /// Packet sender counters.
     pub send: MediaTelemetry,
-    /// Receiver-side counters.
+    /// Authenticated receiver counters.
     pub receive: MediaTelemetry,
-    /// Capture frames dropped because the encoder fell behind.
+    /// Whole frames dropped by capture or the encoder queue.
     pub capture_drops: u64,
-    /// Playback callbacks that ran out of decoded audio.
+    /// Output callbacks without enough decoded PCM.
     pub playback_underruns: u64,
+    /// Stereo frames discarded at the bounded playback queue.
+    pub playback_drops: u64,
+    /// Malformed or unauthenticated network datagrams.
+    pub rejected_datagrams: u64,
 }
 
-/// A running audio session.
-///
-/// Dropping the handle aborts every task it owns, which in turn drops the
-/// device streams and the socket. There is no way to leave a session running
-/// after its handle is gone.
+struct BitrateRequest {
+    value: u32,
+    reply: oneshot::Sender<Result<u32, String>>,
+}
+
+/// The session worker owns its native resources and performs cleanup even when
+/// the controller is dropped. Normal owners call `stop` and observe its result.
 pub struct AudioSessionRuntime {
     config: AudioSessionConfig,
-    profile: AudioProfile,
+    flow: AudioFlow,
     telemetry: Arc<Mutex<AudioRuntimeTelemetry>>,
-    tasks: Vec<JoinHandle<()>>,
-    bitrate_tx: mpsc::Sender<u32>,
-    capture_device: String,
-    playback_device: String,
+    stop: watch::Sender<bool>,
+    activation: watch::Sender<bool>,
+    state: watch::Receiver<AudioRuntimeState>,
+    worker: Option<JoinHandle<Result<(), String>>>,
+    bitrate: mpsc::Sender<BitrateRequest>,
 }
 
 impl AudioSessionRuntime {
-    /// Starts capture, transport, and playback for one session.
-    ///
-    /// The relay lease, when there is one, is bound before any media is sent, so
-    /// the first frames are not silently discarded by the relay.
+    /// Open only the negotiated direction and bind its transport before readiness.
     pub async fn start(
         config: AudioSessionConfig,
         keys: MediaKeyMaterial,
+        flow: AudioFlow,
     ) -> Result<Self, AudioRuntimeError> {
-        let profile = config.profile();
-
-        let mut transport = UdpMediaTransport::connect(config.endpoint.clone()).await?;
-        transport.start(config.relay_bind_policy).await?;
-        let relayed = transport.endpoint().normalized_relay_token().is_some();
-        let transport = Arc::new(Mutex::new(transport));
-
-        let mut capture = AudioCaptureStream::open_default(profile)?;
-        let playback = AudioPlaybackStream::open_default(profile)?;
-        let capture_device = capture.device_name().to_string();
-        let playback_device = playback.device_name().to_string();
-
-        let mut sender = AudioSender::new(&config.session_id, config.mode, keys.send)?;
-        sender.set_route(capture_device.clone());
-        let mut receiver = AudioReceiver::new(&config.session_id, config.mode, keys.receive)?;
-        receiver.set_route(playback_device.clone());
-
+        validate_lease(&config).map_err(AudioRuntimeError::Lifecycle)?;
+        let transport = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut transport = UdpMediaTransport::connect(config.endpoint.clone()).await?;
+            transport.start(config.relay_bind_policy).await?;
+            Ok::<_, MediaTransportError>(transport)
+        })
+        .await
+        .map_err(|_| AudioRuntimeError::Lifecycle("transport readiness timed out".into()))??;
         let telemetry = Arc::new(Mutex::new(AudioRuntimeTelemetry::default()));
-        let (bitrate_tx, mut bitrate_rx) = mpsc::channel::<u32>(4);
-        let mut tasks = Vec::with_capacity(3);
-
-        // Capture -> encode -> seal -> send.
-        {
-            let telemetry = Arc::clone(&telemetry);
-            let transport = Arc::clone(&transport);
-            let copies = sender.redundant_copy_count();
-            let stagger = sender.redundant_stagger();
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        Some(bitrate) = bitrate_rx.recv() => {
-                            if let Err(error) = sender.set_bitrate(bitrate) {
-                                tracing::warn!(%error, "audio bitrate change rejected");
+        let (stop, stopped) = watch::channel(false);
+        let (state_tx, state) = watch::channel(AudioRuntimeState::Prepared);
+        let (activation, activated) = watch::channel(false);
+        let (bitrate, bitrate_rx) = mpsc::channel(4);
+        let owned_config = config.clone();
+        let owned_telemetry = telemetry.clone();
+        let worker = match flow {
+            AudioFlow::SendSystemAudio => {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut sender = AudioSender::new(&config.session_id, config.mode, keys.send)?;
+                    sender.set_route("PipeWire default output monitor");
+                    let mut capture =
+                        super::system_capture::SystemAudioCapture::open(config.profile()).await?;
+                    tokio::spawn(async move {
+                        let result = async {
+                            if !await_activation(activated, stopped.clone()).await {
+                                return Ok(());
                             }
-                            continue;
-                        }
-                        frame = capture.next_frame() => {
-                            let Some(frame) = frame else { break };
-                            let dropped = sender.push_pcm(&frame);
-                            let datagrams = match sender.drain_datagrams() {
-                                Ok(datagrams) => datagrams,
-                                Err(error) => {
-                                    tracing::warn!(%error, "audio encode failed");
-                                    continue;
-                                }
-                            };
-                            for datagram in datagrams {
-                                for copy in 0..copies {
-                                    if copy > 0 {
-                                        tokio::time::sleep(stagger).await;
-                                    }
-                                    let send = {
-                                        let transport = transport.lock();
-                                        transport.socket().try_send(&datagram)
-                                    };
-                                    if let Err(error) = send {
-                                        tracing::debug!(%error, "audio datagram send failed");
-                                        break;
-                                    }
-                                }
-                            }
-                            let mut telemetry = telemetry.lock();
-                            telemetry.send = sender.telemetry().clone();
-                            telemetry.capture_drops += dropped;
-                            telemetry.capture_drops += capture.dropped_frames();
-                        }
-                    }
-                }
-            }));
-        }
-
-        // Receive -> open -> reorder -> decode -> play.
-        {
-            let telemetry = Arc::clone(&telemetry);
-            let transport = Arc::clone(&transport);
-            let started_at = Instant::now();
-            tasks.push(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(
-                    u64::from(profile.frame_duration_ms).max(1),
-                ));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut buffer = vec![0u8; super::transport::MAX_DATAGRAM_LEN];
-                loop {
-                    let socket = {
-                        let transport = transport.lock();
-                        transport.socket()
-                    };
-                    tokio::select! {
-                        received = socket.recv(&mut buffer) => {
-                            let Ok(read) = received else { break };
-                            let now = started_at.elapsed();
-                            let datagram = &buffer[..read];
-                            if super::transport::parse_relay_bind_result(datagram).is_some() {
-                                continue;
-                            }
-                            if !super::packet::looks_like_media_packet(datagram) {
-                                continue;
-                            }
-                            if let Err(error) = receiver.accept_datagram(datagram, now) {
-                                tracing::debug!(%error, "audio datagram refused");
-                            }
-                        }
-                        _ = ticker.tick() => {}
-                    }
-
-                    match receiver.drain_pcm(started_at.elapsed()) {
-                        Ok(frames) => {
-                            for frame in frames {
-                                playback.submit(&frame);
-                            }
-                        }
-                        Err(error) => tracing::warn!(%error, "audio decode failed"),
-                    }
-                    let mut telemetry = telemetry.lock();
-                    telemetry.receive = receiver.telemetry().clone();
-                    telemetry.playback_underruns = playback.underruns();
-                }
-            }));
-        }
-
-        // Relay lease keepalive.
-        if relayed {
-            let transport = Arc::clone(&transport);
-            tasks.push(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(RELAY_BINDING_REFRESH_INTERVAL);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    let refresh = {
-                        let transport = transport.lock();
-                        transport.endpoint().normalized_relay_token().map(|token| {
-                            (
-                                transport.socket(),
-                                super::transport::relay_bind_frame(token),
+                            state_tx.send_replace(AudioRuntimeState::Running);
+                            run_send(
+                                &owned_config,
+                                &transport,
+                                &mut capture,
+                                &mut sender,
+                                stopped,
+                                bitrate_rx,
+                                &owned_telemetry,
                             )
-                        })
-                    };
-                    let Some((socket, frame)) = refresh else {
-                        break;
-                    };
-                    if let Err(error) = socket.send(&frame).await {
-                        tracing::warn!(%error, "relay lease refresh failed");
-                    }
+                            .await
+                        }
+                        .await;
+                        let cleanup = capture.close().await.map_err(|e| e.to_string());
+                        finish(result, cleanup, state_tx)
+                    })
                 }
-            }));
-        }
-
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(AudioRuntimeError::Lifecycle(
+                        "system capture requires Linux PipeWire".into(),
+                    ));
+                }
+            }
+            AudioFlow::ReceivePlayback => {
+                let mut receiver =
+                    AudioReceiver::new(&config.session_id, config.mode, keys.receive)?;
+                let mut playback = AudioPlaybackStream::open_default(config.profile()).await?;
+                receiver.set_route(playback.device_name());
+                tokio::spawn(async move {
+                    // Receivers have no encoder; dropping its request receiver makes a
+                    // bitrate request fail explicitly instead of waiting forever.
+                    drop(bitrate_rx);
+                    let result = async {
+                        if !await_activation(activated, stopped.clone()).await {
+                            return Ok(());
+                        }
+                        state_tx.send_replace(AudioRuntimeState::Running);
+                        run_receive(
+                            &owned_config,
+                            &transport,
+                            &mut playback,
+                            &mut receiver,
+                            stopped,
+                            &owned_telemetry,
+                        )
+                        .await
+                    }
+                    .await;
+                    let cleanup = playback.close().await.map_err(|e| e.to_string());
+                    finish(result, cleanup, state_tx)
+                })
+            }
+        };
         Ok(Self {
             config,
-            profile,
+            flow,
             telemetry,
-            tasks,
-            bitrate_tx,
-            capture_device,
-            playback_device,
+            stop,
+            activation,
+            state,
+            worker: Some(worker),
+            bitrate,
         })
     }
+    /// Enable media only after the matching control transaction was acknowledged.
+    pub fn activate(&self) -> Result<(), AudioRuntimeError> {
+        if *self.stop.borrow()
+            || matches!(
+                self.state(),
+                AudioRuntimeState::Stopped | AudioRuntimeState::Failed(_)
+            )
+        {
+            return Err(AudioRuntimeError::Lifecycle(
+                "audio owner ended before activation".into(),
+            ));
+        }
+        self.activation.send_replace(true);
+        Ok(())
+    }
 
-    /// Session configuration this runtime was started with.
+    /// Exact immutable configuration for this resource owner.
     pub fn config(&self) -> &AudioSessionConfig {
         &self.config
     }
-
-    /// Negotiated audio profile.
-    pub fn profile(&self) -> &AudioProfile {
-        &self.profile
+    /// Canonical codec and buffering profile.
+    pub fn profile(&self) -> AudioProfile {
+        self.config.profile()
     }
-
-    /// Negotiated audio mode.
+    /// Negotiated latency or fidelity mode.
     pub fn mode(&self) -> AudioMode {
         self.config.mode
     }
-
-    /// Capture device in use.
-    pub fn capture_device(&self) -> &str {
-        &self.capture_device
+    /// Explicitly authorized audio direction.
+    pub fn flow(&self) -> AudioFlow {
+        self.flow
     }
-
-    /// Playback device in use.
-    pub fn playback_device(&self) -> &str {
-        &self.playback_device
-    }
-
-    /// Current counters.
+    /// Snapshot of actual device and transport counters.
     pub fn telemetry(&self) -> AudioRuntimeTelemetry {
         self.telemetry.lock().clone()
     }
-
-    /// Requests a new encoder bitrate.
-    ///
-    /// The value is clamped to the profile bounds by the encoder, so a
-    /// congestion controller can hand over any target without pre-checking it.
-    pub async fn request_bitrate(&self, bits_per_second: u32) -> bool {
-        self.bitrate_tx.send(bits_per_second).await.is_ok()
+    /// Observe termination without polling.
+    pub fn subscribe_state(&self) -> watch::Receiver<AudioRuntimeState> {
+        self.state.clone()
     }
-
-    /// Stops every task, then returns the final counters.
-    pub fn stop(mut self) -> AudioRuntimeTelemetry {
-        let telemetry = self.telemetry();
-        for task in self.tasks.drain(..) {
-            task.abort();
+    /// Current worker state.
+    pub fn state(&self) -> AudioRuntimeState {
+        self.state.borrow().clone()
+    }
+    /// Change an active encoder and await its actual application result.
+    pub async fn request_bitrate(&self, value: u32) -> Result<u32, AudioRuntimeError> {
+        if self.flow != AudioFlow::SendSystemAudio {
+            return Err(AudioRuntimeError::Lifecycle(
+                "receiver has no encoder".into(),
+            ));
         }
-        telemetry
+        let (reply, result) = oneshot::channel();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            self.bitrate
+                .send(BitrateRequest { value, reply })
+                .await
+                .map_err(|_| "audio sender stopped".to_string())?;
+            result
+                .await
+                .map_err(|_| "audio sender stopped before bitrate acknowledgement".to_string())?
+        })
+        .await
+        .map_err(|_| AudioRuntimeError::Lifecycle("bitrate acknowledgement timed out".into()))?
+        .map_err(AudioRuntimeError::Lifecycle)
+    }
+    /// Observe native resource cleanup. A timeout keeps the join owner for retry.
+    pub async fn stop(&mut self) -> Result<AudioRuntimeTelemetry, AudioRuntimeError> {
+        self.stop.send_replace(true);
+        if let Some(worker) = self.worker.as_mut() {
+            let result = tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .map_err(|_| AudioRuntimeError::Lifecycle("audio cleanup timed out".into()))?;
+            self.worker.take();
+            result
+                .map_err(|e| AudioRuntimeError::Lifecycle(format!("audio worker failed: {e}")))?
+                .map_err(AudioRuntimeError::Lifecycle)?;
+        }
+        if let AudioRuntimeState::Failed(reason) = self.state() {
+            return Err(AudioRuntimeError::Lifecycle(reason));
+        }
+        Ok(self.telemetry())
     }
 }
-
 impl Drop for AudioSessionRuntime {
     fn drop(&mut self) {
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
+        self.stop.send_replace(true);
     }
 }
-
 impl std::fmt::Debug for AudioSessionRuntime {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AudioSessionRuntime")
-            .field("session_id", &self.config.session_id)
-            .field("mode", &self.config.mode)
-            .field("capture_device", &self.capture_device)
-            .field("playback_device", &self.playback_device)
-            .field("tasks", &self.tasks.len())
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioSessionRuntime")
+            .field("flow", &self.flow)
+            .field("state", &self.state())
             .finish_non_exhaustive()
     }
 }
+async fn await_activation(
+    mut activated: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stopped.borrow() {
+            return false;
+        }
+        if *activated.borrow() {
+            return true;
+        }
+        tokio::select! { biased;
+            _ = stopped.changed() => return false,
+            changed = activated.changed() => { if changed.is_err() { return false; } }
+        }
+    }
+}
 
-/// Relay-only session policy for [`AudioSessionConfig::relay_bind_policy`].
-///
-/// Exposed so a caller that already knows the lease is fresh can start
-/// optimistically instead of paying a round trip.
+fn finish(
+    result: Result<(), String>,
+    cleanup: Result<(), String>,
+    state: watch::Sender<AudioRuntimeState>,
+) -> Result<(), String> {
+    let result = match (result, cleanup) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(primary), Err(cleanup)) => Err(format!("{primary}; cleanup failed: {cleanup}")),
+    };
+    state.send_replace(match &result {
+        Ok(()) => AudioRuntimeState::Stopped,
+        Err(reason) => {
+            tracing::error!(%reason, "audio session stopped after failure");
+            AudioRuntimeState::Failed(reason.clone())
+        }
+    });
+    result
+}
+fn validate_lease(config: &AudioSessionConfig) -> Result<(), String> {
+    if config.session_id.is_empty()
+        || config.session_id.len() > 256
+        || config.endpoint.host.trim().is_empty()
+        || config.endpoint.port == 0
+    {
+        return Err("invalid media session or endpoint".into());
+    }
+    if config.endpoint.relay_token.is_some() && config.endpoint.normalized_relay_token().is_none() {
+        return Err("empty relay token".into());
+    }
+    if let Some(expiry) = config.endpoint.expires_at {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs_f64();
+        if !expiry.is_finite() || expiry <= now {
+            return Err("media lease expired".into());
+        }
+    } else if config.endpoint.normalized_relay_token().is_some() {
+        return Err("relay lease has no expiry".into());
+    }
+    Ok(())
+}
+async fn send_datagram(transport: &UdpMediaTransport, data: &[u8]) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(1), transport.send(data))
+        .await
+        .map_err(|_| "audio datagram send timed out".to_string())?
+        .map_err(|e| e.to_string())
+}
+async fn refresh(transport: &UdpMediaTransport) -> Result<(), String> {
+    if let Some(token) = transport.endpoint().normalized_relay_token() {
+        send_datagram(transport, &super::transport::relay_bind_frame(token)).await?;
+    }
+    Ok(())
+}
+fn relay_control(datagram: &[u8]) -> Result<bool, String> {
+    match super::transport::parse_relay_bind_result(datagram) {
+        Some(result) => result.map(|()| true).map_err(|e| e.to_string()),
+        None => Ok(false),
+    }
+}
+#[cfg(target_os = "linux")]
+async fn run_send(
+    config: &AudioSessionConfig,
+    transport: &UdpMediaTransport,
+    capture: &mut super::system_capture::SystemAudioCapture,
+    sender: &mut AudioSender,
+    mut stopped: watch::Receiver<bool>,
+    mut bitrate: mpsc::Receiver<BitrateRequest>,
+    telemetry: &Mutex<AudioRuntimeTelemetry>,
+) -> Result<(), String> {
+    let socket = transport.socket();
+    let mut buffer = vec![0; super::transport::MAX_DATAGRAM_LEN];
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut refreshed = Instant::now();
+    let mut last_frame = Instant::now();
+    let mut encoder_drops = 0;
+    loop {
+        if *stopped.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return Ok(()),
+            _ = ticker.tick() => {
+                validate_lease(config)?;
+                if last_frame.elapsed() >= Duration::from_secs(2) { return Err("system capture stopped producing frames".into()); }
+                if refreshed.elapsed() >= RELAY_BINDING_REFRESH_INTERVAL { refresh(transport).await?; refreshed = Instant::now(); }
+            }
+            Some(request) = bitrate.recv() => {
+                let result = sender.set_bitrate(request.value).map_err(|e| e.to_string());
+                let _ = request.reply.send(result);
+            }
+            read = socket.recv(&mut buffer) => {
+                let read = read.map_err(|e| format!("audio receive failed: {e}"))?;
+                relay_control(&buffer[..read])?;
+            }
+            frame = capture.next_frame() => {
+                let frame = frame.map_err(|e| e.to_string())?;
+                last_frame = Instant::now();
+                encoder_drops += sender.push_pcm(&frame);
+                for datagram in sender.drain_datagrams().map_err(|e| e.to_string())? {
+                    for copy in 0..sender.redundant_copy_count() {
+                        if copy > 0 {
+                            tokio::select! { _ = stopped.changed() => return Ok(()),
+                                _ = tokio::time::sleep(sender.redundant_stagger()) => {} }
+                        }
+                        send_datagram(transport, &datagram).await?;
+                    }
+                }
+                let mut counters = telemetry.lock();
+                counters.send = sender.telemetry().clone();
+                counters.capture_drops = encoder_drops + capture.dropped_frames();
+            }
+        }
+    }
+}
+async fn run_receive(
+    config: &AudioSessionConfig,
+    transport: &UdpMediaTransport,
+    playback: &mut AudioPlaybackStream,
+    receiver: &mut AudioReceiver,
+    mut stopped: watch::Receiver<bool>,
+    telemetry: &Mutex<AudioRuntimeTelemetry>,
+) -> Result<(), String> {
+    let socket = transport.socket();
+    let mut buffer = vec![0; super::transport::MAX_DATAGRAM_LEN];
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let start = Instant::now();
+    let mut refreshed = Instant::now();
+    loop {
+        if *stopped.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return Ok(()),
+            _ = ticker.tick() => {
+                validate_lease(config)?;
+                playback.check_health().map_err(|e| e.to_string())?;
+                if refreshed.elapsed() >= RELAY_BINDING_REFRESH_INTERVAL { refresh(transport).await?; refreshed = Instant::now(); }
+                for frame in receiver.drain_pcm(start.elapsed()).map_err(|e| e.to_string())? {
+                    playback.submit(&frame).map_err(|e| e.to_string())?;
+                }
+                let mut counters = telemetry.lock();
+                counters.receive = receiver.telemetry().clone();
+                counters.playback_underruns = playback.underruns();
+                counters.playback_drops = playback.dropped_frames();
+            }
+            read = socket.recv(&mut buffer) => {
+                let read = read.map_err(|e| format!("audio receive failed: {e}"))?;
+                if relay_control(&buffer[..read])? { continue; }
+                // Unauthenticated UDP input is rejected without terminating the
+                // authenticated control session or advancing its replay window.
+                if receiver.accept_datagram(&buffer[..read], start.elapsed()).is_err() {
+                    telemetry.lock().rejected_datagrams += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Explicit opt-in for deployments whose contract allows sending before relay ACK.
 pub const OPTIMISTIC_RELAY_BIND: RelayBindPolicy = RelayBindPolicy::OptimisticAfterSend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{MediaEndpoint, MediaSessionRole};
+    #[test]
+    fn relay_expiry_is_a_required_runtime_boundary() {
+        let mut config = AudioSessionConfig::new(
+            "media",
+            AudioMode::LowLatency,
+            MediaEndpoint::relayed("localhost", 42000, "token"),
+            MediaSessionRole::Initiator,
+        );
+        assert!(validate_lease(&config).is_err());
+        config.endpoint.expires_at = Some(1.0);
+        assert!(validate_lease(&config).is_err());
+        config.endpoint.expires_at = Some(f64::INFINITY);
+        assert!(validate_lease(&config).is_err());
+        config.endpoint.expires_at = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+                + 60.0,
+        );
+        assert!(validate_lease(&config).is_ok());
+    }
+    #[test]
+    fn terminal_state_preserves_primary_and_cleanup_failures() {
+        let (sender, receiver) = watch::channel(AudioRuntimeState::Running);
+        let result = finish(
+            Err("codec failed".into()),
+            Err("device cleanup failed".into()),
+            sender,
+        );
+        assert_eq!(
+            result,
+            Err("codec failed; cleanup failed: device cleanup failed".into())
+        );
+        assert!(
+            matches!(&*receiver.borrow(), AudioRuntimeState::Failed(reason) if reason.contains("codec failed") && reason.contains("device cleanup failed"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    #[tokio::test]
+    async fn prepared_resources_cannot_run_before_ack_and_stop_wins_activation() {
+        let (activate, activated) = watch::channel(false);
+        let (stop, stopped) = watch::channel(false);
+        let worker = tokio::spawn(await_activation(activated, stopped));
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished());
+        activate.send_replace(true);
+        assert!(worker.await.unwrap());
+        let (_, activated) = watch::channel(true);
+        stop.send_replace(true);
+        assert!(!await_activation(activated, stop.subscribe()).await);
+    }
+}
