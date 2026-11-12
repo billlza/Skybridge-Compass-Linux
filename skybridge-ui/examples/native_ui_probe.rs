@@ -278,7 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(transfer_labels.contains("received.txt") && transfer_labels.contains("hash mismatch"));
     assert!(!transfer_labels.contains("Quantum transfer in progress"));
     println!(
-        "NATIVE_UI_VERIFIED: GTK discovery filtering, settings rollback, live USB model, transfer failure receipt, remote session identity and terminal preview cleanup"
+        "NATIVE_UI_VERIFIED: GTK discovery filtering, settings rollback, account presence and expiry, live USB model, transfer failure receipt, remote session identity and terminal preview cleanup"
     );
     Ok(())
 }

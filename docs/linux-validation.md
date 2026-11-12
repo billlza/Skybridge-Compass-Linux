@@ -60,8 +60,24 @@ before copying the image. `apple-screen-frame-wire.json` contains vectors
 emitted by the unmodified Apple codec, records its source hash, and can be
 regenerated with `scripts/export_screen_frame_contract.py --apple-root PATH
 --output skybridge-core/tests/fixtures/apple-screen-frame-wire.json` on macOS.
-These frame tests do not establish dedicated SBC2 DataChannel assembly or a
-physical peer session.
+The dedicated `skybridge-screen` DataChannel now has its own exact
+`screen-frame-v1` protocol, reliable ordered owner and frame decoder. Legacy
+length frames and SBC2 v1 chunks are reconstructed independently of the control
+stream. The receiver enforces a 256 KiB message cap, 8,000,000-byte frame cap,
+4096-chunk cap, exact identity/order/offset/flag checks and an absolute 10-second
+assembly deadline. An incomplete legacy frame cannot reinterpret interior
+ciphertext as a chunk header. A complete payload must then pass SBWC
+remote-desktop type admission and the same authenticated replay window used by
+control-channel media. Neither the second channel nor its OnOpen callback can
+start a second control handshake. Teardown owns and joins both channel tasks.
+
+`apple-screen-chunks.json` is emitted by the verbatim static encoder methods in
+Apple's `WebRTCSession.swift`, compiled inside a minimal enum/error shell. Its
+exporter records both the original file and extracted method hashes; it does not
+claim to execute Apple's WebRTC runtime. Native transport regression establishes
+real UDP/ICE/DTLS/SCTP peers, delivers control and screen messages through the
+production session adapter, and verifies lane assignment and both owners' cleanup.
+These checks do not establish a physical Mac-to-Linux remote-desktop session.
 
 The tray owner now distinguishes a missing desktop StatusNotifier host from a
 D-Bus or permission failure. One registered owner can wait for the host to appear;

@@ -26,13 +26,19 @@ use webrtc::peer_connection::{
 use super::turn_uri::is_supported_turn_udp_uri;
 
 const DATA_CHANNEL_LABEL: &str = "skybridge";
+const SCREEN_DATA_CHANNEL_LABEL: &str = "skybridge-screen";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataChannelLane {
+    Control,
+    Screen,
+}
 const MAX_DATA_CHANNEL_MESSAGE_BYTES: usize = 16 * 1024;
 const DATA_CHANNEL_SEND_BUFFER_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 type SharedCallback<T> = Arc<Mutex<Option<T>>>;
 type StringCallback = Box<dyn Fn(String) + Send + Sync>;
 type IceCallback = Box<dyn Fn(IceCandidate) + Send + Sync>;
-type DataCallback = Box<dyn Fn(Vec<u8>) + Send + Sync>;
+type DataCallback = Box<dyn Fn(Vec<u8>, DataChannelLane) + Send + Sync>;
 type ReadyCallback = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -193,6 +199,9 @@ struct SessionEventHandler {
     data_channel: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     data_channel_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     data_channel_claimed: Arc<AtomicBool>,
+    screen_data_channel: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
+    screen_data_channel_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    screen_data_channel_claimed: Arc<AtomicBool>,
     lifecycle_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
     on_local_ice_candidate: SharedCallback<IceCallback>,
@@ -242,12 +251,27 @@ impl SessionEventHandler {
                 return Err(error);
             }
         };
-        if label != DATA_CHANNEL_LABEL {
-            let error = self
-                .reject_data_channel(&channel, WebRtcSessionError::UnexpectedDataChannel(label))
-                .await;
-            return Err(error);
-        }
+        let lane = match label.as_str() {
+            DATA_CHANNEL_LABEL => DataChannelLane::Control,
+            SCREEN_DATA_CHANNEL_LABEL => DataChannelLane::Screen,
+            _ => {
+                return Err(self
+                    .reject_data_channel(&channel, WebRtcSessionError::UnexpectedDataChannel(label))
+                    .await);
+            }
+        };
+        let channel_slot = match lane {
+            DataChannelLane::Control => &self.data_channel,
+            DataChannelLane::Screen => &self.screen_data_channel,
+        };
+        let task_owner = match lane {
+            DataChannelLane::Control => &self.data_channel_task,
+            DataChannelLane::Screen => &self.screen_data_channel_task,
+        };
+        let claimed = match lane {
+            DataChannelLane::Control => &self.data_channel_claimed,
+            DataChannelLane::Screen => &self.screen_data_channel_claimed,
+        };
 
         let ordered = match channel.ordered().await {
             Ok(ordered) => ordered,
@@ -320,6 +344,7 @@ impl SessionEventHandler {
             }
         };
         if let Err(error) = validate_data_channel_configuration(
+            lane,
             ordered,
             max_packet_life_time,
             max_retransmits,
@@ -335,8 +360,7 @@ impl SessionEventHandler {
         let lifecycle_guard = self.lifecycle_lock.lock().await;
         let rejection = if self.closed.load(Ordering::SeqCst) {
             Some(WebRtcSessionError::SessionClosed)
-        } else if self
-            .data_channel_claimed
+        } else if claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
@@ -350,16 +374,16 @@ impl SessionEventHandler {
         }
 
         {
-            let mut current = self.data_channel.lock().await;
+            let mut current = channel_slot.lock().await;
             *current = Some(Arc::clone(&channel));
         }
 
         let handler = self.clone();
         let channel_for_task = Arc::clone(&channel);
         let task = tokio::spawn(async move {
-            handler.poll_data_channel(channel_for_task).await;
+            handler.poll_data_channel(channel_for_task, lane).await;
         });
-        let mut task_slot = self.data_channel_task.lock().await;
+        let mut task_slot = task_owner.lock().await;
         if task_slot.is_some() {
             drop(task_slot);
             task.abort();
@@ -372,7 +396,7 @@ impl SessionEventHandler {
         Ok(())
     }
 
-    async fn poll_data_channel(&self, channel: Arc<dyn DataChannel>) {
+    async fn poll_data_channel(&self, channel: Arc<dyn DataChannel>, lane: DataChannelLane) {
         while !self.closed.load(Ordering::SeqCst) {
             let Some(event) = channel.poll().await else {
                 if !self.closed.load(Ordering::SeqCst) {
@@ -386,13 +410,22 @@ impl SessionEventHandler {
             }
             match event {
                 DataChannelEvent::OnOpen => {
-                    if let Some(callback) = &*self.on_ready.lock().await {
+                    if lane == DataChannelLane::Control
+                        && let Some(callback) = &*self.on_ready.lock().await
+                    {
                         callback();
                     }
                 }
                 DataChannelEvent::OnMessage(message) => {
+                    if lane == DataChannelLane::Screen
+                        && message.data.len() > super::screen_channel::MAX_SCREEN_MESSAGE_BYTES
+                    {
+                        self.report_error("screen DataChannel message exceeds its byte limit")
+                            .await;
+                        break;
+                    }
                     if let Some(callback) = &*self.on_data.lock().await {
-                        callback(message.data.to_vec());
+                        callback(message.data.to_vec(), lane);
                     }
                 }
                 DataChannelEvent::OnError => {
@@ -426,7 +459,11 @@ impl SessionEventHandler {
             }
         }
 
-        let mut current = self.data_channel.lock().await;
+        let slot = match lane {
+            DataChannelLane::Control => &self.data_channel,
+            DataChannelLane::Screen => &self.screen_data_channel,
+        };
+        let mut current = slot.lock().await;
         if current
             .as_ref()
             .is_some_and(|stored| Arc::ptr_eq(stored, &channel))
@@ -549,6 +586,9 @@ impl WebRtcSession {
             data_channel,
             data_channel_task,
             data_channel_claimed: Arc::new(AtomicBool::new(false)),
+            screen_data_channel: Arc::new(Mutex::new(None)),
+            screen_data_channel_task: Arc::new(Mutex::new(None)),
+            screen_data_channel_claimed: Arc::new(AtomicBool::new(false)),
             lifecycle_lock: Arc::clone(&lifecycle_lock),
             closed,
             on_local_ice_candidate: Arc::clone(&on_local_ice_candidate),
@@ -788,16 +828,24 @@ async fn teardown_session_resources(
     // DataChannel installation, then release the lifecycle lock before any
     // driver await. This prevents install-after-close without blocking the
     // driver that must finish PeerConnection::close.
-    let (data_channel, data_channel_task) = {
+    let resources = {
         let _lifecycle_guard = events.lifecycle_lock.lock().await;
         events.closed.store(true, Ordering::SeqCst);
-        let data_channel = events.data_channel.lock().await.take();
-        let data_channel_task = events.data_channel_task.lock().await.take();
-        (data_channel, data_channel_task)
+        [
+            (
+                events.data_channel.lock().await.take(),
+                events.data_channel_task.lock().await.take(),
+            ),
+            (
+                events.screen_data_channel.lock().await.take(),
+                events.screen_data_channel_task.lock().await.take(),
+            ),
+        ]
     };
-
-    if let Some(task) = &data_channel_task {
-        task.abort();
+    for (_, task) in &resources {
+        if let Some(task) = task {
+            task.abort();
+        }
     }
 
     *on_local_offer.lock().await = None;
@@ -808,19 +856,23 @@ async fn teardown_session_resources(
     *events.on_error.lock().await = None;
 
     let mut errors = Vec::new();
-    if let Some(data_channel) = data_channel
-        && let Err(error) = data_channel.close().await
-    {
-        errors.push(format!("data channel close failed: {error}"));
+    for (channel, _) in &resources {
+        if let Some(channel) = channel
+            && let Err(error) = channel.close().await
+        {
+            errors.push(format!("data channel close failed: {error}"));
+        }
     }
     if let Err(error) = peer_connection.close().await {
         errors.push(format!("peer connection close failed: {error}"));
     }
-    if let Some(task) = data_channel_task
-        && let Err(error) = task.await
-        && !error.is_cancelled()
-    {
-        errors.push(format!("data channel event task failed: {error}"));
+    for (_, task) in resources {
+        if let Some(task) = task
+            && let Err(error) = task.await
+            && !error.is_cancelled()
+        {
+            errors.push(format!("data channel event task failed: {error}"));
+        }
     }
 
     if errors.is_empty() {
@@ -920,6 +972,7 @@ fn next_data_channel_chunk_end(offset: usize, total: usize) -> usize {
 }
 
 fn validate_data_channel_configuration(
+    lane: DataChannelLane,
     ordered: bool,
     max_packet_life_time: Option<u16>,
     max_retransmits: Option<u16>,
@@ -936,9 +989,13 @@ fn validate_data_channel_configuration(
             "partial reliability is not supported",
         ));
     }
-    if !protocol.is_empty() {
+    let expected = match lane {
+        DataChannelLane::Control => "",
+        DataChannelLane::Screen => "screen-frame-v1",
+    };
+    if protocol != expected {
         return Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
-            "the subprotocol must be empty",
+            "subprotocol does not match the channel label",
         ));
     }
     if negotiated {
@@ -983,10 +1040,10 @@ mod tests {
     use tokio::sync::{Mutex, Semaphore};
 
     use super::{
-        IceConfig, MAX_DATA_CHANNEL_MESSAGE_BYTES, RTCSdpType, RemoteDescriptionAction,
-        TeardownCoordinator, WebRtcSessionError, classify_remote_description,
-        next_data_channel_chunk_end, send_frame_chunks, validate_data_channel_configuration,
-        validated_ice_servers,
+        DataChannelLane, IceConfig, MAX_DATA_CHANNEL_MESSAGE_BYTES, RTCSdpType,
+        RemoteDescriptionAction, TeardownCoordinator, WebRtcSessionError,
+        classify_remote_description, next_data_channel_chunk_end, send_frame_chunks,
+        validate_data_channel_configuration, validated_ice_servers,
     };
 
     fn ice_config() -> IceConfig {
@@ -1101,37 +1158,138 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_video_channel_has_its_exact_protocol_and_reliability_contract() {
+        assert_eq!(
+            validate_data_channel_configuration(
+                DataChannelLane::Screen,
+                true,
+                None,
+                None,
+                "screen-frame-v1",
+                false
+            ),
+            Ok(())
+        );
+        assert!(
+            validate_data_channel_configuration(
+                DataChannelLane::Screen,
+                true,
+                None,
+                None,
+                "",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                None,
+                None,
+                "screen-frame-v1",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_data_channel_configuration(
+                DataChannelLane::Screen,
+                false,
+                None,
+                None,
+                "screen-frame-v1",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_data_channel_configuration(
+                DataChannelLane::Screen,
+                true,
+                None,
+                Some(0),
+                "screen-frame-v1",
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn data_channel_requires_reliable_ordered_delivery() {
         assert_eq!(
-            validate_data_channel_configuration(true, None, None, "", false),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                None,
+                None,
+                "",
+                false
+            ),
             Ok(())
         );
         assert_eq!(
-            validate_data_channel_configuration(false, None, None, "", false),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                false,
+                None,
+                None,
+                "",
+                false
+            ),
             Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
                 "ordered delivery is required"
             ))
         );
         assert_eq!(
-            validate_data_channel_configuration(true, Some(500), None, "", false),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                Some(500),
+                None,
+                "",
+                false
+            ),
             Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
                 "partial reliability is not supported"
             ))
         );
         assert_eq!(
-            validate_data_channel_configuration(true, None, Some(3), "", false),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                None,
+                Some(3),
+                "",
+                false
+            ),
             Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
                 "partial reliability is not supported"
             ))
         );
         assert_eq!(
-            validate_data_channel_configuration(true, None, None, "skybridge-v1", false),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                None,
+                None,
+                "skybridge-v1",
+                false
+            ),
             Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
-                "the subprotocol must be empty"
+                "subprotocol does not match the channel label"
             ))
         );
         assert_eq!(
-            validate_data_channel_configuration(true, None, None, "", true),
+            validate_data_channel_configuration(
+                DataChannelLane::Control,
+                true,
+                None,
+                None,
+                "",
+                true
+            ),
             Err(WebRtcSessionError::UnsupportedDataChannelConfiguration(
                 "out-of-band negotiated channels are not supported"
             ))
@@ -1253,3 +1411,7 @@ mod tests {
         assert_eq!(replayed, error);
     }
 }
+
+#[cfg(test)]
+#[path = "session_runtime_tests.rs"]
+mod runtime_tests;

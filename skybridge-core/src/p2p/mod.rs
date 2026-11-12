@@ -68,3 +68,6 @@ pub use trust::{
 pub(crate) use trust::{VerifiedSignedKemRefresh, enforce_outbound_trust_policy};
 pub(crate) use types::SessionKeyDeriveInput;
 pub use types::{CryptoTier, HandshakePolicy, HandshakeRole, P2PError, PeerIdentity, SessionKeys};
+
+#[cfg(feature = "webrtc")]
+pub(crate) use framing::FrameDecoder;

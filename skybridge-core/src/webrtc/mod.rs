@@ -7,6 +7,8 @@ mod app_secure_envelope;
 mod application_payload;
 mod file_transfer_wire;
 mod remote_wire;
+#[cfg(feature = "webrtc")]
+mod screen_channel;
 mod screen_frame_wire;
 mod serde_bytes_flex;
 mod signaling;

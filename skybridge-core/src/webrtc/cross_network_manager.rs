@@ -33,7 +33,8 @@ use crate::webrtc::{
 };
 
 use super::AppSecurePacketType;
-use super::session::TeardownCoordinator;
+use super::screen_channel::ScreenChannelDecoder;
+use super::session::{DataChannelLane, TeardownCoordinator};
 
 const MAX_INBOUND_QUEUED_CHUNKS: usize = 128;
 const MAX_INBOUND_RETAINED_BYTES: usize = 16 * 1024 * 1024;
@@ -60,6 +61,7 @@ const MAX_CLEANUP_ERROR_DETAIL_BYTES: usize = 512;
 
 struct BufferedInboundChunk {
     bytes: Vec<u8>,
+    lane: DataChannelLane,
     _retained_byte_permit: OwnedSemaphorePermit,
 }
 
@@ -1648,57 +1650,59 @@ impl WebRtcCrossNetworkManager {
             let mgr = self.callback.clone();
             let closed = Arc::clone(&closed);
             let session_for_overflow = Arc::downgrade(&session);
-            *session.on_data.lock().await = Some(Box::new(move |bytes: Vec<u8>| {
-                let Some(session_for_overflow) = session_for_overflow.upgrade() else {
-                    emit_session_failure(
-                        &mgr,
-                        &sid,
-                        &closed,
-                        "WebRTC session owner was released before inbound data delivery",
-                    );
-                    return;
-                };
-                let byte_count = match u32::try_from(bytes.len()) {
-                    Ok(byte_count) if byte_count > 0 => byte_count,
-                    _ => {
-                        fail_inbound_callback(
+            *session.on_data.lock().await =
+                Some(Box::new(move |bytes: Vec<u8>, lane: DataChannelLane| {
+                    let Some(session_for_overflow) = session_for_overflow.upgrade() else {
+                        emit_session_failure(
                             &mgr,
                             &sid,
                             &closed,
-                            &session_for_overflow,
-                            "empty or unrepresentable inbound DataChannel chunk",
+                            "WebRTC session owner was released before inbound data delivery",
                         );
                         return;
-                    }
-                };
-                let retained_byte_permit =
-                    match Arc::clone(&inbound_byte_budget).try_acquire_many_owned(byte_count) {
-                        Ok(permit) => permit,
-                        Err(_) => {
+                    };
+                    let byte_count = match u32::try_from(bytes.len()) {
+                        Ok(byte_count) if byte_count > 0 => byte_count,
+                        _ => {
                             fail_inbound_callback(
                                 &mgr,
                                 &sid,
                                 &closed,
                                 &session_for_overflow,
-                                "inbound DataChannel byte budget exceeded",
+                                "empty or unrepresentable inbound DataChannel chunk",
                             );
                             return;
                         }
                     };
-                let buffered = BufferedInboundChunk {
-                    bytes,
-                    _retained_byte_permit: retained_byte_permit,
-                };
-                if inbound_tx.try_send(buffered).is_err() {
-                    fail_inbound_callback(
-                        &mgr,
-                        &sid,
-                        &closed,
-                        &session_for_overflow,
-                        "inbound DataChannel queue limit exceeded",
-                    );
-                }
-            }));
+                    let retained_byte_permit =
+                        match Arc::clone(&inbound_byte_budget).try_acquire_many_owned(byte_count) {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                fail_inbound_callback(
+                                    &mgr,
+                                    &sid,
+                                    &closed,
+                                    &session_for_overflow,
+                                    "inbound DataChannel byte budget exceeded",
+                                );
+                                return;
+                            }
+                        };
+                    let buffered = BufferedInboundChunk {
+                        bytes,
+                        lane,
+                        _retained_byte_permit: retained_byte_permit,
+                    };
+                    if inbound_tx.try_send(buffered).is_err() {
+                        fail_inbound_callback(
+                            &mgr,
+                            &sid,
+                            &closed,
+                            &session_for_overflow,
+                            "inbound DataChannel queue limit exceeded",
+                        );
+                    }
+                }));
         }
 
         let inbound_task: JoinHandle<()> = {
@@ -1711,12 +1715,46 @@ impl WebRtcCrossNetworkManager {
             let channel_send_lock = Arc::clone(&channel_send_lock);
             let closed = Arc::clone(&closed);
             tokio::spawn(async move {
-                while let Some(buffered) = inbound_rx.recv().await {
+                let mut screen_decoder = ScreenChannelDecoder::new();
+                let mut expiry = tokio::time::interval(Duration::from_secs(1));
+                expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    if closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let buffered = tokio::select! {
+                        message = inbound_rx.recv() => match message { Some(message) => message, None => break },
+                        _ = expiry.tick() => {
+                            if let Err(error) = screen_decoder.expire(std::time::Instant::now()) {
+                                fail_session_task(&mgr, &sid, &closed, &session_sender, &error.to_string()).await;
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     if closed.load(Ordering::SeqCst) {
                         break;
                     }
                     let mut ch = chan.lock().await;
-                    match ch.push_inbound_chunk(&buffered.bytes).await {
+                    let result = match buffered.lane {
+                        DataChannelLane::Control => ch.push_inbound_chunk(&buffered.bytes).await,
+                        DataChannelLane::Screen => {
+                            if !ch.is_established() {
+                                Err(P2PError::SessionNotEstablished)
+                            } else {
+                                screen_decoder
+                                    .push(&buffered.bytes, std::time::Instant::now())
+                                    .and_then(|frames| {
+                                        let mut events = Vec::new();
+                                        for frame in frames {
+                                            events.extend(ch.push_inbound_screen_payload(&frame)?);
+                                        }
+                                        Ok(events)
+                                    })
+                            }
+                        }
+                    };
+                    match result {
                         Ok(events) => {
                             if ch.rekey_in_progress() {
                                 rekey_notify.notify_waiters();

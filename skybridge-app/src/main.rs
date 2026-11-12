@@ -1989,6 +1989,7 @@ enum RemoteFrameOwner {
         closed: std::sync::Weak<AtomicBool>,
         approval: std::sync::Weak<tokio::sync::Mutex<SessionPermissionApproval>>,
         confirmation_required_at_admission: bool,
+        terminal: tokio::sync::watch::Receiver<Option<String>>,
     },
 }
 impl RemoteFrameOwner {
@@ -2019,7 +2020,11 @@ impl RemoteFrameOwner {
                 closed,
                 approval,
                 confirmation_required_at_admission,
+                terminal,
             } => {
+                if terminal.has_changed().is_err() || terminal.borrow().is_some() {
+                    return Ok(false);
+                }
                 let Some(closed) = closed.upgrade() else {
                     return Ok(false);
                 };
@@ -2574,6 +2579,9 @@ impl WebRtcEventAdapter {
     }
 
     fn terminate(&self, message: String, router_reason: String) {
+        // Revoke queued media before announcing terminal UI state. Transport
+        // cleanup may take longer than the GTK event delivery.
+        terminate_webrtc_router(&self.router_terminal_tx, router_reason);
         self.submit_dashboard(
             DashboardUiEvent::ConnectionStatus(ConnectionUpdate {
                 message,
@@ -2585,7 +2593,6 @@ impl WebRtcEventAdapter {
             }),
             "terminal connection status",
         );
-        terminate_webrtc_router(&self.router_terminal_tx, router_reason);
     }
 
     fn handle(&self, event: CrossNetworkEvent) {
@@ -4804,6 +4811,7 @@ struct WebRtcPayloadContext<'a> {
     identity: &'a LocalIdentity,
     remote_frame_tx: &'a tokio::sync::mpsc::Sender<RemoteDesktopBgraFrame>,
     state: &'a WebRtcSessionState,
+    terminal: &'a tokio::sync::watch::Receiver<Option<String>>,
     remote_video_state: &'a mut Option<RemoteJsonVideoWorker>,
     liveness_deadline: tokio::time::Instant,
     services_shutdown: &'a mut tokio::sync::watch::Receiver<bool>,
@@ -4823,6 +4831,7 @@ async fn handle_webrtc_app_payload(
         identity,
         remote_frame_tx,
         state,
+        terminal,
         remote_video_state,
         liveness_deadline,
         services_shutdown,
@@ -5023,6 +5032,7 @@ async fn handle_webrtc_app_payload(
                         confirmation_required_at_admission: settings
                             .remote_desktop
                             .require_confirmation,
+                        terminal: terminal.clone(),
                     },
                 };
                 match remote_frame_tx.try_send(frame) {
@@ -5422,6 +5432,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                                 identity,
                                 remote_frame_tx,
                                 state: &state,
+                                terminal: &terminal_rx,
                                 remote_video_state: &mut remote_video_state,
                                 liveness_deadline,
                                 services_shutdown: &mut services_shutdown,
@@ -12396,11 +12407,13 @@ mod webrtc_security_tests {
         assert!(!owner.can_present(&settings).unwrap());
 
         let closed = Arc::new(AtomicBool::new(false));
+        let (terminal_tx, terminal) = tokio::sync::watch::channel(None::<String>);
         let approval = Arc::new(tokio::sync::Mutex::new(SessionPermissionApproval::Approved));
         let rtc = RemoteFrameOwner::WebRtc {
             closed: Arc::downgrade(&closed),
             approval: Arc::downgrade(&approval),
             confirmation_required_at_admission: true,
+            terminal: terminal.clone(),
         };
         assert!(rtc.can_present(&settings).unwrap());
         {
@@ -12418,11 +12431,18 @@ mod webrtc_security_tests {
             closed: Arc::downgrade(&closed),
             approval: Arc::downgrade(&approval),
             confirmation_required_at_admission: false,
+            terminal: terminal.clone(),
         };
         assert!(
             !admitted_without_confirmation
                 .can_present(&settings)
                 .unwrap()
+        );
+        terminate_webrtc_router(&terminal_tx, "peer left before asynchronous cleanup");
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(
+            !rtc.can_present(&settings).unwrap(),
+            "queued frames are revoked before cleanup sets closed"
         );
         settings
             .device

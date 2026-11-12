@@ -851,12 +851,20 @@ impl CrossNetworkChannel {
     }
 
     fn decrypt_app_payload(&mut self, ciphertext: &[u8]) -> Result<OpenedAppPayload, P2PError> {
+        self.decrypt_app_payload_for(ciphertext, &AppSecurePacketType::all())
+    }
+
+    fn decrypt_app_payload_for(
+        &mut self,
+        ciphertext: &[u8],
+        allowed: &[AppSecurePacketType],
+    ) -> Result<OpenedAppPayload, P2PError> {
         let keys = self.transport_keys()?;
         let opened = open_app_secure_envelope(
             ciphertext,
             keys.app_secure_receive_key(),
             &keys.app_secure_binding(),
-            &AppSecurePacketType::all(),
+            allowed,
         )
         .map_err(|error| P2PError::InvalidMessage(error.to_string()))?;
         // Authenticate before recording a counter: forged headers cannot move
@@ -944,6 +952,32 @@ impl CrossNetworkChannel {
         self.rekey_driver = None;
         self.rekey_deadline = None;
         Err(error)
+    }
+
+    /// Completed ciphertext from the dedicated video channel. It cannot carry a
+    /// handshake or change application subsystem, and shares the committed
+    /// session's existing replay window with control-channel remote frames.
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn push_inbound_screen_payload(
+        &mut self,
+        ciphertext: &[u8],
+    ) -> Result<Vec<CrossNetworkInbound>, P2PError> {
+        if self.application_transport != ApplicationTransport::WebRtc || !self.is_established() {
+            return Err(P2PError::SessionNotEstablished);
+        }
+        if ciphertext.is_empty() || ciphertext.len() > DEFAULT_MAX_FRAME_SIZE {
+            return Err(P2PError::InvalidMessage(
+                "dedicated screen payload exceeds frame bounds".into(),
+            ));
+        }
+        self.check_rekey_deadline()?;
+        if self.rekey_in_progress() {
+            return Err(self.terminalize_active_rekey_error(P2PError::RekeyInProgress));
+        }
+        let ciphertext = unwrap_traffic_padding_p2_if_needed(ciphertext)?;
+        let opened =
+            self.decrypt_app_payload_for(ciphertext, &[AppSecurePacketType::RemoteDesktop])?;
+        Ok(vec![CrossNetworkInbound::AppPayload(opened)])
     }
 
     /// Push an inbound transport chunk (may contain partial frames / multiple frames).
@@ -2560,6 +2594,54 @@ mod tests {
             Err(P2PError::InvalidMessage(message)) if message.contains("invalid frame length")
         ));
     }
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn screen_channel_restricts_subsystems_and_shares_authenticated_replay_state() {
+        let (mut sender, mut receiver) = establish_pair(
+            make_identity("screen-sender-identity"),
+            make_identity("screen-receiver-identity"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let file = sender
+            .encrypt_app_payload_for(b"not a screen", AppSecurePacketType::FileTransfer)
+            .unwrap();
+        assert!(receiver.push_inbound_screen_payload(&file).is_err());
+        // Rejection on the wrong lane must not poison that lane's authenticated counter.
+        let file_events = receiver
+            .push_inbound_chunk(&encode_frame(&file).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(file_events.as_slice(), [CrossNetworkInbound::AppPayload(p)] if p.packet_type == AppSecurePacketType::FileTransfer)
+        );
+        let screen = sender
+            .encrypt_app_payload_for(b"screen pixels", AppSecurePacketType::RemoteDesktop)
+            .unwrap();
+        let events = receiver.push_inbound_screen_payload(&screen).unwrap();
+        assert!(
+            matches!(events.as_slice(), [CrossNetworkInbound::AppPayload(p)] if p.packet_type == AppSecurePacketType::RemoteDesktop && p.payload == b"screen pixels")
+        );
+        assert!(
+            receiver
+                .push_inbound_chunk(&encode_frame(&screen).unwrap())
+                .await
+                .is_err(),
+            "same ciphertext cannot replay across DataChannels"
+        );
+        let next = sender
+            .encrypt_app_payload_for(b"next pixels", AppSecurePacketType::RemoteDesktop)
+            .unwrap();
+        let mut forged = unwrap_traffic_padding_p2_if_needed(&next).unwrap().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(receiver.push_inbound_screen_payload(&forged).is_err());
+        assert!(
+            receiver.push_inbound_screen_payload(&next).is_ok(),
+            "failed authentication must not advance replay state"
+        );
+    }
+
     #[tokio::test]
     async fn live_channel_uses_the_apple_authenticated_app_envelope() {
         let (mut sender, receiver) = establish_pair(
