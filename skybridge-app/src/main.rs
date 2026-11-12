@@ -5489,7 +5489,7 @@ async fn run_tray_service_owner(
     availability: tray::TrayAvailability,
     mut desired_visibility: tokio::sync::watch::Receiver<bool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<tray::TrayReadiness, String>>,
     dashboard_tx: DashboardUiSender,
 ) -> AppServiceResult {
     async fn apply_visibility(
@@ -5497,11 +5497,11 @@ async fn run_tray_service_owner(
         availability: &tray::TrayAvailability,
         current: &mut Option<ksni::Handle<tray::CompassTray>>,
         visible: bool,
-    ) -> Result<(), String> {
+    ) -> Result<tray::TrayReadiness, String> {
         if !visible {
             availability.mark_stopped();
             let Some(handle) = current.as_ref() else {
-                return Ok(());
+                return Ok(tray::TrayReadiness::Disabled);
             };
             tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown())
                 .await
@@ -5510,21 +5510,9 @@ async fn run_tray_service_owner(
                         .to_string()
                 })?;
             current.take();
-            return Ok(());
+            return Ok(tray::TrayReadiness::Disabled);
         }
 
-        if current.is_some() && !availability.is_online() {
-            let handle = current
-                .as_ref()
-                .ok_or_else(|| "system tray owner disappeared unexpectedly".to_string())?;
-            tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown())
-                .await
-                .map_err(|_| {
-                    "offline system tray did not stop within two seconds; its exact owner was retained"
-                        .to_string()
-                })?;
-            current.take();
-        }
         if current.is_none() {
             availability.mark_starting();
             let mut tray = tray_template.clone();
@@ -5535,11 +5523,7 @@ async fn run_tray_service_owner(
             *current = Some(handle);
             availability.mark_spawned();
         }
-        if availability.is_online() {
-            Ok(())
-        } else {
-            Err("system tray registered but its watcher is offline".to_string())
-        }
+        availability.readiness()
     }
 
     let mut current = None;
@@ -5581,7 +5565,7 @@ async fn run_tray_service_owner(
                 )
                 .await
                 {
-                    Ok(()) => retry.clear(),
+                    Ok(_) => retry.clear(),
                     Err(error) => {
                         report_runtime_service_failure(
                             &mut failures,
@@ -5606,7 +5590,7 @@ async fn run_tray_service_owner(
                     retry.record_failure(desired);
                 }
                 let state_matches = if desired {
-                    current.is_some() && availability.is_online()
+                    current.is_some() && !availability.has_failed()
                 } else {
                     current.is_none()
                 };
@@ -5619,7 +5603,7 @@ async fn run_tray_service_owner(
                     )
                     .await
                     {
-                        Ok(()) => retry.clear(),
+                        Ok(_) => retry.clear(),
                         Err(error) => {
                             report_runtime_service_failure(
                                 &mut failures,
@@ -10808,7 +10792,11 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
         dashboard_tx.clone(),
     ));
     match tokio::time::timeout(std::time::Duration::from_secs(2), tray_ready_rx).await {
-        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Ok(tray::TrayReadiness::Visible))) => info!("System tray is visible"),
+        Ok(Ok(Ok(tray::TrayReadiness::AwaitingDesktopHost))) => {
+            info!("System tray is awaiting a desktop host")
+        }
+        Ok(Ok(Ok(tray::TrayReadiness::Disabled))) => info!("System tray is disabled in settings"),
         // The tray owner reports and retains its own startup failure.  The
         // readiness receipt only prevents the bootstrap path from claiming
         // success before that owner has made the result observable.
@@ -11976,7 +11964,7 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
     });
 
     if tcp_control_port.is_some() && p2p_runtime_ready {
-        info!("Services initialized successfully");
+        info!("LAN networking initialized");
     } else {
         tracing::error!("Services initialized without LAN discovery readiness");
     }

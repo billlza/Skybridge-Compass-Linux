@@ -60,6 +60,13 @@ regenerated with `scripts/export_screen_frame_contract.py --apple-root PATH
 These frame tests do not establish dedicated SBC2 DataChannel assembly or a
 physical peer session.
 
+The tray owner now distinguishes a missing desktop StatusNotifier host from a
+D-Bus or permission failure. One registered owner can wait for the host to appear;
+registration alone never marks the icon visible, and close-to-tray remains
+unavailable until the watcher confirms visibility. Connection/permission errors
+remain failures. Bootstrap logs report LAN readiness without claiming every
+optional desktop service succeeded.
+
 ## Required checks and evidence limits
 
 `.github/workflows/linux.yml` runs native x86_64 and ARM64 Ubuntu 24.04 builds,

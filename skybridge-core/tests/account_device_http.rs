@@ -81,6 +81,10 @@ async fn avatar_loads_real_bytes_without_account_credentials() {
     );
     let request = server.await.unwrap();
     assert!(request.line.starts_with("GET / HTTP/1.1"));
+    assert!(
+        request.body.is_empty(),
+        "public avatar GET must not send a request body"
+    );
     assert!(!request.headers.contains_key("authorization"));
     assert!(!request.headers.contains_key("x-skybridge-tenant-id"));
 }
