@@ -2477,7 +2477,9 @@ impl HandshakeDriver {
             selected_suite.id,
             self.qperiapt_session.clone(),
         ));
-        let message_b = self.build_message_b(&message_a, selected_suite.id).await?;
+        let message_b = self
+            .build_message_b(&message_a, selected_suite.id, &our_suites)
+            .await?;
 
         Ok(Some(HandshakeMessage::MessageB(message_b)))
     }
@@ -2487,6 +2489,7 @@ impl HandshakeDriver {
         &mut self,
         message_a: &MessageA,
         selected_suite: CryptoSuiteId,
+        admitted_suites: &[CryptoSuiteId],
     ) -> Result<MessageB, P2PError> {
         let crypto = self
             .crypto
@@ -2529,13 +2532,10 @@ impl HandshakeDriver {
             .message_a_hash
             .as_ref()
             .ok_or_else(|| P2PError::Protocol("Missing MessageA transcript hash".to_string()))?;
-        let payload_suites = if selected_suite.requires_runtime_admission() {
-            vec![selected_suite]
-        } else {
-            self.runtime_ordered_local_suites()
-        };
+        // Describe the same session capabilities that admitted the selection.
+        // A retained key can belong to a different, explicitly isolated policy.
         let payload = self
-            .build_capabilities(&payload_suites)?
+            .build_capabilities(admitted_suites)?
             .deterministic_encode();
         let (sealed_payload, shared_secret_for_session, responder_share) = if selected_suite
             .is_pqc()
@@ -3352,6 +3352,72 @@ mod tests {
             .expect("initiator must still send its Finished");
         assert!(matches!(client_finished, HandshakeMessage::Finished(_)));
         assert!(initiator.state().is_established());
+    }
+
+    #[tokio::test]
+    async fn responder_capabilities_follow_the_frozen_session_after_identity_restore() {
+        let suite = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let abi2 = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
+        let mut provisioned = vec![suite, CryptoSuiteId::X25519Aes256GcmEd25519];
+        // The native distribution job supplies the signed runtime to exercise a
+        // real ABI2 identity. Every run also has a stored ML-KEM-FS alias.
+        if std::env::var_os("SKYBRIDGE_TEST_RETAINED_ABI2").is_some() {
+            crate::p2p::prepare_qperiapt_production_runtime().unwrap();
+            provisioned.push(abi2);
+        }
+        let responder_id =
+            LocalIdentity::generate("restored-responder".into(), &provisioned).unwrap();
+        let saved = PersistedLocalIdentity::from(&responder_id);
+        let restored = LocalIdentity::try_from(saved).unwrap();
+        assert!(restored.supports_suite(CryptoSuiteId::MlKem768FsCompatAes256GcmMlDsa65));
+        assert_eq!(restored.supports_suite(abi2), provisioned.contains(&abi2));
+        let initiator_id = LocalIdentity::generate("ordinary-initiator".into(), &[suite]).unwrap();
+        let policy = HandshakePolicy::strict_pqc();
+        let mut initiator = HandshakeDriver::new_initiator_with_peer_keys(
+            initiator_id,
+            policy,
+            restored.kem_public_key_map(),
+        )
+        .unwrap();
+        let mut responder = HandshakeDriver::new_responder_with_policy(restored, policy).unwrap();
+        assert!(!responder.locally_allows_suite(abi2));
+        assert!(responder.build_capabilities(&[suite, abi2]).is_err());
+        initiator.constrain_session_suites(vec![suite]).unwrap();
+        responder.constrain_session_suites(vec![suite]).unwrap();
+
+        let a = initiator.start().await.unwrap();
+        let b = responder.process_message(a).await.unwrap().unwrap();
+        let HandshakeMessage::MessageB(reply) = &b else {
+            panic!("expected signed MessageB")
+        };
+        let plain = HandshakeDriver::open_handshake_payload(
+            &initiator.pqc_shared_secrets[&suite],
+            initiator.message_a_hash.as_ref().unwrap(),
+            &reply.encrypted_payload,
+        )
+        .unwrap();
+        assert_eq!(
+            CryptoCapabilities::deterministic_decode(&plain)
+                .unwrap()
+                .supported_kem,
+            ["ML-KEM-768"]
+        );
+        let finished = initiator.process_message(b).await.unwrap().unwrap();
+        if let Some(ack) = responder.process_message(finished).await.unwrap() {
+            initiator.process_message(ack).await.unwrap();
+        }
+        assert!(initiator.state().is_established() && responder.state().is_established());
+        assert_eq!(initiator.session_keys().unwrap().suite_id, suite);
+        assert!(
+            initiator
+                .peer_identity()
+                .unwrap()
+                .signing_public_key
+                .as_slice()
+                == responder_id
+                    .signing_public_key(SignatureAlgorithm::MlDsa65)
+                    .unwrap()
+        );
     }
 
     #[tokio::test]

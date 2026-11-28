@@ -69,6 +69,9 @@ jobs:
           bash scripts/install_qperiapt_runtime.sh --prefix "$RUNNER_TEMP/qperiapt"
           export SKYBRIDGE_QPERIAPT_LIBRARY="$RUNNER_TEMP/qperiapt/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"
           SB_ENABLE_QPERIAPT=1 cargo run -p skybridge-core --example qperiapt_runtime_probe --locked
+          XDG_DATA_HOME="$RUNNER_TEMP/restored-identity/data" XDG_STATE_HOME="$RUNNER_TEMP/restored-identity/state" \
+            SB_ENABLE_QPERIAPT=1 SKYBRIDGE_TEST_RETAINED_ABI2=1 cargo test -p skybridge-core --lib --locked \
+              responder_capabilities_follow_the_frozen_session_after_identity_restore
           printf 'SKYBRIDGE_QPERIAPT_LIBRARY=%s\n' "$SKYBRIDGE_QPERIAPT_LIBRARY" >> "$GITHUB_ENV"
       - name: Build and exercise native desktop boundaries
         run: |
