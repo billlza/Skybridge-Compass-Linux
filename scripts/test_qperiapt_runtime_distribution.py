@@ -216,10 +216,13 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         self.installer.write_text(source)
 
     def run_installer(
-        self, *, prefix: Path | None = None, error: str | None = None
+        self, *, prefix: Path | None = None, archive: Path | None = None, error: str | None = None
     ) -> subprocess.CompletedProcess[str]:
+        command = ["/bin/bash", str(self.installer), "--prefix", str(prefix or self.prefix)]
+        if archive is not None:
+            command.extend(["--archive", str(archive)])
         completed = subprocess.run(
-            ["/bin/bash", str(self.installer), "--prefix", str(prefix or self.prefix)],
+            command,
             env=self.environment,
             text=True,
             capture_output=True,
@@ -283,6 +286,23 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         self.assert_exact_metadata()
         self.assertIn("Release: abi2-platforms-v0.2.0", completed.stdout)
         self.assertIn(f"Metadata: {self.license_directory()}", completed.stdout)
+
+    def test_offline_install_requires_the_same_authenticated_archive(self) -> None:
+        self.write_command("curl", "#!/bin/sh\nexit 97\n")
+        self.run_installer(archive=self.archive)
+        self.assert_exact_metadata()
+        self.assertEqual(self.library().read_bytes(), self.library_bytes)
+
+        altered = self.root / "altered.tar.gz"
+        altered.write_bytes(self.archive.read_bytes() + b"altered")
+        rejected = self.root / "rejected"
+        self.run_installer(prefix=rejected, archive=altered, error="archive digest mismatch")
+        self.assertFalse(rejected.exists())
+
+        alias = self.root / "alias.tar.gz"
+        alias.symlink_to(self.archive)
+        self.run_installer(prefix=rejected, archive=alias, error="non-symlink file")
+        self.assertFalse(rejected.exists())
 
     def test_same_library_new_revision_and_repeat_preserve_existing_files(self) -> None:
         self.prepare_installer("abi2-platforms-v0.2.0-fixture-preview")

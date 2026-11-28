@@ -6,7 +6,7 @@ readonly release_tag="abi2-platforms-v0.2.0"
 readonly release_base_url="https://github.com/billlza/q-periapt/releases/download/${release_tag}"
 
 usage() {
-  printf 'Usage: %s --prefix ABSOLUTE_INSTALL_PREFIX\n' "$0" >&2
+  printf 'Usage: %s --prefix ABSOLUTE_INSTALL_PREFIX [--archive RELEASE_ARCHIVE]\n' "$0" >&2
 }
 
 sha256_file() {
@@ -22,21 +22,18 @@ sha256_file() {
 }
 
 install_prefix=""
+local_archive=""
 while (($# > 0)); do
+  if (($# < 2)) || [[ -z $2 ]]; then
+    usage
+    exit 2
+  fi
   case "$1" in
-    --prefix)
-      (($# == 2)) || {
-        usage
-        exit 2
-      }
-      install_prefix=$2
-      shift 2
-      ;;
-    *)
-      usage
-      exit 2
-      ;;
+    --prefix)  [[ -z $install_prefix ]] || { usage; exit 2; }; install_prefix=$2 ;;
+    --archive) [[ -z $local_archive ]] || { usage; exit 2; }; local_archive=$2 ;;
+    *) usage; exit 2 ;;
   esac
+  shift 2
 done
 
 if [[ -z "$install_prefix" || "$install_prefix" != /* || "$install_prefix" == "/" ]]; then
@@ -72,7 +69,16 @@ temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/skybridge-qperiapt-install.XXXXXXXX"
 trap 'rm -rf -- "$temporary_root"' EXIT
 archive_path="${temporary_root}/${archive_name}"
 
-curl --fail --location --proto '=https' --tlsv1.2 --output "$archive_path" "$archive_url"
+if [[ -n $local_archive ]]; then
+  if [[ ! -f $local_archive || -L $local_archive ]]; then
+    echo 'The supplied archive must be a regular, non-symlink file.' >&2
+    exit 1
+  fi
+  # Verify and extract the same private copy even if the caller changes its input.
+  cp -- "$local_archive" "$archive_path"
+else
+  curl --fail --location --proto '=https' --tlsv1.2 --output "$archive_path" "$archive_url"
+fi
 actual_archive_sha256=$(sha256_file "$archive_path")
 if [[ "$actual_archive_sha256" != "$archive_sha256" ]]; then
   printf 'Q-Periapt archive digest mismatch: expected %s, got %s.\n' \

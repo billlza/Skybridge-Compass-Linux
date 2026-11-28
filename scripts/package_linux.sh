@@ -2,8 +2,8 @@
 # Assemble a relocatable product from the native release binary and the admitted runtime.
 set -euo pipefail
 
-if [[ $# != 2 || ! -f $1 || ! -x $1 ]]; then
-  echo 'Usage: package_linux.sh RELEASE_EXECUTABLE OUTPUT_DIRECTORY' >&2
+if (( $# < 2 || $# > 3 )) || [[ ! -f $1 || ! -x $1 ]]; then
+  echo 'Usage: package_linux.sh RELEASE_EXECUTABLE OUTPUT_DIRECTORY [Q_PERIAPT_ARCHIVE]' >&2
   exit 2
 fi
 export LC_ALL=C
@@ -27,7 +27,9 @@ name="skybridge-linux-$arch"
 bundle="$stage/$name"
 install -D -m 0755 -- "$binary" "$bundle/bin/skybridge-compass"
 install -m 0755 -- "$project/packaging/linux/launch.sh" "$bundle/launch.sh"
-"$project/scripts/install_qperiapt_runtime.sh" --prefix "$bundle"
+runtime_args=(--prefix "$bundle")
+if (($# == 3)); then runtime_args+=(--archive "$3"); fi
+"$project/scripts/install_qperiapt_runtime.sh" "${runtime_args[@]}"
 
 schemas="$bundle/share/glib-2.0/schemas"
 schema_source=${GSETTINGS_SCHEMA_DIR:-/usr/share/glib-2.0/schemas}
