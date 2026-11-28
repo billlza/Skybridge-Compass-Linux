@@ -311,6 +311,13 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         self.run_installer()
         self.assertEqual(self.snapshot(self.prefix), before)
 
+    def test_writable_runtime_directory_is_rejected_without_mutation(self) -> None:
+        self.run_installer()
+        self.library().parent.chmod(0o777)
+        before = self.snapshot(self.prefix)
+        self.run_installer(error="unsafe owner or write permissions")
+        self.assertEqual(self.snapshot(self.prefix), before)
+
     def test_same_library_new_revision_and_repeat_preserve_existing_files(self) -> None:
         self.prepare_installer("abi2-platforms-v0.2.0-fixture-preview")
         self.run_installer()

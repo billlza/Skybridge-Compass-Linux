@@ -120,6 +120,12 @@ if [[ -e $library_directory || -L $library_directory ]]; then
     echo "The runtime directory must be a real directory: $library_directory" >&2
     exit 1
   fi
+  directory_owner=$(stat -c '%u' -- "$library_directory")
+  directory_mode=$(stat -c '%a' -- "$library_directory")
+  if [[ $directory_owner != 0 && $directory_owner != "$EUID" ]] || (( (8#$directory_mode & 0022) != 0 )); then
+    echo "The existing runtime directory has an unsafe owner or write permissions: $library_directory" >&2
+    exit 1
+  fi
 else
   install -d -m 0755 "$library_directory"
 fi
