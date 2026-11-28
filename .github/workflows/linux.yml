@@ -38,12 +38,19 @@ jobs:
             build-essential clang cmake pkg-config patch libclang-dev libssl-dev \
             libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
-            fonts-liberation xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool python3-pil
+            fontconfig fonts-liberation fonts-droid-fallback xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool python3-pil
       - name: Record pinned compiler and native libraries
         run: |
           rustup show active-toolchain
           rustc --version --verbose
           pkg-config --modversion gtk4 libadwaita-1 libpipewire-0.3 alsa libavcodec
+          # The archived identity contains Chinese characters even in the English fixtures.
+          for glyph in 6708 6fef 661f 6cb3 7684; do
+            if [[ -z $(fc-list "Droid Sans Fallback:charset=$glyph" family) ]]; then
+              echo "Archived desktop fixture is missing glyph U+$glyph" >&2
+              exit 1
+            fi
+          done
           python3 scripts/verify_vendor.py
       - name: Check format, strict lint and all-feature tests
         run: |

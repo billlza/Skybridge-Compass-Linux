@@ -22,7 +22,7 @@
 
 .baseline-capture-root,
 .baseline-capture-root * {
-    font-family: "Liberation Sans", "Helvetica Neue", sans-serif;
+    font-family: "Liberation Sans", "Droid Sans Fallback", sans-serif;
 }
 
 .baseline-capture-root label,
@@ -30,7 +30,7 @@
 .baseline-capture-root entry,
 .baseline-capture-root text,
 .baseline-capture-root box {
-    font-family: "Liberation Sans", "Helvetica Neue", sans-serif;
+    font-family: "Liberation Sans", "Droid Sans Fallback", sans-serif;
 }
 
 /* Shell / layout primitives */

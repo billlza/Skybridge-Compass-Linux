@@ -6,7 +6,7 @@ Use fixed capture conditions:
 - Theme: Light and Dark
 - Locale: `en-US` (secondary pass: `zh-CN`)
 - Scale factor: 100%
-- Archived scenes use Liberation Sans, with Liberation Mono for code values. The regular desktop honors its configured system font.
+- Archived scenes use Liberation Sans, Droid Sans Fallback for CJK, and Liberation Mono for code values. The regular desktop honors its configured system font.
 - Capture order: Login → Dashboard → Devices → Transfers → Settings → Tray/Notifications
 
 Pages to capture:
