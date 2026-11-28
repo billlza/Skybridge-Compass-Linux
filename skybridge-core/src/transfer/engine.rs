@@ -843,7 +843,8 @@ impl FileTransferEngine {
                 .filter_map(|(id, transfer)| {
                     if let Some(completed_at) = transfer.completed_at {
                         let age = now - completed_at;
-                        if age >= max_age {
+                        if u64::try_from(age.whole_seconds()).is_ok_and(|s| s >= max_age.as_secs())
+                        {
                             return Some(id.clone());
                         }
                     }
