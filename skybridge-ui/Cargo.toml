@@ -17,7 +17,15 @@ libadwaita.workspace = true
 # Utilities
 tracing.workspace = true
 hostname.workspace = true
+qrcodegen = "1.8.0"
+quircs = "0.10"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml = "1.2.1"
 directories = "6.0.0"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+

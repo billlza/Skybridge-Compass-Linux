@@ -100,7 +100,9 @@ pub fn build_settings_content_with_variant(
         .orientation(gtk::Orientation::Vertical)
         .spacing(16)
         .build();
-    root.add_css_class("settings-page");
+    if matches!(variant, ShellVariant::Runtime) {
+        root.add_css_class("settings-page");
+    }
 
     let preferences_panel = build_settings_rows_panel_with_variant(
         variant,
@@ -217,7 +219,11 @@ fn account_monogram(value: &str) -> String {
 }
 
 pub struct SettingsPage {
+    editor: RefCell<super::settings_editor::Editor>,
+    account_panel: gtk::Box,
+    security_panel: gtk::Box,
     pub widget: gtk::Box,
+    pub header: gtk::Box,
     account_session: Rc<RefCell<Option<AuthSession>>>,
     account_title: gtk::Label,
     account_subtitle: gtk::Label,
@@ -348,6 +354,42 @@ impl SettingsPage {
 
         let header = build_shell_header("Settings", "Local preferences", "status-discovering");
         header.header.add_css_class("settings-header");
+        if let Some(brand) = header.header.first_child() {
+            header.header.remove(&brand);
+        }
+        let gear = crate::components::settings_gear(18, true);
+        header.header.prepend(&gear);
+        header.header.remove(&header.actions_box);
+        use super::settings_symbols::{Symbol, icon};
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        for (symbol, action, label) in [
+            (
+                Symbol::Export,
+                "win.export-interface",
+                crate::utils::localized_text("导出设置", "Export settings", "設定を書き出す"),
+            ),
+            (
+                Symbol::Import,
+                "win.import-interface",
+                crate::utils::localized_text("导入设置", "Import settings", "設定を読み込む"),
+            ),
+            (
+                Symbol::Reset,
+                "win.reset-interface",
+                crate::utils::localized_text("还原设置", "Reset settings", "設定を元に戻す"),
+            ),
+        ] {
+            let button = gtk::Button::builder()
+                .child(&icon(symbol, 16))
+                .action_name(action)
+                .tooltip_text(label)
+                .has_frame(false)
+                .build();
+            button.add_css_class("settings-header-action");
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            actions.append(&button);
+        }
+        header.header.append(&actions);
         root.append(&header.header);
 
         let settings_changed: super::settings_editor::ChangeHandler = Rc::new(RefCell::new(None));
@@ -360,8 +402,9 @@ impl SettingsPage {
             &content_parts.security_panel,
             &account_devices.widget,
             &settings_changed,
+            "general",
         );
-        root.append(&editor);
+        root.append(&editor.widget);
 
         let account_action_btn = content_parts.account_action_button.clone();
         let account_session = Rc::new(RefCell::new(account_snapshot.session));
@@ -378,7 +421,11 @@ impl SettingsPage {
         });
 
         Ok(Self {
+            editor: RefCell::new(editor),
+            account_panel: content_parts.account_panel,
+            security_panel: content_parts.security_panel,
             widget: root,
+            header: header.header,
             account_session,
             account_title: content_parts.account_title_label,
             account_subtitle: content_parts.account_subtitle_label,
@@ -394,6 +441,58 @@ impl SettingsPage {
     }
 
     /// The application validates and persists edits against its current settings.
+    pub fn enable_realtime_weather(&self) -> bool {
+        let weather = self.editor.borrow().weather.clone();
+        weather.set_active(true);
+        weather.is_active()
+    }
+
+    /// Rebuild display controls after an atomic import while retaining the mounted
+    /// account and security models and the user's selected category.
+    pub fn reload_editor(&self, settings: &AppSettings) -> Result<(), String> {
+        let editor = self.editor.borrow();
+        let selected = editor
+            .stack
+            .visible_child_name()
+            .ok_or("missing settings category")?;
+        let retained = [
+            &self.account_panel,
+            &self.security_panel,
+            &self.account_devices.widget,
+        ];
+        let parents: Vec<_> = retained
+            .iter()
+            .map(|w| {
+                w.parent()
+                    .and_downcast::<gtk::Box>()
+                    .ok_or("settings section is detached")
+            })
+            .collect::<Result<_, _>>()?;
+        for (parent, child) in parents.iter().zip(retained) {
+            parent.remove(child);
+        }
+        self.widget.remove(&editor.widget);
+        drop(editor);
+        let next = super::settings_editor::build(
+            settings,
+            &self.account_panel,
+            &self.security_panel,
+            &self.account_devices.widget,
+            &self.settings_changed,
+            selected.as_str(),
+        );
+        self.widget.append(&next.widget);
+        *self.editor.borrow_mut() = next;
+        Ok(())
+    }
+
+    pub fn apply_change(&self, change: super::SettingsChange) -> Result<(), String> {
+        let handler = self.settings_changed.borrow();
+        let apply = handler
+            .as_ref()
+            .ok_or_else(|| "Settings are unavailable".to_string())?;
+        apply(change)
+    }
     pub fn connect_settings_changed(
         &self,
         apply: impl Fn(super::SettingsChange) -> Result<(), String> + 'static,

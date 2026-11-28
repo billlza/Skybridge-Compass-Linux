@@ -131,6 +131,8 @@ pub fn build_prompt_card(variant: ShellVariant, title: &str, body: &str) -> Prom
         .label(body)
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .max_width_chars(42)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "prompt-body".to_string(),
             ShellVariant::Capture => "baseline-prompt-body".to_string(),
@@ -185,7 +187,7 @@ pub fn build_empty_state(
     });
 
     let icon = utils::image_from_icon_name(icon_name);
-    icon.set_pixel_size(40);
+    crate::theme::set_icon_size(&icon, 40);
     icon.add_css_class(match variant {
         ShellVariant::Runtime => "empty-state-icon",
         ShellVariant::Capture => "baseline-empty-icon",

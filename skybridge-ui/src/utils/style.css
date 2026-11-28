@@ -27,12 +27,12 @@
 .main-window entry,
 .main-window text,
 .main-window box {
-    font-family: "SF Pro Text", ".SF NS Text", ".SF NS", "Helvetica Neue", "Segoe UI", "Inter", "Cantarell", sans-serif;
+    font-family: "SF Pro Text", ".SF NS Text", ".SF NS", "Helvetica Neue", "Segoe UI", "Inter", "Liberation Sans", "Cantarell", sans-serif;
 }
 
 .baseline-capture-root,
 .baseline-capture-root * {
-    font-family: ".SF NS", "System Font", "Helvetica Neue";
+    font-family: "Liberation Sans", "Helvetica Neue", sans-serif;
 }
 
 .baseline-capture-root label,
@@ -40,7 +40,7 @@
 .baseline-capture-root entry,
 .baseline-capture-root text,
 .baseline-capture-root box {
-    font-family: ".SF NS", "System Font", "Helvetica Neue";
+    font-family: "Liberation Sans", "Helvetica Neue", sans-serif;
 }
 
 /* Shell / layout primitives */
@@ -323,7 +323,7 @@
     background-color: @sb-surface-raised;
     border: 1px solid @sb-border;
     border-radius: 18px;
-    min-height: 92px;
+    min-height: 100px;
     padding: 16px;
 }
 
@@ -713,12 +713,6 @@ preferencesgroup {
 .main-window {
     background-color: @window_bg_color;
     background-image: linear-gradient(150deg, alpha(#4a88bd, 0.22), alpha(#1a304e, 0.08));
-}
-
-.app-shell {
-    background-color: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 0;
 }
 
 .content-stack {
@@ -1119,9 +1113,9 @@ preferencesgroup {
 .baseline-login-card {
     padding: 22px;
     background-color: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(0, 0, 0, 0.06);
+    border: none;
     border-radius: 20px;
-    box-shadow: 0 12px 20px rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.06), 0 12px 20px rgba(0,0,0,.08);
 }
 
 .baseline-segmented-row {
@@ -1202,7 +1196,7 @@ preferencesgroup {
 }
 
 .baseline-sidebar {
-    background-color: rgb(45, 53, 79);
+    background-color: rgba(34,42,69,.94);
     border-radius: 24px;
 }
 
@@ -1237,8 +1231,10 @@ preferencesgroup {
 }
 
 .baseline-nav-item.selected {
-    background-color: rgba(36, 121, 255, 0.82);
+    background-color: rgba(7, 98, 227, 0.90);
 }
+
+.baseline-nav-item.unselected label { color: rgba(255,255,255,.78); }
 
 .baseline-nav-item.unselected {
     background-color: transparent;
@@ -1362,10 +1358,11 @@ preferencesgroup {
 }
 
 .baseline-metric-card {
-    min-height: 92px;
+    min-height: 100px;
     padding: 16px;
     background-color: rgba(255, 255, 255, 0.26);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 0;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.10);
     border-radius: 18px;
 }
 
@@ -1407,7 +1404,8 @@ preferencesgroup {
 .baseline-glass-panel {
     padding: 18px;
     background-color: rgba(255, 255, 255, 0.20);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: none;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.10);
     border-radius: 22px;
 }
 
@@ -1417,12 +1415,10 @@ preferencesgroup {
 
 .baseline-light .baseline-glass-panel {
     background-color: rgba(255, 255, 255, 0.24);
-    border-color: rgba(255, 255, 255, 0.09);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), inset 0 -1px 0 rgba(255, 255, 255, 0.015);
 }
 
 .baseline-panel-header {
-    min-height: 0;
+    min-height: 19px;
 }
 
 .baseline-panel-body {
@@ -1431,7 +1427,7 @@ preferencesgroup {
 
 .baseline-panel-title {
     font-size: 16px;
-    font-weight: 650;
+    font-weight: 700;
     color: rgba(255, 255, 255, 0.98);
     letter-spacing: 0.005em;
 }
@@ -1459,7 +1455,7 @@ preferencesgroup {
 }
 
 .baseline-ambient-location {
-    color: #ffffff;
+    color: rgba(0,0,0,.85);
     font-size: 20px;
     font-weight: 700;
 }
@@ -1526,7 +1522,7 @@ preferencesgroup {
 
 .baseline-dashboard-device-row {
     padding: 12px;
-    min-height: 48px;
+    min-height: 33px;
     background-color: rgba(0, 0, 0, 0.18);
     border-radius: 14px;
 }
@@ -1534,7 +1530,7 @@ preferencesgroup {
 .baseline-row-card,
 .baseline-transfer-row {
     padding: 14px;
-    min-height: 54px;
+    min-height: 0;
     border-radius: 16px;
 }
 
@@ -1546,7 +1542,7 @@ preferencesgroup {
 
 .baseline-settings-row {
     padding: 14px;
-    min-height: 44px;
+    min-height: 0;
     background-color: rgba(0, 0, 0, 0.16);
     border-radius: 16px;
 }
@@ -1577,6 +1573,8 @@ preferencesgroup {
     color: rgba(255, 255, 255, 0.98);
     letter-spacing: 0.003em;
 }
+
+.baseline-settings-row label { min-height: 17px; }
 
 .baseline-settings-title {
     color: rgba(255, 255, 255, 0.98);
@@ -1695,8 +1693,8 @@ preferencesgroup {
 .baseline-empty-placeholder,
 .baseline-dashboard-placeholder,
 .baseline-preview-box {
-    min-height: 310px;
-    padding: 22px;
+    min-height: 0;
+    padding: 0;
 }
 
 .baseline-empty-placeholder,
@@ -1727,7 +1725,9 @@ preferencesgroup {
 }
 
 .baseline-compact-card {
-    min-height: 122px;
+    padding: 14px;
+    min-height: 94px;
+    background-color: rgba(0,0,0,.16);
 }
 
 .baseline-compact-title {
@@ -1748,6 +1748,9 @@ preferencesgroup {
     font-weight: 500;
 }
 
+/* AppKit allocates a 21-point progress control around its 8-point track. */
+.baseline-transfer-progress { margin: 7px 0 6px; }
+
 .baseline-transfer-progress trough,
 .baseline-monitor-progress trough {
     background-color: rgba(255, 255, 255, 0.08);
@@ -1762,8 +1765,10 @@ preferencesgroup {
     min-height: 8px;
 }
 
+.baseline-transfer-progress progress { background-color: #1678ff; }
+
 .baseline-transfer-progress-complete progress {
-    background-color: rgba(55, 196, 92, 0.85);
+    background-color: #36bc58;
 }
 
 .baseline-preview-box {
@@ -1977,3 +1982,281 @@ preferencesgroup {
 /* Dashboard density follows the compact desktop overview. */
 .dashboard .card { min-height: 72px; padding: 14px 16px; }
 .account-device-row.compact { padding: 6px 12px; }
+
+
+/* One continuous sidebar material owns the brand, navigation, spacer and account. */
+.sidebar-expanded { min-width: 280px; }
+.sidebar-compact { min-width: 80px; }
+.main-window .sidebar {
+    box-shadow: none;
+    background-color: transparent;
+    border-radius: 16px;
+    border: 1px solid alpha(@window_fg_color, 0.10);
+    background-image: linear-gradient(155deg, alpha(@window_bg_color,0.94), alpha(@window_bg_color,0.84));
+}
+.sidebar .sidebar-header, .sidebar .sidebar-footer { background-color: transparent; box-shadow: none; }
+.sidebar .sidebar-toggle { min-width: 30px; min-height: 26px; margin: 4px 10px; padding: 2px; border-radius: 7px; }
+.sidebar-compact .sidebar-header, .sidebar-compact .sidebar-footer { padding: 8px; }
+.sidebar-compact .nav-item { padding: 7px; margin-left: 4px; margin-right: 4px; }
+.sidebar-compact .nav-content { padding: 0; }
+.sidebar .nav-item { border-radius: 9px; min-height: 32px; }
+.sidebar .nav-item.selected {
+    background-image: linear-gradient(170deg, #419fde, #1381cf);
+    box-shadow: inset 0 1px alpha(white,0.18);
+}
+.sidebar .nav-item.selected .nav-icon, .sidebar .nav-item.selected .nav-label {color: white;}
+.weather-aqi { color: #b755d6; }
+.weather-metric-val { font-weight: 600; }
+.dashboard .liquid-glass-weather-icon-bg image { color: #1599ed; }
+.dashboard .liquid-glass-card {border: 1px solid alpha(@window_fg_color, 0.10);border-radius: 18px;}
+.dashboard .shell-topbar { background-color: alpha(@window_bg_color,0.86); border-bottom: 1px solid alpha(@window_fg_color,.12); }
+.dashboard-network-pill { padding: 4px 10px; border-radius: 16px; background-color: alpha(@window_fg_color,.06); border: 1px solid alpha(@window_fg_color,.15); font-size: .87em; }
+.dashboard .card, .dashboard .surface-panel {border: 1px solid alpha(@window_fg_color,.09);border-radius: 16px;}
+
+.notification-badge { background: #ed3e51; border-radius: 10px; color: white; padding: 0 3px; font-size:.7em; font-weight:700; }
+
+.sidebar .sidebar-header {padding: 12px 16px 6px;}
+.sidebar .sidebar-brand-row {min-height: 48px;}
+.sidebar .nav-item {min-height: 28px; padding: 7px 12px; margin: 0 12px;}
+.sidebar .nav-label {font-size: 14px; font-weight: 600;}
+.sidebar-compact .nav-item {padding: 7px; margin: 0 6px;}
+.sidebar-titlebar {min-height: 42px; padding-left: 8px;}
+.main-window .window-fullscreen-control { min-width: 26px; min-height: 26px; padding: 2px; margin: 0 5px; }
+.sidebar .nav-devices.selected {background-image:linear-gradient(165deg,#44c66b,#219c49);}
+.sidebar .nav-usb.selected {background-image:linear-gradient(165deg,#7874dc,#5853bb);}
+.sidebar .nav-transfers.selected, .sidebar .nav-monitoring.selected {background-image:linear-gradient(165deg,#e79b40,#c57615);}
+.sidebar .nav-remote.selected {background-image:linear-gradient(165deg,#48bad9,#1b93b6);}
+.sidebar .nav-settings.selected {background-image:linear-gradient(165deg,#858990,#636971);}
+.dashboard .card, .dashboard .surface-panel, .dashboard .liquid-glass-card {
+    background-color: alpha(@window_bg_color,0.88);
+    background-image: linear-gradient(145deg,alpha(@window_fg_color,0.045),transparent);
+}
+.sidebar .sidebar-account {border-radius: 12px; padding: 5px; background-color: alpha(@window_fg_color,0.025);}
+.sidebar .sidebar-account:hover {background-color: alpha(@window_fg_color,0.08);}
+.sidebar .sidebar-quick-actions { padding:2px; min-height:24px;min-width:24px; color:@blue_3; background: transparent; }
+
+/* The same signed-in window owns the status bar and material on every tab. */
+.main-window .shared-status-bar {
+    background-color: alpha(@window_bg_color,0.82);
+    background-image: none;
+    border-bottom: 1px solid alpha(@window_fg_color,0.10);
+}
+.main-window .page-context-bar {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    min-height: 38px;
+}
+.main-window .feature-panel,
+.main-window .settings-panel,
+.main-window .settings-detail-pane,
+.main-window .usb-stat-card,
+.main-window .page-root .panel,
+.main-window .page-root .surface-panel {
+    background-color: alpha(@window_bg_color,0.84);
+    background-image: linear-gradient(145deg,alpha(@window_fg_color,.035),transparent);
+    border: 1px solid alpha(@window_fg_color,.09);
+    border-radius: 16px;
+}
+.main-window .feature-panel .panel-content,
+.main-window .feature-panel .remote-session-tile {
+    background-image: none;
+    background-color: alpha(@window_fg_color,.055);
+    border: 1px solid alpha(@window_fg_color,.06);
+}
+.main-window .discovery-tabs button,
+.main-window .transfer-tabs button { min-height: 38px; background-color: alpha(@window_bg_color,.86); }
+.main-window .discovery-tabs button:checked,
+.main-window .transfer-tabs button:checked { background-color: alpha(@accent_bg_color,.25); color: @window_fg_color; }
+.main-window .transfer-tabs button:checked { box-shadow: inset 0 -2px @accent_bg_color; }
+.main-window .discovery-tabs button:checked { box-shadow: inset 0 -2px #35b859; }
+/* Runtime overview uses one material for metrics, weather and account devices. */
+.dashboard .panel.account-devices-panel {
+    background-color: alpha(@window_bg_color,0.86);
+    background-image: linear-gradient(145deg,alpha(@window_fg_color,0.045),transparent);
+    border-radius: 16px;
+}
+.dashboard .account-device-row.compact { padding: 4px 10px; }
+.dashboard .account-device-row.compact .heading { font-size: 12px; }
+/* The dashboard header is mounted once above every page in the main window. */
+.main-window .shared-status-bar .dashboard-network-pill {
+    min-width: 178px;
+    min-height: 23px;
+    padding: 0 10px;
+    border-radius: 14px;
+    background-color: alpha(@window_bg_color,.65);
+    border: 1px solid alpha(@window_fg_color,.20);
+    font-size: 12px;
+    font-weight: 500;
+}
+.main-window .shared-status-bar .network-symbol { color: @blue_3; }
+.main-window.opaque-panels .feature-panel,
+.main-window.opaque-panels .page-root .panel,
+.main-window.opaque-panels .settings-panel,
+.main-window.opaque-panels .sidebar,
+.main-window.opaque-panels .shell-topbar,
+.main-window.opaque-panels .card,
+.main-window.opaque-panels .surface-panel,
+.main-window.opaque-panels .liquid-glass-card,
+.main-window.opaque-panels .account-devices-panel,
+.main-window.opaque-panels .settings-detail-pane,
+.main-window.opaque-panels .usb-stat-card {
+    background-image: none;
+    background-color: @window_bg_color;
+}
+
+.file-selection { padding: 18px; border-radius: 14px; border: 1px dashed alpha(@window_fg_color,.32); background-color: alpha(@window_fg_color,.04); }
+
+/* Shared proportions are expressed in logical pixels at the Mac reference size. */
+.main-window .sidebar .nav-icon { min-width: 28px; min-height: 28px; }
+.main-window .sidebar-compact .nav-icon { min-width: 44px; min-height: 44px; }
+.main-window .sidebar .nav-label { font-size: 14px; font-weight: 500; }
+.main-window .sidebar .sidebar-nav { padding-top: 2px; }
+.main-window .settings-editor { margin: 0 30px 14px; }
+.main-window .settings-categories { background: transparent; }
+.main-window .settings-category-heading { padding: 20px 16px; font-size: 18px; font-weight: bold; }
+.main-window .settings-categories scrolledwindow { padding: 13px 7px 0 13px; }
+.main-window .settings-category { min-height: 28px; padding: 2px 8px; margin: 0; border: none; border-radius: 6px; font-size: 13px; font-weight: 500; }
+.main-window .settings-categories .settings-category:checked { background-color: #0867d9; color: white; }
+.main-window:backdrop .settings-categories .settings-category:checked { background-color: alpha(@window_fg_color,.13); color: @window_fg_color; }
+.main-window .settings-detail-material { margin: 0 16px; padding: 16px; border-radius: 18px; background: alpha(mix(@window_bg_color,#7698a8,.16),.88); border: 1px solid alpha(@window_fg_color,.1); }
+.main-window .settings-section-content { padding: 20px 30px; }
+.main-window .settings-detail-material .boxed-list { background-color: alpha(@window_bg_color,.40); border: 1px solid alpha(@window_fg_color,.09); border-radius: 12px; box-shadow: none; }
+.main-window .settings-detail-material row { min-height: 30px; padding: 4px 10px; }
+.main-window .settings-detail-material row button { min-height: 22px; padding: 2px 8px; }
+.main-window .settings-editor-header { background: transparent; border: none; padding: 0 24px; }
+.main-window.opaque-panels .settings-detail-material { background: @window_bg_color; }
+
+.main-window .discovery-tabs { margin: 20px 28px 10px; border-radius: 12px; background: alpha(@window_bg_color,.79); }
+.main-window .discovery-mode { border-radius: 0; padding: 12px 3px; border: 0; background: transparent; }
+.main-window .discovery-mode.account { color: #42c4dc; }
+.main-window .discovery-tabs button.discovery-mode.account:checked { color: #42c4dc; background-color: alpha(#42c4dc,.12); box-shadow: inset 0 -3px #42c4dc; }
+.main-window .discovery-mode.nearby { color: #38bb60; }
+.main-window .discovery-tabs button.discovery-mode.nearby:checked { color: #38bb60; background-color: alpha(#38bb60,.12); box-shadow: inset 0 -3px #38bb60; }
+.main-window .discovery-mode.qr { color: #479efa; }
+.main-window .discovery-tabs button.discovery-mode.qr:checked { color: #479efa; background-color: alpha(#479efa,.12); box-shadow: inset 0 -3px #479efa; }
+.main-window .discovery-mode.cloud { color: #b968e8; }
+.main-window .discovery-tabs button.discovery-mode.cloud:checked { color: #b968e8; background-color: alpha(#b968e8,.12); box-shadow: inset 0 -3px #b968e8; }
+.main-window .discovery-mode.code { color: #ee9e40; }
+.main-window .discovery-tabs button.discovery-mode.code:checked { color: #ee9e40; background-color: alpha(#ee9e40,.12); box-shadow: inset 0 -3px #ee9e40; }
+.main-window .discovery-tabs .discovery-mode:checked { background: alpha(currentColor,.12); box-shadow: inset 0 -3px currentColor; }
+.main-window .mode-title { margin-top: 5px; font-size: 12px; }
+.main-window .mode-subtitle { margin-top: 4px; font-size: 10px; color: alpha(@window_fg_color,.68); }
+.main-window .discovery-card { margin: 16px 32px 20px; padding: 18px; border-radius: 16px; background: alpha(@window_bg_color,.83); }
+
+.baseline-capture-root .baseline-plain-status { background: transparent; padding: 0; }
+.baseline-capture-root .baseline-topbar { background-color: rgba(64,85,133,.55); }
+.baseline-capture-root.baseline-dark { background-image: linear-gradient(to bottom, #2d3d65, #425682 25%, #5b73a3 50%, #8799bf 75%, #b8c3dc); }
+.baseline-capture-root.baseline-light { background-image: linear-gradient(to bottom, #dde5f9, #cedaf0 25%, #c1cfe8 50%, #b6c6e4 75%, #acbddf); }
+.baseline-login-root { background-image: linear-gradient(to bottom,white,#ecf2fc); }
+.baseline-capture-root .baseline-primary-button { padding: 0 16px; background-color: #3384ff; }
+.baseline-capture-root .baseline-primary-button-label { font-size: 15px; }
+.baseline-login-divider { margin: 0; }
+.baseline-segment.unselected .baseline-segment-label { color: rgba(0,0,0,.55); }
+.baseline-capture-root .baseline-settings-row { background-color: rgba(0,0,0,.14); box-shadow: none; }
+.baseline-capture-root .baseline-avatar { background-color: #ff872b; }
+.baseline-capture-root .sidebar-avatar-button:disabled { opacity: 1; }
+.baseline-capture-root .baseline-nav-item { min-height: 36px; padding: 0 14px; }
+.baseline-capture-root .baseline-nav-item label { font-size: 14px; font-weight: 600; }
+
+.main-window .settings-header { margin-top: 18px; }
+.main-window .compact-account-button { padding: 2px 10px; min-height: 22px; border-radius: 5px; }
+.main-window .settings-preference-section { margin: 0 20px; }
+.main-window .preference-material { padding: 16px; border-radius: 12px; background: alpha(@window_bg_color,.22); border: none; box-shadow: inset 0 0 0 1px alpha(@window_fg_color,.1); }
+.main-window .preference-material checkbutton { padding: 0; min-height: 16px; }
+.main-window .preference-heading { margin-left: 4px; font-size: 13px; font-weight: 600; color: alpha(@window_fg_color,.69); }
+.main-window .settings-detail-material .preference-picker > button {
+    min-height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 13px;
+    font-weight: 500;
+}
+.main-window .settings-detail-material .preference-picker > button > box { min-height: 22px; padding: 0; }
+.main-window .settings-detail-material .preference-material checkbutton check {
+    min-width: 15px;
+    min-height: 15px;
+    border-radius: 4px;
+    margin: 0 4px 0 0;
+}
+.baseline-monitor-progress.baseline-metric-green progress { background-color: #35bf5a; }
+.baseline-monitor-progress.baseline-metric-orange progress { background-color: #f28f38; }
+.main-window .qr-column { padding: 16px; border-radius: 12px; background: alpha(@window_bg_color,.42); }
+
+.main-window .nearby-scan-header { padding: 14px 18px; border-radius: 12px; background: alpha(mix(@window_bg_color,#7698a8,.16),.82); border: 1px solid alpha(@window_fg_color,.10); }
+
+.main-window .permission-row { min-height: 31px; padding: 3px 0; }
+.main-window .permission-icon { color: #198bf3; }
+.main-window .permission-name { font-size: 13px; font-weight: 500; }
+.main-window .permission-caption, .main-window .permission-value { font-size: 11px; color: alpha(@window_fg_color,.68); }
+.main-window .settings-small-button { min-height: 21px; padding: 2px 9px; border-radius: 5px; color: @blue_3; background: alpha(@window_fg_color,.06); }
+.main-window .settings-small-button:disabled { color: alpha(@window_fg_color,.45); }
+
+.main-window .settings-header-action { color: @blue_3; min-width: 18px; min-height: 22px; padding: 1px 2px; background: transparent; }
+
+/* Compact lists and forms, with the same proportional scale as the main window. */
+.main-window.compact-layout .settings-section-content { padding: 10px 20px; }
+.main-window.compact-layout .row-card,
+.main-window.compact-layout .session-row,
+.main-window.compact-layout .settings-row-card { padding: 7px; }
+
+/* Reference-point dimensions are scaled once by the desktop viewport. */
+.main-window .settings-native-group { margin: 0 20px; }
+.main-window .preference-material .video-resolution-card { min-height: 40px; padding: 5px 10px; border: 1px solid alpha(@window_fg_color,.14); border-radius: 6px; background: alpha(@window_bg_color,.67); }
+.main-window .preference-material .video-resolution-card.selected { background: @accent_bg_color; color: @accent_fg_color; }
+.main-window .preference-material expander > title { min-height: 28px; }
+.main-window .performance-hud { margin: 16px; padding: 6px 10px; border-radius: 8px; background-color: alpha(@window_bg_color,.88); color: @window_fg_color; font-family: monospace; font-size: 12px; }
+
+.main-window .transfer-layout { margin: 22px 32px 24px; }
+.main-window .transfer-side-panel {
+    padding: 20px;
+    border-radius: 20px;
+    background: alpha(mix(@window_bg_color,#7698a8,.16),.88);
+    border: 1px solid alpha(@window_fg_color,.12);
+}
+.main-window .transfer-shortcut { padding: 7px 0; min-height: 24px; }
+.main-window .transfer-shortcut image:first-child { color: @blue_3; }
+.main-window .file-selection {
+    min-height: 186px;
+    padding: 28px 18px;
+    border: 1px solid alpha(@window_fg_color,.17);
+    border-radius: 20px;
+    background: alpha(@window_fg_color,.055);
+}
+.main-window .file-selection button { border-radius: 15px; padding: 3px 14px; min-height: 22px; }
+
+.main-window .usb-management-content { margin: 24px 34px; }
+.main-window .usb-management-content .usb-stat-card { padding: 12px 14px; min-width: 0; }
+.main-window .usb-management-content .usb-stat-card:nth-child(1) image { color: @green_3; }
+.main-window .usb-management-content .usb-stat-card:nth-child(2) image { color: @blue_3; }
+.main-window .usb-management-content .usb-stat-card:nth-child(3) image { color: @orange_3; }
+.main-window .usb-management-content .usb-stat-card:nth-child(4) image { color: @purple_3; }
+
+.main-window .remote-layout { margin: 22px 32px 24px; }
+.main-window .remote-side-panel, .main-window .monitor-overview {
+    padding: 18px;
+    border-radius: 17px;
+    background: alpha(mix(@window_bg_color,#7698a8,.16),.88);
+    border: 1px solid alpha(@window_fg_color,.12);
+}
+.main-window .monitor-overview .monitor-card { min-width: 0; padding: 12px; }
+.main-window .monitor-overview .monitor-cpu { background: alpha(@yellow_3,.11); }
+.main-window .monitor-overview .monitor-memory { background: alpha(@blue_3,.11); }
+.main-window .monitor-overview .monitor-bandwidth { background: alpha(@green_3,.11); }
+.main-window .monitor-overview .monitor-thermal { background: alpha(@red_3,.11); }
+
+.main-window .discovery-local-card, .main-window .discovery-recent-card {
+    padding: 14px 18px; border-radius: 12px;
+    background: alpha(mix(@window_bg_color,#7698a8,.16),.82);
+    border: 1px solid alpha(@window_fg_color,.12);
+}
+.main-window .discovery-local-card image { color: @blue_3; }
+
+.main-window .remote-layout .remote-preview {
+    min-height: 250px;
+    padding: 62px 18px 28px;
+    border-radius: 13px;
+    border: 1px solid alpha(@window_fg_color,.09);
+    background: alpha(@window_bg_color,.48);
+}
+.main-window .settings-detail-material .permission-row { padding-top: 1px; padding-bottom: 1px; }

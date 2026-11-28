@@ -2867,6 +2867,7 @@ mod tests {
         };
         let transaction = crate::p2p::ApprovedPeerTrustTransaction {
             pairing: crate::p2p::ValidatedPairingIdentity {
+                transcript_hash: vec![0; 32],
                 peer,
                 kem_public_keys: HashMap::new(),
                 verification_code: "123456".to_string(),

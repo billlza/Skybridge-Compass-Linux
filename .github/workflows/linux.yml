@@ -36,9 +36,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential clang cmake pkg-config patch libclang-dev libssl-dev \
-            libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
+            libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
-            xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool
+            xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool python3-pil
       - name: Record pinned compiler and native libraries
         run: |
           rustup show active-toolchain
@@ -72,3 +72,13 @@ jobs:
         run: |
           dbus-run-session -- cargo test --manifest-path vendor/ksni/Cargo.toml --lib --test tokio --locked -- --test-threads=1
           cargo check --manifest-path vendor/ksni/Cargo.toml --examples --locked
+
+      - name: Check that GTK renders independently of reference images
+        run: |
+          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
+            /usr/bin/python3 scripts/test_ui_capture_independence.py target/release/skybridge-compass
+      - name: Compare all rendered desktop fixtures with their Mac references
+        run: |
+          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
+            /usr/bin/python3 scripts/capture_ui_baseline.py --skip-build --profile release \
+              --ubuntu-dir "$RUNNER_TEMP/linux-ui/screens" --out-dir "$RUNNER_TEMP/linux-ui/comparison"

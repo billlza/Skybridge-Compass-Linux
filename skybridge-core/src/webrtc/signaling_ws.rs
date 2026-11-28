@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{Sink, SinkExt, StreamExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{
     Error as WebSocketError, Message,
@@ -427,15 +427,49 @@ impl WebRtcSignalingSender {
     }
 }
 
+#[derive(Clone)]
+enum SignalingShutdown {
+    Close,
+    Leave {
+        local: String,
+        peer: String,
+        control_end: Option<watch::Receiver<bool>>,
+        deadline: tokio::time::Instant,
+    },
+}
+
+fn request_signaling_shutdown(
+    sender: &watch::Sender<Option<SignalingShutdown>>,
+    request: SignalingShutdown,
+) {
+    sender.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(request);
+        true
+    });
+}
+
 /// Bounded signaling receiver. A terminal transport error is delivered exactly
 /// once and invalidates every envelope that remained queued behind it.
 pub(crate) struct WebRtcSignalingReceiver {
     receiver: mpsc::Receiver<BufferedInboundEnvelope>,
     terminal: watch::Receiver<Option<WebRtcSignalingTransportError>>,
     terminal_delivered: bool,
+    shutdown: watch::Sender<Option<SignalingShutdown>>,
 }
 
 impl WebRtcSignalingReceiver {
+    /// The session driver has accepted the peer's departure. Keep the inbox alive
+    /// until the worker closes its socket, even if the handle owner joins later.
+    /// Late queued envelopes cannot reopen a terminal session. The task owner
+    /// still receives the original close, I/O, or protocol error from the worker.
+    pub(crate) async fn finish_after_peer_leave(&mut self) {
+        request_signaling_shutdown(&self.shutdown, SignalingShutdown::Close);
+        while self.receiver.recv().await.is_some() {}
+    }
+
     pub(crate) async fn recv(
         &mut self,
     ) -> Option<Result<WebRtcSignalingEnvelope, WebRtcSignalingTransportError>> {
@@ -472,20 +506,36 @@ impl WebRtcSignalingReceiver {
 /// Owning signaling task handle with explicit graceful-close and abort-and-wait
 /// paths. Dropping it is only a cancellation fallback.
 pub(crate) struct WebRtcSignalingTask {
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: watch::Sender<Option<SignalingShutdown>>,
     task: Option<JoinHandle<Result<(), WebRtcSignalingTransportError>>>,
 }
 
 impl WebRtcSignalingTask {
     pub(crate) async fn close(mut self) -> Result<(), WebRtcSignalingTransportError> {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        request_signaling_shutdown(&self.shutdown, SignalingShutdown::Close);
+        self.wait(false).await
+    }
+
+    pub(crate) async fn close_with_leave(
+        mut self,
+        local: String,
+        peer: String,
+        control_end: Option<watch::Receiver<bool>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), WebRtcSignalingTransportError> {
+        request_signaling_shutdown(
+            &self.shutdown,
+            SignalingShutdown::Leave {
+                local,
+                peer,
+                control_end,
+                deadline,
+            },
+        );
         self.wait(false).await
     }
 
     pub(crate) async fn abort_and_wait(mut self) -> Result<(), WebRtcSignalingTransportError> {
-        self.shutdown.take();
         let Some(task) = self.task.as_ref() else {
             return Ok(());
         };
@@ -588,7 +638,7 @@ impl WebRtcSignalingClient {
         let outbound_byte_budget = Arc::new(Semaphore::new(MAX_OUTBOUND_RETAINED_BYTES));
         let inbound_byte_budget = Arc::new(Semaphore::new(MAX_INBOUND_RETAINED_BYTES));
         let (terminal_tx, terminal_rx) = watch::channel(None);
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(None);
         let worker_terminal = terminal_tx.clone();
         let worker_expected_session_id = Arc::clone(&expected_session_id);
         let task = tokio::spawn(async move {
@@ -623,9 +673,10 @@ impl WebRtcSignalingClient {
                 receiver: in_rx,
                 terminal: terminal_tx.subscribe(),
                 terminal_delivered: false,
+                shutdown: shutdown_tx.clone(),
             },
             task: WebRtcSignalingTask {
-                shutdown: Some(shutdown_tx),
+                shutdown: shutdown_tx,
                 task: Some(task),
             },
         })
@@ -654,7 +705,7 @@ async fn run_signaling_worker<S>(
     inbound: mpsc::Sender<BufferedInboundEnvelope>,
     terminal_sender: watch::Sender<Option<WebRtcSignalingTransportError>>,
     mut terminal_receiver: watch::Receiver<Option<WebRtcSignalingTransportError>>,
-    mut shutdown: oneshot::Receiver<()>,
+    mut shutdown: watch::Receiver<Option<SignalingShutdown>>,
     policy: SignalingWorkerPolicy,
 ) -> Result<(), WebRtcSignalingTransportError>
 where
@@ -673,7 +724,29 @@ where
                     return fail_worker(&mut write, &terminal_sender, error).await;
                 }
             }
-            _ = &mut shutdown => {
+            // Only retirement publishes a change to this latched shutdown request.
+            _ = shutdown.changed() => {
+                let request = shutdown.borrow_and_update().clone();
+                if let Some(SignalingShutdown::Leave { local, peer, control_end, deadline }) = request {
+                    let departure = directed_departure(&policy.expected_session_id, local, peer, protocol.bound);
+                    let text = match departure {
+                        Ok(text) => text,
+                        Err(error) => return fail_worker(&mut write, &terminal_sender, error).await,
+                    };
+                    if let Err(error) = send_websocket_message(&mut write, Message::Text(text.into()), CLOSE_SEND_TIMEOUT, WebRtcSignalingTransportError::SendTimedOut).await {
+                        return fail_worker(&mut write, &terminal_sender, error).await;
+                    }
+                    debug!(target: "skybridge_departure", "Directed WebRTC departure flushed");
+                    // The signaling broker may still be routing LEAVE after the socket write completes.
+                    // Keep this exact bound socket and SCTP owner alive until the peer closes or our deadline expires.
+                    if let Some(mut control_end) = control_end {
+                        let observed = matches!(
+                            tokio::time::timeout_at(deadline, control_end.wait_for(|done| *done)).await,
+                            Ok(Ok(_))
+                        );
+                        debug!(target: "skybridge_departure", observed, "WebRTC departure peer control observation completed");
+                    }
+                }
                 return match send_close_frame(&mut write).await {
                     Ok(()) => Ok(()),
                     Err(error) => {
@@ -926,6 +999,30 @@ where
         })
 }
 
+/// A retirement message can only use the identifiers of the same bound worker.
+fn directed_departure(
+    room: &str,
+    local: String,
+    peer: String,
+    bound: bool,
+) -> Result<String, WebRtcSignalingTransportError> {
+    use super::{WebRtcSignalingType, normalize_device_id};
+    if !bound
+        || local == peer
+        || normalize_device_id(&local).as_deref() != Some(local.as_str())
+        || normalize_device_id(&peer).as_deref() != Some(peer.as_str())
+    {
+        return Err(WebRtcSignalingTransportError::ProtocolViolation(
+            "unbound or invalid departure owner",
+        ));
+    }
+    let mut envelope =
+        WebRtcSignalingEnvelope::new(room.to_owned(), local, WebRtcSignalingType::Leave);
+    envelope.to = Some(peer);
+    serde_json::to_string(&envelope)
+        .map_err(|error| WebRtcSignalingTransportError::Serialization(error.to_string()))
+}
+
 async fn send_outbound_frame<S>(
     write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     frame: BufferedOutboundFrame,
@@ -1155,7 +1252,8 @@ mod tests {
 
     use super::*;
     use tokio::net::TcpListener;
-    use tokio::time::{Duration, timeout};
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, Instant, timeout};
 
     use crate::webrtc::WebRtcSignalingType;
 
@@ -1974,6 +2072,171 @@ mod tests {
         assert!(server.await.unwrap());
     }
 
+    #[test]
+    fn departure_requires_a_bound_distinct_canonical_recipient() {
+        let local = "original-local-device";
+        let peer = "original-remote-device";
+        for (from, to, bound) in [
+            (local, peer, false),
+            (local, local, true),
+            (local, "", true),
+            ("invalid", peer, true),
+            (local, " original-remote-device", true),
+        ] {
+            assert!(directed_departure("session-1", from.into(), to.into(), bound).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_departure_writes_the_directed_leave_before_the_socket_close() {
+        let (url, listener) = local_server().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket
+                .send(Message::Text(
+                    r#"{"type":"bound","sessionId":"session-1"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            // An acknowledged incoming frame proves the worker has processed the binding.
+            let event = envelope_with_sdp("ready".into());
+            websocket
+                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                .await
+                .unwrap();
+            let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(2), websocket.next())
+                .await
+                .unwrap()
+            else {
+                panic!("expected directed leave first");
+            };
+            let leave: WebRtcSignalingEnvelope = serde_json::from_str(&text).unwrap();
+            assert_eq!(leave.session_id, "session-1");
+            assert_eq!(leave.from, "original-local-device");
+            assert_eq!(leave.to.as_deref(), Some("original-remote-device"));
+            assert_eq!(leave.msg_type, WebRtcSignalingType::Leave);
+            assert!(leave.auth_token.is_none() && leave.payload.is_none());
+            assert!(matches!(
+                timeout(Duration::from_secs(2), websocket.next()).await,
+                Ok(Some(Ok(Message::Close(_))))
+            ));
+        });
+        let client = WebRtcSignalingClient::connect(client_config(url), "session-1")
+            .await
+            .unwrap();
+        let (_sender, mut receiver, task) = client.split();
+        receiver.recv().await.unwrap().unwrap();
+        task.close_with_leave(
+            "original-local-device".into(),
+            "original-remote-device".into(),
+            None,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_departure_keeps_its_socket_until_the_original_control_channel_ends() {
+        let (ended, control_end) = watch::channel(false);
+        let (url, listener) = local_server().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket
+                .send(Message::Text(
+                    r#"{"type":"bound","sessionId":"session-1"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            // An acknowledged incoming frame proves the worker has processed the binding.
+            let event = envelope_with_sdp("ready".into());
+            websocket
+                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                .await
+                .unwrap();
+            let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(2), websocket.next())
+                .await
+                .unwrap()
+            else {
+                panic!("expected directed leave first");
+            };
+            let leave: WebRtcSignalingEnvelope = serde_json::from_str(&text).unwrap();
+            assert_eq!(leave.session_id, "session-1");
+            assert_eq!(leave.from, "original-local-device");
+            assert_eq!(leave.to.as_deref(), Some("original-remote-device"));
+            assert_eq!(leave.msg_type, WebRtcSignalingType::Leave);
+            assert!(leave.auth_token.is_none() && leave.payload.is_none());
+            assert!(
+                timeout(Duration::from_millis(50), websocket.next())
+                    .await
+                    .is_err(),
+                "the handle closed signaling before the authenticated peer retired its control channel"
+            );
+            ended.send_replace(true);
+            assert!(matches!(
+                timeout(Duration::from_secs(2), websocket.next()).await,
+                Ok(Some(Ok(Message::Close(_))))
+            ));
+        });
+        let client = WebRtcSignalingClient::connect(client_config(url), "session-1")
+            .await
+            .unwrap();
+        let (_sender, mut receiver, task) = client.split();
+        receiver.recv().await.unwrap().unwrap();
+        task.close_with_leave(
+            "original-local-device".into(),
+            "original-remote-device".into(),
+            Some(control_end),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_leave_can_finish_before_the_handle_owner_joins_signaling() {
+        let (url, listener) = local_server().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket
+                .send(Message::Text(
+                    r#"{"type":"bound","sessionId":"session-1"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            let leave = WebRtcSignalingEnvelope::new(
+                "session-1".into(),
+                "device-1".into(),
+                WebRtcSignalingType::Leave,
+            );
+            websocket
+                .send(Message::Text(serde_json::to_string(&leave).unwrap().into()))
+                .await
+                .unwrap();
+            matches!(
+                timeout(Duration::from_secs(2), websocket.next()).await,
+                Ok(Some(Ok(Message::Close(_))))
+            )
+        });
+        let client = WebRtcSignalingClient::connect(client_config(url), "session-1")
+            .await
+            .unwrap();
+        let (_sender, mut receiver, task) = client.split();
+        let leave = receiver.recv().await.unwrap().unwrap();
+        assert!(matches!(leave.msg_type, WebRtcSignalingType::Leave));
+        timeout(Duration::from_secs(2), receiver.finish_after_peer_leave())
+            .await
+            .unwrap();
+        drop(receiver);
+        assert!(server.await.unwrap());
+        task.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_close_sends_close_and_awaits_worker() {
         let (url, listener) = local_server().await;
@@ -2006,14 +2269,14 @@ mod tests {
         }
 
         let (worker_dropped_tx, worker_dropped_rx) = oneshot::channel();
-        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(None);
         let worker = tokio::spawn(async move {
             let _drop_signal = WorkerDropSignal(Some(worker_dropped_tx));
             std::future::pending::<()>().await;
             Ok::<(), WebRtcSignalingTransportError>(())
         });
         let task = WebRtcSignalingTask {
-            shutdown: Some(shutdown_tx),
+            shutdown: shutdown_tx,
             task: Some(worker),
         };
 

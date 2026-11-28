@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Start a private X server on a host whose xkbcomp is in a user-owned sysroot.
+
+Only the X server needs the path binding. Applications, D-Bus and all checks
+run as normal children of this process, outside the display server's PRoot.
+"""
+import argparse
+import contextlib
+import os
+from pathlib import Path
+import secrets
+import select
+import shlex
+import signal
+import struct
+import sys
+import subprocess
+import tempfile
+
+
+def field(value):
+    return struct.pack("!H", len(value)) + value
+
+
+def stop_server(server):
+    # Xvfb and its path-binding helper are in a dedicated process group.
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(server.pid, signum)
+        try:
+            server.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            continue
+        # The helper may exit before Xvfb.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(server.pid, signal.SIGKILL)
+        return
+    server.wait(timeout=2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-a", action="store_true", help="allocate a free display")
+    parser.add_argument("-e", default=os.devnull, help="X server error log")
+    parser.add_argument("-s", default="-screen 0 1280x800x24 -nolisten tcp")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    # xvfb-run accepts "-s" followed by a string starting with "-screen".
+    # Collapse that pair before argparse considers server options its own.
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        if argv[i] in ("-s", "-e") and i + 1 < len(argv):
+            argv[i:i + 2] = [argv[i] + "=" + argv[i + 1]]
+        if argv[i] == "--":
+            break
+        i += 1
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.error("a command is required")
+    server_args = shlex.split(args.s)
+    if "-ac" in server_args or "-listen" in server_args:
+        parser.error("this runner requires an authenticated, local-only X server")
+    xserver = Path(os.environ["SKYBRIDGE_XVFB"]).resolve(strict=True)
+    xkbcomp = Path(os.environ["SKYBRIDGE_XKBCOMP"]).resolve(strict=True)
+    helper = Path(os.environ["SKYBRIDGE_DISPLAY_PROOT"]).resolve(strict=True)
+    with tempfile.TemporaryDirectory() as tmp, open(args.e, "ab") as log:
+        auth = Path(tmp, "Xauthority")
+        # Xvfb chooses its number via -displayfd. Match that local display with
+        # a FamilyWild record held only by this runner and its client process.
+        record = b"\xff\xff" + field(b"") + field(b"") + field(b"MIT-MAGIC-COOKIE-1")
+        with auth.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(record + field(secrets.token_bytes(16)))
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                server = subprocess.Popen(
+                    [helper, "-b", f"{xkbcomp}:/usr/bin/xkbcomp", xserver,
+                     "-displayfd", str(write_fd), "-auth", auth, "-noreset",
+                     *server_args, "-nolisten", "tcp"],
+                    stdout=log, stderr=log, pass_fds=(write_fd,), start_new_session=True,
+                )
+            finally:
+                os.close(write_fd)
+            try:
+                if not select.select([read_fd], [], [], 15)[0]:
+                    raise RuntimeError("Xvfb did not announce its display within 15 seconds")
+                number = os.read(read_fd, 32).strip()
+                if not number.isdigit():
+                    raise RuntimeError("Xvfb exited before announcing a display")
+                env = dict(os.environ, DISPLAY=":" + number.decode(), XAUTHORITY=str(auth))
+                result = subprocess.run(args.command, env=env, check=False).returncode
+                return result if result >= 0 else 128 - result
+            finally:
+                stop_server(server)
+        finally:
+            os.close(read_fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

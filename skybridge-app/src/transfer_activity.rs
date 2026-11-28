@@ -9,6 +9,8 @@ use std::{
 };
 
 pub(crate) struct Controller {
+    settings: super::RuntimeSettings,
+    history: Rc<super::transfer_history::Archive>,
     runtime: Arc<tokio::runtime::Runtime>,
     engine: Arc<FileTransferEngine>,
     page: Rc<TransfersPage>,
@@ -19,12 +21,16 @@ pub(crate) struct Controller {
 }
 impl Controller {
     pub fn new(
+        history: Rc<super::transfer_history::Archive>,
+        settings: super::RuntimeSettings,
         runtime: Arc<tokio::runtime::Runtime>,
         engine: Arc<FileTransferEngine>,
         page: Rc<TransfersPage>,
         dashboard: &Rc<DashboardPage>,
     ) -> Rc<Self> {
         let owner = Rc::new(Self {
+            history,
+            settings,
             runtime,
             engine,
             page,
@@ -62,6 +68,18 @@ impl Controller {
             owner.task.borrow_mut().take();
             match result {
                 Ok((transfers, total)) => {
+                    owner.history.enable(
+                        owner
+                            .settings
+                            .require_current()
+                            .is_ok_and(|s| s.transfer.keep_history),
+                    );
+                    owner.history.add(
+                        transfers
+                            .iter()
+                            .rev()
+                            .filter_map(super::transfer_history::Entry::outgoing),
+                    );
                     owner.page.update_transfers(&transfers, total);
                     if let Some(dashboard) = owner.dashboard.upgrade() {
                         dashboard.update_transfer_count(total);

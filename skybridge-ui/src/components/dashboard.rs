@@ -93,6 +93,8 @@ pub fn build_dashboard_scaffold(variant: ShellVariant) -> DashboardScaffoldParts
         .build();
 
     if matches!(variant, ShellVariant::Capture) {
+        panel_grid.set_column_homogeneous(false);
+        top_right_slot.set_hexpand(false);
         top_right_slot.set_width_request(400);
     }
 

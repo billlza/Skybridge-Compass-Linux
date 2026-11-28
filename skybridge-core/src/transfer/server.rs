@@ -484,8 +484,14 @@ where
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing save path")
     })?;
     let governor = engine.inbound_governor();
-    let mut transaction =
-        AtomicInboundFile::create(path, decision.overwrite, spec, &governor).await?;
+    let mut transaction = AtomicInboundFile::create_with_policy(
+        path,
+        decision.overwrite,
+        spec,
+        &governor,
+        engine.config().local_policy,
+    )
+    .await?;
 
     for expected_index in 0..total_chunks {
         let (t, payload) = read_mac_lan_frame(&mut stream, MAC_LAN_MAX_MESSAGE_BYTES).await?;

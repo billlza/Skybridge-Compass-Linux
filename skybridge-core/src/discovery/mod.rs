@@ -5,7 +5,9 @@
 
 mod manager;
 mod mdns;
+mod service_catalog;
 mod types;
+pub use service_catalog::{CatalogService, scan_catalog, service_type};
 
 pub use manager::{DeviceDiscoveryManager, DiscoveryConfig};
 pub use mdns::{MdnsBrowser, SERVICE_TYPE};

@@ -148,6 +148,30 @@ fn validate_message_a_length(
     Ok(())
 }
 
+fn queue_handshake_response(
+    transport: ApplicationTransport,
+    driver: &mut HandshakeDriver,
+    response: HandshakeMessage,
+    events: &mut Vec<CrossNetworkInbound>,
+) -> Result<(), P2PError> {
+    let is_message_b = matches!(&response, HandshakeMessage::MessageB(_));
+    let first = encode_outbound_handshake_message(&response)?;
+    // The receiver waits for both B and this proof before returning its own
+    // Finished. Never publish session keys merely because these frames were queued.
+    let finished = if transport == ApplicationTransport::WebRtc && is_message_b {
+        Some(encode_outbound_handshake_message(
+            &driver.take_responder_finished()?,
+        )?)
+    } else {
+        None
+    };
+    events.push(CrossNetworkInbound::OutboundFrame(first));
+    if let Some(frame) = finished {
+        events.push(CrossNetworkInbound::OutboundFrame(frame));
+    }
+    Ok(())
+}
+
 fn encode_outbound_handshake_message(message: &HandshakeMessage) -> Result<Vec<u8>, P2PError> {
     let payload = message.to_bytes();
     validate_message_a_length(message, payload.len())?;
@@ -588,6 +612,37 @@ impl CrossNetworkChannel {
         if let Some(driver) = self.rekey_driver.as_mut() {
             driver.set_expected_peer_fingerprint(Some(fingerprint));
         }
+    }
+
+    /// Confirm only a JOIN whose authority and KEM inventory are already installed on this channel.
+    #[cfg(feature = "webrtc")]
+    pub(crate) async fn sign_join_receipt(
+        &self,
+        room: &str,
+        sender: &str,
+        join: &crate::webrtc::join_bootstrap::JoinBootstrap,
+    ) -> Result<Vec<u8>, &'static str> {
+        use crate::crypto::{MlDsa65Provider, SignatureProvider};
+        if join.algorithm != SignatureAlgorithm::MlDsa65
+            || self.expected_peer_fingerprint.as_deref() != Some(&join.fingerprint)
+            || self.peer_device_id.as_deref() != Some(sender)
+            || self.peer_kem_public_keys.is_empty()
+            || self
+                .peer_kem_public_keys
+                .iter()
+                .any(|(suite, key)| join.keys.get(suite) != Some(key))
+        {
+            return Err("join receipt differs from the installed peer authority or KEM inventory");
+        }
+        let key = self
+            .local_identity
+            .signing_private_key(join.algorithm)
+            .ok_or("join receipt signing authority unavailable")?;
+        let transcript = join.receipt_transcript(room, sender, self.local_identity.device_id())?;
+        MlDsa65Provider::new()
+            .sign(&transcript, key)
+            .await
+            .map_err(|_| "join receipt signing failed")
     }
 
     /// Provide peer KEM public keys to enable PQC handshake.
@@ -1148,13 +1203,17 @@ impl CrossNetworkChannel {
                 };
 
                 if let Some(response) = response {
-                    let encoded = match encode_outbound_handshake_message(&response) {
-                        Ok(encoded) => encoded,
-                        Err(error) => {
-                            return Err(self.terminalize_active_rekey_error(error));
-                        }
-                    };
-                    out.push(CrossNetworkInbound::OutboundFrame(encoded));
+                    let driver = self.rekey_driver.as_mut().ok_or_else(|| {
+                        P2PError::Protocol("missing active rekey response owner".into())
+                    })?;
+                    if let Err(error) = queue_handshake_response(
+                        self.application_transport,
+                        driver,
+                        response,
+                        &mut out,
+                    ) {
+                        return Err(self.terminalize_active_rekey_error(error));
+                    }
                 }
 
                 let rekey_failed = self
@@ -1260,9 +1319,12 @@ impl CrossNetworkChannel {
             validate_message_a_length(&hm, frame.len())?;
             let response = self.driver.process_message(hm).await?;
             if let Some(response) = response {
-                out.push(CrossNetworkInbound::OutboundFrame(
-                    encode_outbound_handshake_message(&response)?,
-                ));
+                queue_handshake_response(
+                    self.application_transport,
+                    &mut self.driver,
+                    response,
+                    &mut out,
+                )?;
             }
 
             // If handshake just completed, publish keys.
@@ -1704,7 +1766,25 @@ mod tests {
         let mut message_b = None;
         for event in responder_events {
             match event {
-                CrossNetworkInbound::OutboundFrame(bytes) => message_b = Some(bytes),
+                CrossNetworkInbound::OutboundFrame(bytes) => {
+                    let packet = HandshakeMessage::from_bytes(
+                        unwrap_handshake_padding_p1_if_needed(&bytes).unwrap(),
+                    )
+                    .unwrap();
+                    match packet {
+                        HandshakeMessage::MessageB(_) => {
+                            assert!(message_b.replace(bytes).is_none());
+                        }
+                        HandshakeMessage::Finished(finished) => {
+                            assert!(message_b.is_some());
+                            assert_eq!(
+                                finished.direction,
+                                crate::p2p::messages::FinishedDirection::ResponderToInitiator
+                            );
+                        }
+                        _ => panic!("unexpected responder rekey message"),
+                    }
+                }
                 CrossNetworkInbound::HandshakeEstablished(_)
                 | CrossNetworkInbound::RekeyCommitted(_) => {
                     panic!("responder published keys before Finished verification")
@@ -1793,6 +1873,70 @@ mod tests {
             unwrap_traffic_padding_p2_if_needed(invalid_p2),
             Err(P2PError::InvalidMessage(message)) if message.contains("only 3 are available")
         ));
+    }
+
+    #[tokio::test]
+    async fn webrtc_responder_sends_server_finished_after_b_without_admitting_application_data() {
+        let policy = HandshakePolicy::default();
+        let mut a = CrossNetworkChannel::new_initiator(
+            make_identity("initiator-awaits-server-proof"),
+            policy,
+        )
+        .unwrap();
+        let mut b = CrossNetworkChannel::new_responder(
+            make_identity("responder-sends-server-proof"),
+            policy,
+        )
+        .unwrap();
+        let request = a.start_handshake().await.unwrap();
+        let response = b
+            .push_inbound_chunk(&encode_frame(&request).unwrap())
+            .await
+            .unwrap();
+        let [
+            CrossNetworkInbound::OutboundFrame(message_b),
+            CrossNetworkInbound::OutboundFrame(server_finished),
+        ] = response.as_slice()
+        else {
+            panic!("WebRTC responder must deliver MessageB and Finished in order")
+        };
+        let decode = |bytes: &[u8]| {
+            HandshakeMessage::from_bytes(unwrap_handshake_padding_p1_if_needed(bytes).unwrap())
+                .unwrap()
+        };
+        assert!(matches!(decode(message_b), HandshakeMessage::MessageB(_)));
+        assert!(
+            matches!(decode(server_finished),HandshakeMessage::Finished(f) if f.direction==crate::p2p::messages::FinishedDirection::ResponderToInitiator)
+        );
+        assert!(!b.is_established());
+        assert!(b.session_keys().is_none());
+        let client = a
+            .push_inbound_chunk(&encode_frame(message_b).unwrap())
+            .await
+            .unwrap();
+        let [CrossNetworkInbound::OutboundFrame(client_finished)] = client.as_slice() else {
+            panic!("expected the client Finished")
+        };
+        assert!(!a.is_established());
+        assert!(
+            a.push_inbound_chunk(&encode_frame(server_finished).unwrap())
+                .await
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, CrossNetworkInbound::HandshakeEstablished(_)))
+        );
+        assert!(!b.is_established());
+        let terminal = b
+            .push_inbound_chunk(&encode_frame(client_finished).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                terminal.as_slice(),
+                [CrossNetworkInbound::HandshakeEstablished(_)]
+            ),
+            "no duplicate server Finished after confirmation"
+        );
     }
 
     #[tokio::test]
@@ -2369,22 +2513,23 @@ mod tests {
         }
         responder.set_peer_kem_public_keys(initiator_identity.kem_public_key_map());
 
-        let mut pending_to_responder = vec![message_a];
-        let mut pending_to_initiator = Vec::new();
+        // Ordered data-channel delivery keeps B before the peer Finished.
+        let mut pending_to_responder = std::collections::VecDeque::from([message_a]);
+        let mut pending_to_initiator = std::collections::VecDeque::new();
         let mut initiator_witnessed_tentative = false;
 
         for _ in 0..20 {
-            while let Some(frame) = pending_to_responder.pop() {
+            while let Some(frame) = pending_to_responder.pop_front() {
                 let framed = encode_frame(&frame).unwrap();
                 let out_r = responder.push_inbound_chunk(&framed).await.unwrap();
                 for event in out_r {
                     if let CrossNetworkInbound::OutboundFrame(bytes) = event {
-                        pending_to_initiator.push(bytes);
+                        pending_to_initiator.push_back(bytes);
                     }
                 }
             }
 
-            while let Some(frame) = pending_to_initiator.pop() {
+            while let Some(frame) = pending_to_initiator.pop_front() {
                 let framed = encode_frame(&frame).unwrap();
                 let out_i = initiator.push_inbound_chunk(&framed).await.unwrap();
                 if initiator.tentative_rekey_transport.is_some() {
@@ -2399,7 +2544,7 @@ mod tests {
                 }
                 for event in out_i {
                     if let CrossNetworkInbound::OutboundFrame(bytes) = event {
-                        pending_to_responder.push(bytes);
+                        pending_to_responder.push_back(bytes);
                     }
                 }
             }

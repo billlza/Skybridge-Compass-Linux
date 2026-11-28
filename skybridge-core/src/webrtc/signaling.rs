@@ -255,6 +255,20 @@ pub(crate) struct WebRtcSignalingPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kem_public_keys: Option<Vec<crate::p2p::KemPublicKeyInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) join_receipt_version: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::serde_bytes_flex::opt_canonical_base64"
+    )]
+    pub(crate) join_receipt_nonce: Option<Vec<u8>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::serde_bytes_flex::opt_canonical_base64"
+    )]
+    pub(crate) join_receipt_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) os_version: Option<String>,

@@ -27,7 +27,7 @@ RUN sed -i '\|^path-exclude=/usr/share/man/\*$|d' /etc/dpkg/dpkg.cfg.d/excludes 
         libavformat-dev \
         libavutil-dev \
         libclang-dev \
-        libgtk-4-dev \
+        libgtk-4-dev libegl-dev libgles-dev libcairo2-dev \
         libpipewire-0.3-dev \
         libssl-dev \
         libswscale-dev \

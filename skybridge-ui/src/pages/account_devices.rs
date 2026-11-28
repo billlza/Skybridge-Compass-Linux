@@ -159,7 +159,7 @@ impl AccountDevicesPanel {
                     Some("ios" | "ipados" | "android") => "phone-symbolic",
                     _ => "computer-symbolic",
                 });
-                icon.set_pixel_size(24);
+                crate::theme::set_icon_size(&icon, 24);
                 icon.add_css_class("status-good");
                 row.append(&icon);
                 let column = gtk::Box::new(gtk::Orientation::Vertical, 2);

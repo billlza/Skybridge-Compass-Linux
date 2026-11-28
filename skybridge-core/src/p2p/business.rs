@@ -384,6 +384,9 @@ impl std::fmt::Debug for ProtocolIdentityPublicKeyInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingIdentityExchangePayload {
+    /// Authenticated optional capabilities for this handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
     /// Account display name supplied by the authenticated session, never an email fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_display_name: Option<String>,
@@ -810,6 +813,7 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_omits_optional_nil_fields() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            capabilities: None,
             account_display_name: None,
             nebula_id: None,
             protocol_identity_public_keys: None,
@@ -845,6 +849,7 @@ mod tests {
     #[test]
     fn pairing_identity_exchange_serializes_remote_video_formats_when_present() {
         let msg = AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+            capabilities: None,
             account_display_name: None,
             nebula_id: None,
             protocol_identity_public_keys: None,
@@ -916,6 +921,7 @@ mod tests {
         assert_eq!(
             decoded,
             AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+                capabilities: None,
                 account_display_name: None,
                 nebula_id: None,
                 protocol_identity_public_keys: None,

@@ -3,8 +3,15 @@
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
+use super::monitor_history::History;
 use crate::components::build_shell_header;
+use crate::settings::MonitorSettings;
 use crate::utils;
+use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    time::Instant,
+};
 
 /// Snapshot used by the monitor page.
 #[derive(Debug, Clone)]
@@ -15,8 +22,14 @@ pub struct MonitorSnapshot {
     pub memory_percent: Option<f64>,
     /// Network throughput in Mbps.
     pub network_mbps: Option<f64>,
+    pub network_rates: Option<(f64, f64)>,
     /// Hottest exposed hardware sensor in Celsius; absent when no reading is available.
     pub thermal_c: Option<f64>,
+    pub thermal_throttled: Option<bool>,
+    /// Used space of the root filesystem, as a percent of its reported total.
+    pub disk_percent: Option<f64>,
+    /// Highest speed reported by an exposed Linux hwmon fan.
+    pub fan_rpm: Option<f64>,
     /// Headline mode label.
     pub mode_label: String,
     /// Free-form alert lines.
@@ -29,7 +42,11 @@ impl Default for MonitorSnapshot {
             cpu_percent: None,
             memory_percent: None,
             network_mbps: None,
+            network_rates: None,
             thermal_c: None,
+            thermal_throttled: None,
+            disk_percent: None,
+            fan_rpm: None,
             mode_label: utils::text("Waiting for measurements").to_string(),
             alerts: Vec::new(),
         }
@@ -40,14 +57,28 @@ impl Default for MonitorSnapshot {
 pub struct MonitorPage {
     /// Root widget.
     pub widget: gtk::Box,
+    pub header: gtk::Box,
     top_status_label: gtk::Label,
+    sampling_button: gtk::Button,
     cpu_value: gtk::Label,
     memory_value: gtk::Label,
     network_value: gtk::Label,
     thermal_value: gtk::Label,
+    disk_value: gtk::Label,
+    fan_value: gtk::Label,
     summary_label: gtk::Label,
     bars: [gtk::ProgressBar; 3],
     lines: [gtk::Label; 3],
+    cards: [gtk::Box; 6],
+    card_rows: [gtk::Box; 2],
+    alert_label: gtk::Label,
+    settings: Rc<RefCell<MonitorSettings>>,
+    graph: gtk::Box,
+    plot: gtk::DrawingArea,
+    history: Rc<RefCell<History>>,
+    last_update: Cell<Option<Instant>>,
+    active_alerts: Cell<u8>,
+    last_snapshot: RefCell<MonitorSnapshot>,
 }
 
 impl MonitorPage {
@@ -109,11 +140,50 @@ impl MonitorPage {
             "emblem-system-symbolic",
             "monitor-card monitor-thermal",
         );
-        cards.append(&cpu_card);
-        cards.append(&memory_card);
-        cards.append(&network_card);
-        cards.append(&thermal_card);
-        content.append(&cards);
+        let (disk_card, disk_value) = Self::create_stat_card(
+            utils::localized_text("磁盘使用率", "Disk usage", "ディスク使用率"),
+            "—",
+            "drive-harddisk-symbolic",
+            "monitor-card monitor-disk",
+        );
+        let (fan_card, fan_value) = Self::create_stat_card(
+            utils::localized_text("风扇转速", "Fan speed", "ファン回転数"),
+            "—",
+            "preferences-system-symbolic",
+            "monitor-card monitor-fan",
+        );
+        let sensors = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(16)
+            .homogeneous(true)
+            .build();
+        for card in [&cpu_card, &memory_card, &network_card, &thermal_card] {
+            cards.append(card);
+        }
+        for card in [&disk_card, &fan_card] {
+            sensors.append(card);
+        }
+        let overview = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        overview.add_css_class("monitor-overview");
+        let heading = gtk::Label::builder()
+            .label(utils::localized_text(
+                "实时概览",
+                "Live Snapshot",
+                "ライブ概要",
+            ))
+            .xalign(0.)
+            .build();
+        heading.add_css_class("title-3");
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        heading.set_hexpand(true);
+        toolbar.append(&heading);
+        let sampling_button = gtk::Button::new();
+        sampling_button.add_css_class("settings-small-button");
+        sampling_button.set_action_name(Some("win.toggle-monitor-sampling"));
+        toolbar.append(&sampling_button);
+        overview.append(&toolbar);
+        overview.append(&cards);
+        content.append(&overview);
 
         let snapshot_panel = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -164,22 +234,76 @@ impl MonitorPage {
             lines.push(line);
         }
 
+        let alert_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        alert_label.add_css_class("warning");
+        snapshot_panel.append(&alert_label);
         content.append(&snapshot_panel);
+        content.append(&sensors);
+        let history = Rc::new(RefCell::new(History::default()));
+        let settings = Rc::new(RefCell::new(MonitorSettings::default()));
+        let graph = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        graph.add_css_class("feature-panel");
+        let legend = gtk::Label::new(Some(utils::localized_text(
+            "CPU（蓝） · 内存（紫）",
+            "CPU (blue) · memory (purple)",
+            "CPU（青） · メモリ（紫）",
+        )));
+        legend.set_xalign(0.);
+        graph.append(&legend);
+        let plot = gtk::DrawingArea::builder()
+            .content_height(96)
+            .hexpand(true)
+            .build();
+        plot.update_property(&[gtk::accessible::Property::Label(utils::localized_text(
+            "CPU 与内存历史趋势",
+            "CPU and memory history",
+            "CPU とメモリの履歴",
+        ))]);
+        let data = history.clone();
+        let rendering = settings.clone();
+        plot.set_draw_func(move |_, cr, w, h| {
+            if let Err(error) = data.borrow().draw(cr, w, h, &rendering.borrow()) {
+                tracing::warn!(%error,"Could not draw the host monitoring history");
+            }
+        });
+        graph.append(&plot);
+        content.append(&graph);
         scrolled.set_child(Some(&content));
         root.append(&scrolled);
 
         let page = Self {
             widget: root,
+            header: header.header,
             top_status_label,
+            sampling_button,
             cpu_value,
             memory_value,
             network_value,
             thermal_value,
+            disk_value,
+            fan_value,
             summary_label,
             bars: [bars.remove(0), bars.remove(0), bars.remove(0)],
             lines: [lines.remove(0), lines.remove(0), lines.remove(0)],
+            cards: [
+                cpu_card,
+                memory_card,
+                network_card,
+                thermal_card,
+                disk_card,
+                fan_card,
+            ],
+            card_rows: [cards, sensors],
+            alert_label,
+            settings,
+            graph,
+            plot,
+            history,
+            last_update: Cell::new(None),
+            active_alerts: Cell::new(0),
+            last_snapshot: RefCell::new(MonitorSnapshot::default()),
         };
-        page.update_snapshot(&MonitorSnapshot::default());
+        page.render(&MonitorSnapshot::default());
         page
     }
 
@@ -192,14 +316,13 @@ impl MonitorPage {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
-            .css_classes(vec![
-                "ultra-thin-material".to_string(),
-                "card".to_string(),
-                extra_class.to_string(),
-            ])
+            .css_classes(["ultra-thin-material", "card"])
             .build();
+        for class in extra_class.split_ascii_whitespace() {
+            card.add_css_class(class);
+        }
         let icon = utils::image_from_icon_name(icon_name);
-        icon.set_pixel_size(22);
+        crate::theme::set_icon_size(&icon, 22);
         icon.add_css_class("card-icon");
         card.append(&icon);
 
@@ -221,7 +344,88 @@ impl MonitorPage {
     }
 
     /// Update the shown snapshot.
-    pub fn update_snapshot(&self, snapshot: &MonitorSnapshot) {
+    pub fn update_snapshot(&self, snapshot: &MonitorSnapshot) -> bool {
+        let now = Instant::now();
+        if self
+            .settings
+            .borrow()
+            .refresh_due(self.last_update.get().map(|at| now.duration_since(at)))
+        {
+            self.last_update.set(Some(now));
+            self.history
+                .borrow_mut()
+                .push(now, snapshot, &self.settings.borrow());
+            if self.graph.is_visible() {
+                self.plot.queue_draw();
+            }
+            self.last_snapshot.replace(snapshot.clone());
+            let mask = self.render(snapshot);
+            return mask & !self.active_alerts.replace(mask) != 0;
+        }
+        false
+    }
+
+    pub fn sample_due(&self, at: Instant) -> bool {
+        self.settings.borrow().refresh_due(
+            self.last_update
+                .get()
+                .map(|last| at.saturating_duration_since(last)),
+        )
+    }
+
+    pub fn alert_message(&self) -> String {
+        self.alert_label.text().to_string()
+    }
+
+    pub fn apply_settings(&self, settings: &MonitorSettings) {
+        let previous = self.settings.replace(settings.clone());
+        self.history.borrow_mut().prune(Instant::now(), settings);
+        self.graph
+            .set_visible(settings.show_trends && (settings.show_cpu || settings.show_memory));
+        self.plot.queue_draw();
+        if previous.realtime != settings.realtime
+            || previous.interval_seconds != settings.interval_seconds
+            || previous.precision != settings.precision
+        {
+            self.last_update.set(None);
+        }
+        let visible = [
+            settings.show_cpu,
+            settings.show_memory,
+            settings.show_network,
+            settings.show_temperature,
+            settings.show_disk,
+            settings.show_fan,
+        ];
+        self.card_rows[0].set_visible(
+            settings.show_cpu
+                || settings.show_memory
+                || settings.show_network
+                || settings.show_temperature,
+        );
+        self.card_rows[1].set_visible(settings.show_disk || settings.show_fan);
+        for (card, visible) in self.cards.iter().zip(visible) {
+            card.set_visible(visible);
+        }
+        for (i, visible) in visible.into_iter().take(3).enumerate() {
+            self.lines[i].set_visible(visible);
+            self.bars[i].set_visible(visible);
+        }
+        let mask = self.render(&self.last_snapshot.borrow());
+        self.active_alerts.set(self.active_alerts.get() & mask);
+    }
+
+    pub fn history_csv(&self) -> String {
+        let mut history = self.history.borrow_mut();
+        history.prune(Instant::now(), &self.settings.borrow());
+        history.csv()
+    }
+    pub fn clear_history(&self) {
+        self.history.borrow_mut().clear();
+        self.plot.queue_draw();
+    }
+
+    fn render(&self, snapshot: &MonitorSnapshot) -> u8 {
         let number = |value: Option<f64>, unit: &str| {
             value
                 .map(|v| format!("{v:.1}{unit}"))
@@ -234,9 +438,78 @@ impl MonitorPage {
             .set_text(&number(snapshot.network_mbps, " Mb/s"));
         self.thermal_value
             .set_text(&number(snapshot.thermal_c, "°C"));
+        self.disk_value
+            .set_text(&number(snapshot.disk_percent, "%"));
+        self.fan_value.set_text(
+            &snapshot
+                .fan_rpm
+                .map_or_else(|| "—".into(), |v| format!("{v:.0} RPM")),
+        );
         self.summary_label
             .set_text(utils::text("Host measurements"));
-        self.top_status_label.set_text(&snapshot.mode_label);
+        let settings = self.settings.borrow();
+        self.sampling_button.set_label(if settings.realtime {
+            utils::localized_text("停止监控", "Stop monitoring", "監視を停止")
+        } else {
+            utils::localized_text("开始监控", "Start monitoring", "監視を開始")
+        });
+        self.top_status_label.set_text(if settings.realtime {
+            &snapshot.mode_label
+        } else {
+            utils::localized_text("监控已暂停", "Monitoring paused", "監視を一時停止中")
+        });
+        let mut alerts = Vec::new();
+        let mut active = 0u8;
+        if settings.realtime && settings.alerts {
+            if settings.throttle_alerts && snapshot.thermal_throttled == Some(true) {
+                active |= 1 << 5;
+                alerts.push(
+                    utils::localized_text(
+                        "CPU 发生热节流",
+                        "CPU thermal throttling detected",
+                        "CPUのサーマルスロットリングを検出",
+                    )
+                    .into(),
+                );
+            }
+            for (index, (value, threshold, name, unit)) in [
+                (snapshot.cpu_percent, settings.cpu_threshold, "CPU", "%"),
+                (
+                    snapshot.memory_percent,
+                    settings.memory_threshold,
+                    utils::text("Memory"),
+                    "%",
+                ),
+                (
+                    snapshot.thermal_c.filter(|_| settings.temperature_alerts),
+                    settings.temperature_threshold,
+                    utils::text("Thermal"),
+                    "°C",
+                ),
+                (
+                    snapshot.disk_percent,
+                    settings.disk_threshold,
+                    utils::localized_text("磁盘", "Disk", "ディスク"),
+                    "%",
+                ),
+                (
+                    snapshot.fan_rpm.filter(|_| settings.fan_alerts),
+                    settings.fan_threshold,
+                    utils::localized_text("风扇", "Fan", "ファン"),
+                    " RPM",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(value) = value.filter(|v| v.is_finite() && *v >= f64::from(threshold)) {
+                    active |= 1 << index;
+                    alerts.push(format!("{name} {value:.1}{unit} ≥ {threshold}{unit}"));
+                }
+            }
+        }
+        self.alert_label.set_visible(!alerts.is_empty());
+        self.alert_label.set_text(&alerts.join(" · "));
         for (bar, value) in self.bars.iter().zip([
             snapshot.cpu_percent.map(|v| v / 100.0),
             snapshot.memory_percent.map(|v| v / 100.0),
@@ -250,6 +523,7 @@ impl MonitorPage {
         for (index, line) in self.lines.iter().enumerate() {
             line.set_text(snapshot.alerts.get(index).map(String::as_str).unwrap_or(""));
         }
+        active
     }
 }
 

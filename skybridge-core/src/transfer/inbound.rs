@@ -397,6 +397,8 @@ pub struct AtomicInboundFile {
     last_chunk: Option<AcceptedChunk>,
     committed: bool,
     _reservation: InboundReservation,
+    _sleep: Option<super::SleepLease>,
+    scan: Option<super::FileScanLevel>,
 }
 
 #[derive(Debug)]
@@ -455,6 +457,21 @@ impl AtomicInboundFile {
         Self::create_at_temp_path(final_path, temp_path, overwrite, spec, governor).await
     }
 
+    /// Prepare a protected partial file and acquire desktop policy before accepting any content.
+    pub async fn create_with_policy(
+        final_path: PathBuf,
+        overwrite: bool,
+        spec: InboundTransferSpec,
+        governor: &InboundTransferGovernor,
+        policy: super::LocalFilePolicy,
+    ) -> io::Result<Self> {
+        let lease = super::SleepLease::acquire(policy.keep_awake).await?;
+        let mut transaction = Self::create(final_path, overwrite, spec, governor).await?;
+        transaction._sleep = lease;
+        transaction.scan = policy.scan;
+        Ok(transaction)
+    }
+
     async fn create_at_temp_path(
         final_path: PathBuf,
         temp_path: PathBuf,
@@ -471,11 +488,11 @@ impl AtomicInboundFile {
             ));
         }
         let reservation = governor.try_reserve(spec.file_size)?;
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&temp_path).await?;
         Ok(Self {
             spec,
             final_path,
@@ -488,6 +505,8 @@ impl AtomicInboundFile {
             last_chunk: None,
             committed: false,
             _reservation: reservation,
+            _sleep: None,
+            scan: None,
         })
     }
 
@@ -616,8 +635,23 @@ impl AtomicInboundFile {
         transfer_id: &str,
         expected_file_sha256: &[u8],
     ) -> io::Result<CommittedInboundFile> {
-        let expected_file_sha256 = decode_sha256_bytes(expected_file_sha256)?;
-        self.commit_internal(transfer_id, Some(expected_file_sha256))
+        self.commit_with_authority(transfer_id, expected_file_sha256, || async { Ok(()) })
+            .await
+    }
+
+    /// Revalidate external session ownership after any local scan and before publication.
+    pub async fn commit_with_authority<F, Fut>(
+        self,
+        transfer_id: &str,
+        expected_file_sha256: &[u8],
+        authority: F,
+    ) -> io::Result<CommittedInboundFile>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        let hash = decode_sha256_bytes(expected_file_sha256)?;
+        self.commit_internal(transfer_id, Some(hash), authority)
             .await
     }
 
@@ -625,14 +659,20 @@ impl AtomicInboundFile {
         self,
         transfer_id: &str,
     ) -> io::Result<CommittedInboundFile> {
-        self.commit_internal(transfer_id, None).await
+        self.commit_internal(transfer_id, None, || async { Ok(()) })
+            .await
     }
 
-    async fn commit_internal(
+    async fn commit_internal<F, Fut>(
         mut self,
         transfer_id: &str,
         completion_sha256: Option<[u8; 32]>,
-    ) -> io::Result<CommittedInboundFile> {
+        authority: F,
+    ) -> io::Result<CommittedInboundFile>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
         if transfer_id != self.spec.transfer_id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -662,11 +702,15 @@ impl AtomicInboundFile {
                 "completion SHA-256 mismatch",
             ));
         }
-        let file = self.file.take().ok_or_else(|| {
+        let mut file = self.file.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "inbound transaction is closed")
         })?;
         file.sync_all().await?;
+        if let Some(scan) = self.scan {
+            scan.inspect(&mut file, self.bytes_written).await?;
+        }
         drop(file);
+        authority().await?;
 
         let parent = final_parent(&self.final_path)?;
         if self.overwrite {
@@ -897,6 +941,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn revocation_before_publication_releases_partial_without_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("received");
+        let bytes = b"local policy test";
+        let limits = InboundTransferLimits::default();
+        let governor = InboundTransferGovernor::new(limits).unwrap();
+        let mut txn = AtomicInboundFile::create(
+            path.clone(),
+            false,
+            spec(bytes, bytes.len(), limits),
+            &governor,
+        )
+        .await
+        .unwrap();
+        let temp = txn.temp_path().to_owned();
+        let id = "00000000-0000-0000-0000-000000000001";
+        txn.write_chunk(id, 0, 1, bytes, &digest(bytes))
+            .await
+            .unwrap();
+        let rejected = txn
+            .commit_with_authority(id, &digest(bytes), || async {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "original owner ended",
+                ))
+            })
+            .await;
+        assert_eq!(
+            rejected.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!temp.exists());
+        assert!(!path.exists());
+    }
     #[tokio::test]
     async fn commits_exact_file_and_removes_partial() {
         let dir = tempfile::tempdir().unwrap();

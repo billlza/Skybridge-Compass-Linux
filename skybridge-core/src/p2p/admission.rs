@@ -95,6 +95,7 @@ pub enum PairingAdmissionError {
 /// Fields are intentionally private: a wire payload cannot construct this
 /// capability and therefore cannot write directly to the trust store.
 pub struct ValidatedPairingIdentity {
+    pub(super) transcript_hash: Vec<u8>,
     pub(super) peer: PeerIdentity,
     pub(super) kem_public_keys: HashMap<CryptoSuiteId, Vec<u8>>,
     pub(super) verification_code: String,
@@ -119,6 +120,11 @@ impl std::fmt::Debug for ValidatedPairingIdentity {
 }
 
 impl ValidatedPairingIdentity {
+    /// Exact authenticated transcript covered by this identity and its six digits.
+    pub fn transcript_hash(&self) -> &[u8] {
+        &self.transcript_hash
+    }
+
     /// Return the peer identity authenticated by the handshake.
     pub fn peer(&self) -> &PeerIdentity {
         &self.peer
@@ -290,6 +296,7 @@ impl PairingAdmissionCoordinator {
         peer.public_key_fingerprint = expected_fingerprint;
 
         Ok(ValidatedPairingIdentity {
+            transcript_hash: session_keys.transcript_hash.clone(),
             peer,
             kem_public_keys,
             verification_code: session_keys.pairing_verification_code(),
@@ -638,6 +645,7 @@ mod tests {
 
     fn pairing_payload() -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            capabilities: None,
             account_display_name: None,
             nebula_id: None,
             protocol_identity_public_keys: None,

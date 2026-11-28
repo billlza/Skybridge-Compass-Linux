@@ -22,6 +22,7 @@ pub use settings_panels::{
 pub use shell::{
     NavItemModel, ShellHeader, ShellLayoutMetrics, ShellVariant, SidebarFooterModel, SidebarModel,
     SidebarParts, build_shell_header, build_shell_header_with_variant, build_sidebar,
+    capture_brand_badge, dashboard_shell_header, desktop_titlebar, settings_gear,
     shell_layout_metrics,
 };
 pub use surface::{

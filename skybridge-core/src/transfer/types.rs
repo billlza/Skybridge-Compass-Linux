@@ -304,6 +304,9 @@ impl TransferManifest {
 pub struct TransferConfig {
     /// Chunk size in bytes (default: 512 KiB for Apple wire interoperability)
     pub chunk_size: usize,
+    /// Aggregate outgoing file payload rate in MiB/s. Zero denotes unlimited.
+    #[serde(default)]
+    pub rate_limit_mib_per_sec: u32,
     /// Maximum concurrent transfers
     pub max_concurrent: usize,
     /// Maximum parallel chunks per transfer
@@ -316,6 +319,9 @@ pub struct TransferConfig {
     pub encryption_enabled: bool,
     /// Enable resumption with manifest files
     pub resume_enabled: bool,
+    /// Local power and scan policy for each newly authorized file.
+    #[serde(default)]
+    pub local_policy: super::LocalFilePolicy,
     /// Directory for storing manifest files
     pub manifest_dir: Option<PathBuf>,
     /// Verify chunks with BLAKE3 hash
@@ -328,12 +334,14 @@ impl Default for TransferConfig {
     fn default() -> Self {
         Self {
             chunk_size: super::CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES,
+            rate_limit_mib_per_sec: 0,
             max_concurrent: 4,
             max_parallel_chunks: 4,
             compression: CompressionStrategy::Adaptive,
             zstd_level: 10,
             encryption_enabled: true,
             resume_enabled: true,
+            local_policy: Default::default(),
             manifest_dir: None,
             verify_chunks: true,
             latency_threshold_ms: 5, // Use LZ4 if latency < 5ms (LAN)

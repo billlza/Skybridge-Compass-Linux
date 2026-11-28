@@ -55,13 +55,13 @@ sudo apt update
 sudo apt install -y \
   build-essential cmake pkg-config curl git \
   clang libclang-dev \
-  libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
+  libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
   libasound2-dev \
   libavutil-dev libavcodec-dev libavformat-dev libswscale-dev
 
 # Fedora
 sudo dnf install gcc gcc-c++ make cmake pkgconf-pkg-config git curl \
-  gtk4-devel libadwaita-devel openssl-devel alsa-lib-devel
+  gtk4-devel libglvnd-devel cairo-devel libadwaita-devel openssl-devel alsa-lib-devel
 
 # Arch Linux
 sudo pacman -S base-devel cmake pkgconf git curl gtk4 libadwaita openssl alsa-lib
@@ -104,7 +104,7 @@ sudo apt update
 sudo apt install -y \
   build-essential cmake pkg-config curl git \
   clang libclang-dev \
-  libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
+  libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libssl-dev \
   libasound2-dev \
   libavutil-dev libavcodec-dev libavformat-dev libswscale-dev
 

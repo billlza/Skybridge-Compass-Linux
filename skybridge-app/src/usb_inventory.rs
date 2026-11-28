@@ -1,5 +1,5 @@
 //! Read-only Linux USB inventory. No pairing or MFi claims are inferred from a VID.
-use skybridge_ui::pages::UsbDeviceSummary;
+use skybridge_ui::pages::{UsbDeviceSummary, UsbFunctionClasses};
 use std::{
     fs,
     io::{self, Read},
@@ -44,6 +44,59 @@ fn hex_id(path: &Path) -> io::Result<u16> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+fn function_classes(path: &Path, port: &str) -> io::Result<Option<UsbFunctionClasses>> {
+    let Some(number) = optional_attribute(&path.join("bNumInterfaces"))? else {
+        return Ok(None);
+    };
+    let expected = number
+        .parse::<u8>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut classes = UsbFunctionClasses::default();
+    let mut observed = 0;
+    for (i, item) in fs::read_dir(path)?.enumerate() {
+        if i >= MAX_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB interface directory exceeds entry limit",
+            ));
+        }
+        let item = item?;
+        let name = item.file_name();
+        if !name
+            .to_str()
+            .and_then(|s| s.strip_prefix(port))
+            .is_some_and(|s| s.starts_with(':'))
+        {
+            continue;
+        }
+        let mut fields = [0u8; 3];
+        for (field, value) in [
+            "bInterfaceClass",
+            "bInterfaceSubClass",
+            "bInterfaceProtocol",
+        ]
+        .iter()
+        .zip(&mut fields)
+        {
+            let Some(raw) = optional_attribute(&item.path().join(field))? else {
+                return Ok(None);
+            };
+            if raw.len() != 2 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid USB interface descriptor",
+                ));
+            }
+            *value = u8::from_str_radix(&raw, 16)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+        classes.adb |= fields == [0xff, 0x42, 0x01];
+        classes.mass_storage |= fields[0] == 0x08;
+        observed += 1;
+    }
+    Ok((observed == usize::from(expected)).then_some(classes))
+}
+
 fn device(path: &Path, port: String) -> io::Result<UsbDeviceSummary> {
     let vendor_id = hex_id(&path.join("idVendor"))?;
     let product_id = hex_id(&path.join("idProduct"))?;
@@ -59,6 +112,7 @@ fn device(path: &Path, port: String) -> io::Result<UsbDeviceSummary> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid USB link speed"))
         })
         .transpose()?;
+    let functions = function_classes(path, &port)?;
     // A device may be unplugged between attribute reads. Recheck its required identity.
     if hex_id(&path.join("idVendor"))? != vendor_id
         || hex_id(&path.join("idProduct"))? != product_id
@@ -75,6 +129,7 @@ fn device(path: &Path, port: String) -> io::Result<UsbDeviceSummary> {
         product_id,
         port,
         speed_mbps,
+        functions,
     })
 }
 
@@ -137,6 +192,31 @@ mod tests {
             assert_eq!(devices[0].name, "USB 05ac:1234");
             assert_eq!(devices[0].manufacturer, None);
             assert_eq!(devices[0].speed_mbps, Some(480.0));
+            assert!(devices[0].functions.is_none());
+            fs::write(device.join("bNumInterfaces"), "2").unwrap();
+            for (number, values) in [["ff", "42", "01"], ["08", "06", "50"]].iter().enumerate() {
+                let dir = device.join(format!("{}:1.{number}", devices[0].port));
+                fs::create_dir(&dir).unwrap();
+                for (field, value) in [
+                    "bInterfaceClass",
+                    "bInterfaceSubClass",
+                    "bInterfaceProtocol",
+                ]
+                .iter()
+                .zip(values)
+                {
+                    fs::write(dir.join(field), value).unwrap();
+                }
+            }
+            assert_eq!(
+                scan(&root).unwrap()[0].functions,
+                Some(UsbFunctionClasses {
+                    adb: true,
+                    mass_storage: true
+                })
+            );
+            fs::write(device.join("bNumInterfaces"), "3").unwrap();
+            assert!(scan(&root).unwrap()[0].functions.is_none());
             fs::write(device.join("product"), "Actual device\n").unwrap();
             assert_eq!(scan(&root).unwrap()[0].name, "Actual device");
             fs::write(device.join("speed"), "NaN").unwrap();

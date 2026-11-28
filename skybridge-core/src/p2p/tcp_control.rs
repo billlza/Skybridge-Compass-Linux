@@ -974,11 +974,34 @@ impl TcpControlService {
         peer_device_id: Option<&str>,
         expected_peer_fingerprint: Option<&str>,
     ) -> Result<PreparedTcpControlHandle, P2PError> {
+        self.prepare_connect_with_dial_retries(
+            peer_addr,
+            peer_device_id,
+            expected_peer_fingerprint,
+            0,
+        )
+        .await
+    }
+
+    /// Retry only an unavailable TCP socket at the same advertised address. Trust preflight and the handshake run once.
+    pub async fn prepare_connect_with_dial_retries(
+        &self,
+        peer_addr: SocketAddr,
+        peer_device_id: Option<&str>,
+        expected_peer_fingerprint: Option<&str>,
+        retries: u8,
+    ) -> Result<PreparedTcpControlHandle, P2PError> {
+        if retries > 3 {
+            return Err(P2PError::TransportUnavailable(
+                "invalid TCP dial retry limit".into(),
+            ));
+        }
         self.prepare_connect_with_peer_authority_hint_internal(
             peer_addr,
             peer_device_id,
             None,
             expected_peer_fingerprint,
+            retries,
         )
         .await
     }
@@ -996,6 +1019,7 @@ impl TcpControlService {
             peer_device_id,
             Some(expected_peer_signing_algorithm),
             Some(expected_peer_fingerprint),
+            0,
         )
         .await
     }
@@ -1006,6 +1030,7 @@ impl TcpControlService {
         peer_device_id: Option<&str>,
         expected_peer_signing_algorithm: Option<SignatureAlgorithm>,
         expected_peer_fingerprint: Option<&str>,
+        retries: u8,
     ) -> Result<PreparedTcpControlHandle, P2PError> {
         let connection_policy = self.policy_for_new_connection()?;
         let expected_peer_signing_algorithm = expected_peer_signing_algorithm.or_else(|| {
@@ -1024,7 +1049,7 @@ impl TcpControlService {
         self.refresh_qperiapt_peer_key_if_required(peer_addr, peer_device_id, connection_policy)
             .await?;
 
-        let stream = connect_tcp_endpoint(peer_addr).await?;
+        let stream = dial_with_retry(retries, || connect_tcp_endpoint(peer_addr)).await?;
 
         let connection_id = uuid::Uuid::new_v4().to_string();
 
@@ -1253,6 +1278,7 @@ fn build_pairing_identity_exchange(
         .collect();
 
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        capabilities: None,
         account_display_name: None,
         nebula_id: None,
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
@@ -1285,6 +1311,27 @@ async fn send_raw_frame(
         stage: "TCP control frame write",
     })?
     .map_err(|e| P2PError::Protocol(format!("tcp write failed: {e}")))
+}
+
+async fn dial_with_retry<T, F, Fut>(retries: u8, mut connect: F) -> Result<T, P2PError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, P2PError>>,
+{
+    let mut attempts = 0_u8;
+    loop {
+        let outcome = connect().await;
+        if !matches!(outcome, Err(P2PError::TransportUnavailable(_))) || attempts >= retries {
+            return outcome;
+        }
+        attempts += 1;
+        tracing::warn!(
+            attempt = attempts,
+            limit = retries,
+            "TCP socket unavailable; another dial to the selected endpoint was requested"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150 * u64::from(attempts))).await;
+    }
 }
 
 async fn connect_tcp_endpoint(peer_addr: SocketAddr) -> Result<TcpStream, P2PError> {
@@ -2642,6 +2689,7 @@ mod tests {
             .expect("global test trust store")
             .commit_approved_peer(crate::p2p::ApprovedPeerTrustTransaction {
                 pairing: crate::p2p::ValidatedPairingIdentity {
+                    transcript_hash: vec![0; 32],
                     peer,
                     kem_public_keys: HashMap::new(),
                     verification_code: "123456".to_string(),
@@ -3389,6 +3437,7 @@ mod tests {
             transcript_hash: vec![7; 32],
         };
         let payload = PairingIdentityExchangePayload {
+            capabilities: None,
             account_display_name: None,
             nebula_id: None,
             protocol_identity_public_keys: None,
@@ -3409,5 +3458,44 @@ mod tests {
         let error = PairingAdmissionCoordinator::bind_authenticated_payload(&peer, &keys, &payload)
             .unwrap_err();
         assert!(error.to_string().contains("length"));
+    }
+}
+
+#[cfg(test)]
+mod dial_preference_tests {
+    use super::*;
+    #[tokio::test]
+    async fn configured_socket_retries_preserve_first_failure_by_default_and_never_retry_policy_errors()
+     {
+        let mut count = 0;
+        let result: Result<(), _> = dial_with_retry(0, || {
+            count += 1;
+            std::future::ready(Err(P2PError::TransportUnavailable("unreachable".into())))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+        let mut count = 0;
+        let result: Result<(), _> = dial_with_retry(2, || {
+            count += 1;
+            std::future::ready(if count == 1 {
+                Err(P2PError::TransportUnavailable("unreachable".into()))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(count, 2);
+        let mut count = 0;
+        let result: Result<(), _> = dial_with_retry(3, || {
+            count += 1;
+            std::future::ready(Err(P2PError::HandshakeFailed {
+                reason: "verification".into(),
+            }))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(count, 1);
     }
 }

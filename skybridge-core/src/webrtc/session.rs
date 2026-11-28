@@ -86,6 +86,24 @@ pub(crate) struct IceCandidate {
     pub sdp_mline_index: Option<u16>,
 }
 
+impl IceCandidate {
+    fn from_gathered(candidate: RTCIceCandidateInit) -> Result<Self, WebRtcSessionError> {
+        // rtc::RTCIceCandidate::to_json emits an empty string when it only
+        // knows the m-line index. An empty string is not an SDP media ID.
+        let index =
+            candidate
+                .sdp_mline_index
+                .ok_or(WebRtcSessionError::InvalidIceConfiguration(
+                    "gathered candidate has no media-line index",
+                ))?;
+        Ok(Self {
+            candidate: candidate.candidate,
+            sdp_mid: candidate.sdp_mid.filter(|mid| !mid.is_empty()),
+            sdp_mline_index: Some(index),
+        })
+    }
+}
+
 #[derive(Clone)]
 /// Validated ICE server configuration used to create a WebRTC peer connection.
 pub struct IceConfig {
@@ -199,6 +217,7 @@ struct SessionEventHandler {
     data_channel: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     data_channel_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     data_channel_claimed: Arc<AtomicBool>,
+    control_ended: watch::Sender<bool>,
     screen_data_channel: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     screen_data_channel_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     screen_data_channel_claimed: Arc<AtomicBool>,
@@ -469,6 +488,9 @@ impl SessionEventHandler {
             .is_some_and(|stored| Arc::ptr_eq(stored, &channel))
         {
             *current = None;
+            if lane == DataChannelLane::Control {
+                self.control_ended.send_replace(true);
+            }
         }
     }
 }
@@ -479,14 +501,15 @@ impl PeerConnectionEventHandler for SessionEventHandler {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        match event.candidate.to_json() {
+        let result = event
+            .candidate
+            .to_json()
+            .map_err(|error| WebRtcSessionError::WebRtc(error.to_string()))
+            .and_then(IceCandidate::from_gathered);
+        match result {
             Ok(candidate) => {
                 if let Some(callback) = &*self.on_local_ice_candidate.lock().await {
-                    callback(IceCandidate {
-                        candidate: candidate.candidate,
-                        sdp_mid: candidate.sdp_mid,
-                        sdp_mline_index: candidate.sdp_mline_index,
-                    });
+                    callback(candidate);
                 }
             }
             Err(error) => {
@@ -543,8 +566,6 @@ pub(crate) struct WebRtcSession {
     description_lock: Mutex<()>,
     send_lock: Mutex<()>,
 
-    /// Local SDP offer (offerer).
-    pub on_local_offer: SharedCallback<StringCallback>,
     /// Local SDP answer (answerer).
     pub on_local_answer: SharedCallback<StringCallback>,
     /// Local ICE candidate (both roles).
@@ -576,7 +597,6 @@ impl WebRtcSession {
         let data_channel_task = Arc::new(Mutex::new(None));
         let lifecycle_lock = Arc::new(Mutex::new(()));
         let closed = Arc::new(AtomicBool::new(false));
-        let on_local_offer = Arc::new(Mutex::new(None));
         let on_local_answer = Arc::new(Mutex::new(None));
         let on_local_ice_candidate = Arc::new(Mutex::new(None));
         let on_data = Arc::new(Mutex::new(None));
@@ -586,6 +606,7 @@ impl WebRtcSession {
             data_channel,
             data_channel_task,
             data_channel_claimed: Arc::new(AtomicBool::new(false)),
+            control_ended: watch::channel(false).0,
             screen_data_channel: Arc::new(Mutex::new(None)),
             screen_data_channel_task: Arc::new(Mutex::new(None)),
             screen_data_channel_claimed: Arc::new(AtomicBool::new(false)),
@@ -628,7 +649,6 @@ impl WebRtcSession {
             teardown: TeardownCoordinator::new(),
             description_lock: Mutex::new(()),
             send_lock: Mutex::new(()),
-            on_local_offer,
             on_local_answer,
             on_local_ice_candidate,
             on_data,
@@ -666,15 +686,21 @@ impl WebRtcSession {
             .await
             .map_err(|error| WebRtcSessionError::WebRtc(error.to_string()))?;
 
-        let local = self
+        Ok(())
+    }
+
+    /// Take the offer from the live ICE agent after the receiver has joined the room.
+    pub(crate) async fn offer_for_joined_peer(&self) -> Result<String, WebRtcSessionError> {
+        self.require_role(WebRtcRole::Offerer, "offer_for_joined_peer")?;
+        let description = self
             .peer_connection
             .local_description()
             .await
-            .ok_or(WebRtcSessionError::MissingLocalDescription("offer"))?;
-        if let Some(callback) = &*self.on_local_offer.lock().await {
-            callback(local.sdp);
-        }
-        Ok(())
+            .filter(|d| d.sdp_type == RTCSdpType::Offer)
+            .ok_or(WebRtcSessionError::MissingLocalDescription(
+                "offer for joined peer",
+            ))?;
+        Ok(description.sdp)
     }
 
     pub(crate) async fn set_remote_offer(&self, sdp: String) -> Result<(), WebRtcSessionError> {
@@ -786,16 +812,25 @@ impl WebRtcSession {
         .await
     }
 
+    /// Capture closure of this session's control channel before the signaling worker sends LEAVE.
+    pub(crate) async fn control_end_observer(&self) -> Option<watch::Receiver<bool>> {
+        let ended = self.events.control_ended.subscribe();
+        self.events
+            .data_channel
+            .lock()
+            .await
+            .as_ref()
+            .map(|_| ended)
+    }
+
     pub(crate) async fn close(&self) -> Result<(), WebRtcSessionError> {
         self.events.closed.store(true, Ordering::SeqCst);
         let peer_connection = Arc::clone(&self.peer_connection);
         let events = Arc::clone(&self.events);
-        let on_local_offer = Arc::clone(&self.on_local_offer);
         let on_local_answer = Arc::clone(&self.on_local_answer);
         self.teardown
             .run(move || async move {
-                teardown_session_resources(peer_connection, events, on_local_offer, on_local_answer)
-                    .await
+                teardown_session_resources(peer_connection, events, on_local_answer).await
             })
             .await
             .map_err(WebRtcSessionError::WebRtc)
@@ -821,7 +856,6 @@ impl WebRtcSession {
 async fn teardown_session_resources(
     peer_connection: Arc<dyn PeerConnection>,
     events: Arc<SessionEventHandler>,
-    on_local_offer: SharedCallback<StringCallback>,
     on_local_answer: SharedCallback<StringCallback>,
 ) -> Result<(), String> {
     // Take ownership of every installable resource atomically with respect to
@@ -848,7 +882,6 @@ async fn teardown_session_resources(
         }
     }
 
-    *on_local_offer.lock().await = None;
     *on_local_answer.lock().await = None;
     *events.on_local_ice_candidate.lock().await = None;
     *events.on_data.lock().await = None;
@@ -1034,6 +1067,25 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gathered_ice_without_a_mid_uses_its_real_media_line_index() {
+        let candidate = |mid: Option<&str>, index| super::RTCIceCandidateInit {
+            candidate: "candidate:1 1 udp 1 192.0.2.1 5000 typ host".into(),
+            sdp_mid: mid.map(str::to_owned),
+            sdp_mline_index: index,
+            username_fragment: None,
+            url: None,
+        };
+        let unnamed = super::IceCandidate::from_gathered(candidate(Some(""), Some(0))).unwrap();
+        assert_eq!(unnamed.sdp_mid, None);
+        assert_eq!(unnamed.sdp_mline_index, Some(0));
+        let named =
+            super::IceCandidate::from_gathered(candidate(Some("control"), Some(3))).unwrap();
+        assert_eq!(named.sdp_mid.as_deref(), Some("control"));
+        assert_eq!(named.sdp_mline_index, Some(3));
+        assert!(super::IceCandidate::from_gathered(candidate(None, None)).is_err());
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -3504,6 +3504,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3579,6 +3585,17 @@ dependencies = [
  "log",
  "socket2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quircs"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d71dee9e56835add6f9c26227e6c690b19eda9414f5affc666c3ec833ba140dc"
+dependencies = [
+ "num-derive",
+ "num-traits",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4512,6 +4529,7 @@ dependencies = [
  "directories",
  "futures",
  "gtk4",
+ "hex",
  "hostname",
  "image",
  "jpeg-decoder",
@@ -4525,6 +4543,7 @@ dependencies = [
  "skybridge-core",
  "skybridge-ui",
  "sysinfo",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4607,10 +4626,15 @@ dependencies = [
 name = "skybridge-ui"
 version = "1.0.0"
 dependencies = [
+ "cc",
  "directories",
  "gtk4",
  "hostname",
+ "image",
  "libadwaita",
+ "pkg-config",
+ "qrcodegen",
+ "quircs",
  "serde",
  "serde_json",
  "skybridge-core",

@@ -30,7 +30,9 @@ const CONNECTION_CODE_ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const REDACTED: &str = "<redacted>";
 mod account_devices;
 mod media;
+mod qr;
 pub use media::{MediaRelayLease, MediaRelayRole};
+pub use qr::{HostedInvitation, HostedSession, QrInvitation};
 
 /// Locally asserted current-path identity binding used for signaling control
 /// plane requests.

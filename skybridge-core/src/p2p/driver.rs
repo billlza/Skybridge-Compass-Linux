@@ -703,6 +703,7 @@ pub struct HandshakeDriver {
     v2_initiator_contribution_private_key: Option<[u8; 32]>,
     /// Early Finished cached while initiator is still validating MessageB.
     pending_finished: Option<FinishedMessage>,
+    responder_finished_sent: bool,
 
     soa_enabled: bool,
     outbound_extensions_raw: Vec<u8>,
@@ -772,6 +773,7 @@ impl HandshakeDriver {
             classic_ephemeral_keypair: None,
             v2_initiator_contribution_private_key: None,
             pending_finished: None,
+            responder_finished_sent: false,
             soa_enabled: true,
             outbound_extensions_raw: Vec::new(),
             soa_pair_key: None,
@@ -868,6 +870,7 @@ impl HandshakeDriver {
             classic_ephemeral_keypair: None,
             v2_initiator_contribution_private_key: None,
             pending_finished: None,
+            responder_finished_sent: false,
             soa_enabled: true,
             outbound_extensions_raw: Vec::new(),
             soa_pair_key: None,
@@ -3008,6 +3011,28 @@ impl HandshakeDriver {
         Ok(Some(HandshakeMessage::Finished(finished)))
     }
 
+    /// WebRTC peers expect Message B followed by the responder's Finished.
+    /// This only produces the local proof; the peer's proof still gates establishment.
+    pub(crate) fn take_responder_finished(&mut self) -> Result<HandshakeMessage, P2PError> {
+        let HandshakeState::WaitingFinished { session_keys } = &self.state else {
+            return Err(P2PError::Protocol(
+                "responder Finished requested without pending keys".into(),
+            ));
+        };
+        if self.role != HandshakeRole::Responder || self.responder_finished_sent {
+            return Err(P2PError::Protocol(
+                "invalid or duplicate responder Finished".into(),
+            ));
+        }
+        let finished = FinishedMessage::new(
+            &session_keys.send_control_key,
+            &session_keys.transcript_hash,
+            FinishedDirection::ResponderToInitiator,
+        )?;
+        self.responder_finished_sent = true;
+        Ok(HandshakeMessage::Finished(finished))
+    }
+
     /// Process Finished message
     async fn process_finished(
         &mut self,
@@ -3063,13 +3088,8 @@ impl HandshakeDriver {
         );
 
         // If we're the responder, send our Finished message
-        let response = if self.role == HandshakeRole::Responder {
-            let our_finished = FinishedMessage::new(
-                &session_keys.send_control_key,
-                &session_keys.transcript_hash,
-                FinishedDirection::ResponderToInitiator,
-            )?;
-            Some(HandshakeMessage::Finished(our_finished))
+        let response = if self.role == HandshakeRole::Responder && !self.responder_finished_sent {
+            Some(self.take_responder_finished()?)
         } else {
             None
         };

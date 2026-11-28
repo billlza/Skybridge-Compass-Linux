@@ -79,6 +79,7 @@ impl std::fmt::Debug for ChunkData {
 pub struct FileTransferEngine {
     /// Configuration
     config: SyncRwLock<TransferConfig>,
+    next_outbound_chunk: tokio::sync::Mutex<tokio::time::Instant>,
     /// Active transfers
     transfers: Arc<RwLock<HashMap<String, FileTransfer>>>,
     /// Transfer manifests for resume support
@@ -118,6 +119,7 @@ impl FileTransferEngine {
     fn with_governor(config: TransferConfig, inbound_governor: InboundTransferGovernor) -> Self {
         Self {
             config: SyncRwLock::new(config),
+            next_outbound_chunk: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             transfers: Arc::new(RwLock::new(HashMap::new())),
             manifests: Arc::new(RwLock::new(HashMap::new())),
             on_progress: None,
@@ -154,6 +156,21 @@ impl FileTransferEngine {
         F: Fn(&str, u64, &str) + Send + Sync + 'static,
     {
         self.on_chunk_verified = Some(Arc::new(callback));
+    }
+
+    /// Share a single outgoing payload budget across transports and peers. A cancelled
+    /// waiter leaves no future reservation; at most one admitted chunk can burst.
+    pub async fn pace_outbound_chunk(&self, bytes: u32) {
+        let limit = self.config.read().rate_limit_mib_per_sec;
+        if limit == 0 || bytes == 0 {
+            return;
+        }
+        let mut next = self.next_outbound_chunk.lock().await;
+        tokio::time::sleep_until(*next).await;
+        let rate = u64::from(limit) * 1024 * 1024;
+        let nanos = (u64::from(bytes) * 1_000_000_000).div_ceil(rate);
+        let interval = std::time::Duration::from_nanos(nanos);
+        *next = tokio::time::Instant::now() + interval;
     }
 
     /// Get transfer configuration
@@ -333,6 +350,19 @@ impl FileTransferEngine {
         let mut transfers = self.transfers.write().await;
         if transfers.contains_key(&id) {
             return Err("outbound transfer ID is already registered".into());
+        }
+        // Count active sends under the same lock as registration across all peer sessions.
+        let limit = self.config().max_concurrent;
+        if transfers
+            .values()
+            .filter(|t| {
+                t.direction == super::types::TransferDirection::Send
+                    && t.state == TransferState::InProgress
+            })
+            .count()
+            >= limit
+        {
+            return Err("maximum concurrent outbound transfers reached".into());
         }
         let mut transfer = FileTransfer::new_send(id.clone(), path, metadata, remote_device_id);
         transfer.progress.total_bytes = transfer.metadata.size;
@@ -958,6 +988,7 @@ impl FileTransferEngine {
         T: AsyncRead + AsyncWrite + Unpin,
     {
         let config = self.config_snapshot();
+        let _sleep = super::SleepLease::acquire(config.local_policy.keep_awake).await?;
         let metadata = FileMetadata::from_path(&path)?;
         if metadata.is_directory {
             return Err(std::io::Error::new(
@@ -1022,6 +1053,13 @@ impl FileTransferEngine {
                 break;
             }
 
+            let payload_len = u32::try_from(read).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "outgoing file chunk exceeds wire range",
+                )
+            })?;
+            self.pace_outbound_chunk(payload_len).await;
             let (data, nonce, tag, is_encrypted) = if let Some(key) = aead_key {
                 let enc = encrypt_chunk_with_key(&buf, key)?;
                 (enc.ciphertext, Some(enc.nonce), Some(enc.tag), true)
@@ -1195,11 +1233,12 @@ impl FileTransferEngine {
             }
         }
 
-        let mut transaction = match AtomicInboundFile::create(
+        let mut transaction = match AtomicInboundFile::create_with_policy(
             selected_path.clone(),
             overwrite,
             spec,
             &governor,
+            self.config().local_policy,
         )
         .await
         {
@@ -1396,6 +1435,77 @@ fn map_aead_error(err: crate::crypto::aead::AeadError) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_file_senders_share_one_rate_budget_and_cancelled_waiters_do_not_reserve() {
+        let engine = FileTransferEngine::with_config(TransferConfig {
+            rate_limit_mib_per_sec: 1,
+            ..Default::default()
+        });
+        engine.pace_outbound_chunk(512 * 1024).await;
+        let start = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                engine.pace_outbound_chunk(512 * 1024)
+            )
+            .await
+            .is_err()
+        );
+        engine.pace_outbound_chunk(512 * 1024).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(500)
+                && elapsed < std::time::Duration::from_millis(510)
+        );
+        engine.set_config(TransferConfig {
+            rate_limit_mib_per_sec: 0,
+            ..Default::default()
+        });
+        let now = tokio::time::Instant::now();
+        engine.pace_outbound_chunk(512 * 1024).await;
+        assert_eq!(now.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn prepared_sends_share_the_configured_limit_and_release_capacity_on_failure() {
+        let engine = FileTransferEngine::with_config(TransferConfig {
+            max_concurrent: 1,
+            ..Default::default()
+        });
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let meta = FileMetadata::from_path(&path).unwrap();
+        let (left, right) = tokio::join!(
+            engine.register_prepared_send(
+                "left".into(),
+                path.clone(),
+                meta.clone(),
+                "peer-a".into()
+            ),
+            engine.register_prepared_send(
+                "right".into(),
+                path.clone(),
+                meta.clone(),
+                "peer-b".into()
+            )
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let (accepted, rejected) = if left.is_ok() {
+            ("left", right)
+        } else {
+            ("right", left)
+        };
+        assert!(rejected.unwrap_err().contains("maximum concurrent"));
+        engine
+            .fail_transfer(accepted, "cancelled".into())
+            .await
+            .unwrap();
+        engine
+            .register_prepared_send("next".into(), path, meta, "peer-a".into())
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn bounded_snapshot_prioritizes_active_and_orders_terminal_history() {

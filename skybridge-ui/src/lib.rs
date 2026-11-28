@@ -7,6 +7,7 @@ pub mod pages;
 pub mod settings;
 pub mod theme;
 pub mod utils;
+pub mod weather;
 
 pub use components::*;
 pub use pages::*;

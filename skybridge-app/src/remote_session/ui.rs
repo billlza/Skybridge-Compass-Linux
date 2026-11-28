@@ -241,6 +241,12 @@ pub(crate) fn install_ui(
     let stop = gtk::Button::with_label("停止");
     row.append(&start);
     row.append(&stop);
+    let leave = gtk::Button::with_label(skybridge_ui::utils::localized_text(
+        "断开此设备",
+        "Disconnect device",
+        "デバイスを切断",
+    ));
+    row.append(&leave);
     page.session_controls.append(&row);
     let clipboard = gtk::CheckButton::with_label("同步此会话的剪贴板（文字与图片）");
     let audio = gtk::CheckButton::with_label("播放对端系统声音");
@@ -250,11 +256,39 @@ pub(crate) fn install_ui(
     status.set_wrap(true);
     status.set_xalign(0.0);
     page.session_controls.append(&status);
-    page.session_controls.set_visible(true);
+    let controls = page.session_controls.clone();
+    controls.set_visible(false);
     let status_action =
         gio::SimpleAction::new_stateful("remote-session-status", None, &"idle".to_variant());
     status_action.set_enabled(false);
     app.add_action(&status_action);
+    // The button and local CLI address the exact authenticated registration, even after a room is reused.
+    let disconnect = gio::SimpleAction::new_stateful(
+        "disconnect-webrtc",
+        Some(glib::VariantTy::STRING),
+        &"".to_variant(),
+    );
+    disconnect.set_enabled(false);
+    disconnect.connect_activate({
+        let registry = registry.clone();
+        let status = status.clone();
+        move |_, parameter| {
+            let applied = parameter
+                .and_then(|p| p.str())
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .is_some_and(|token| registry.request_departure(token));
+            if !applied {
+                status.set_text(skybridge_ui::utils::localized_text(
+                    "所选会话已结束",
+                    "The selected session has ended",
+                    "選択したセッションは終了しました",
+                ));
+            }
+        }
+    });
+    app.add_action(&disconnect);
+    leave.set_action_target_value(Some(&"".to_variant()));
+    leave.set_action_name(Some("app.disconnect-webrtc"));
     let selected = {
         let registry = registry.clone();
         let dropdown = dropdown.clone();
@@ -316,6 +350,7 @@ pub(crate) fn install_ui(
             .filter_map(|i| choices.string(i).map(|s| s.to_string()))
             .collect();
         let targets = registry.targets();
+        controls.set_visible(!targets.is_empty());
         if current != targets {
             let old = selected().map(|entry| entry.session.clone());
             choices.splice(
@@ -329,6 +364,16 @@ pub(crate) fn install_ui(
             }
         }
         let entry = selected();
+        let ref_value = entry
+            .as_ref()
+            .map(|e| e.token.to_string())
+            .unwrap_or_default()
+            .to_variant();
+        if disconnect.state().as_ref() != Some(&ref_value) {
+            leave.set_action_target_value(Some(&ref_value));
+            disconnect.set_state(&ref_value);
+        }
+        disconnect.set_enabled(entry.is_some());
         start.set_sensitive(entry.is_some());
         stop.set_sensitive(entry.is_some());
         if let Some(entry) = entry {
@@ -467,12 +512,15 @@ pub(crate) fn install_input(
     let scroll = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
     );
-    scroll.connect_scroll(move |_, _, dy| {
+    scroll.connect_scroll(move |controller, _, dy| {
         if !target().is_some_and(|entry| entry.snapshot.lock().keyboard) {
             return glib::Propagation::Proceed;
         }
-        if dy != 0.0 {
-            pointer(
+        if dy.is_finite() && dy != 0.0 {
+            let touchpad = controller
+                .current_event_device()
+                .is_some_and(|device| device.source() == gdk::InputSource::Touchpad);
+            pointer_from(
                 &target,
                 if dy < 0.0 {
                     MouseEventTypeWire::ScrollUp
@@ -480,6 +528,7 @@ pub(crate) fn install_input(
                     MouseEventTypeWire::ScrollDown
                 },
                 position.get(),
+                touchpad,
             );
         }
         glib::Propagation::Stop
@@ -498,14 +547,25 @@ fn pointer(
     kind: MouseEventTypeWire,
     point: (f64, f64),
 ) {
+    pointer_from(target, kind, point, false);
+}
+fn pointer_from(
+    target: &Rc<dyn Fn() -> Option<Arc<Entry>>>,
+    kind: MouseEventTypeWire,
+    point: (f64, f64),
+    touchpad: bool,
+) {
     if let Some(entry) = target().filter(|entry| entry.snapshot.lock().keyboard) {
         let result = now().and_then(|timestamp| {
-            entry.send(Command::Mouse(MouseEventWire {
-                event_type: kind,
-                x: point.0,
-                y: point.1,
-                timestamp,
-            }))
+            entry.send(Command::Mouse {
+                event: MouseEventWire {
+                    event_type: kind,
+                    x: point.0,
+                    y: point.1,
+                    timestamp,
+                },
+                touchpad,
+            })
         });
         if let Err(error) = result {
             entry.snapshot.lock().status = error;

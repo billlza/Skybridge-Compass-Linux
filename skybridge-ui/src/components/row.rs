@@ -17,7 +17,7 @@ impl DeviceRow {
             && (device.best_address().is_some() || device.best_quic_address().is_some())
     }
 
-    fn subtitle(device: &DiscoveredDevice) -> String {
+    fn subtitle(device: &DiscoveredDevice, show_details: bool) -> String {
         let state = if !device.is_online {
             "Previously discovered"
         } else if Self::can_activate(device) {
@@ -25,10 +25,27 @@ impl DeviceRow {
         } else {
             "Service found • No control endpoint"
         };
-        format!("{} • {state}", device.platform)
+        if show_details {
+            format!("{} • {state}", device.platform)
+        } else {
+            state.to_owned()
+        }
     }
 
     pub fn new(device: &DiscoveredDevice) -> Self {
+        Self::with_details(device, true)
+    }
+
+    /// Hide display metadata independently of the discovery and identity status.
+    pub fn with_details(device: &DiscoveredDevice, show_details: bool) -> Self {
+        Self::with_presentation(device, show_details, true)
+    }
+
+    pub fn with_presentation(
+        device: &DiscoveredDevice,
+        show_details: bool,
+        show_icon: bool,
+    ) -> Self {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(12)
@@ -44,6 +61,7 @@ impl DeviceRow {
         };
         let icon = utils::image_from_icon_name(icon_name);
         icon.add_css_class("device-row-icon");
+        icon.set_visible(show_icon);
         root.append(&icon);
 
         let copy = gtk::Box::builder()
@@ -58,7 +76,7 @@ impl DeviceRow {
             .css_classes(vec!["device-row-title".to_string()])
             .build();
         let subtitle = gtk::Label::builder()
-            .label(Self::subtitle(device))
+            .label(Self::subtitle(device, show_details))
             .xalign(0.0)
             .wrap(true)
             .css_classes(vec!["device-row-subtitle".to_string()])
@@ -135,7 +153,7 @@ mod discovery_row_tests {
             device
                 .addresses
                 .push("192.0.2.1:7000".parse().expect("TCP endpoint"));
-            let subtitle = DeviceRow::subtitle(&device);
+            let subtitle = DeviceRow::subtitle(&device, true);
             assert!(subtitle.starts_with(platform.as_str()));
             assert!(subtitle.contains("Identity not verified"));
             assert!(!subtitle.contains("Trusted"));
@@ -151,14 +169,14 @@ mod discovery_row_tests {
             .remote_addresses
             .push("192.0.2.1:7001".parse().expect("remote endpoint"));
         assert!(!DeviceRow::can_activate(&device));
-        assert!(DeviceRow::subtitle(&device).contains("No control endpoint"));
+        assert!(DeviceRow::subtitle(&device, true).contains("No control endpoint"));
         device
             .quic_addresses
             .push("192.0.2.1:7002".parse().expect("QUIC endpoint"));
         assert!(DeviceRow::can_activate(&device));
         device.is_online = false;
         assert!(!DeviceRow::can_activate(&device));
-        assert!(DeviceRow::subtitle(&device).contains("Previously discovered"));
+        assert!(DeviceRow::subtitle(&device, true).contains("Previously discovered"));
     }
 }
 

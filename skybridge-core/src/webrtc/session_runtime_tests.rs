@@ -215,3 +215,35 @@ async fn real_dtls_routes_the_screen_channel_without_claiming_control_readiness(
         error_rx.borrow()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_join_offer_contains_candidates_gathered_before_peer_was_present() {
+    let host = WebRtcSession::new(
+        WebRtcRole::Offerer,
+        IceConfig {
+            stun_url: String::new(),
+            turn_url: String::new(),
+            turn_username: String::new(),
+            turn_password: String::new(),
+            relay_only: false,
+        },
+    )
+    .await
+    .unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    *host.on_local_ice_candidate.lock().await = Some(Box::new(move |candidate| {
+        let _ = sent.send(candidate.candidate);
+    }));
+    host.start().await.unwrap();
+    let gathered = tokio::time::timeout(Duration::from_secs(8), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let offer = host.offer_for_joined_peer().await.unwrap();
+    let candidate_line = format!("a={}", gathered.trim_start_matches("a="));
+    assert!(
+        offer.lines().any(|line| line == candidate_line),
+        "the first offer to the late peer lost its gathered candidate"
+    );
+    host.close().await.unwrap();
+}

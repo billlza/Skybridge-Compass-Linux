@@ -11,13 +11,15 @@ use gtk4::{self as gtk};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::components::{DeviceCard, ShellVariant, build_dashboard_scaffold, build_shell_header};
+use crate::components::{
+    DeviceCard, ShellVariant, build_dashboard_scaffold, dashboard_shell_header,
+};
 use crate::utils;
 use skybridge_core::discovery::DiscoveredDevice;
 
 type DeviceConnectCallback = Rc<dyn Fn(DiscoveredDevice)>;
 type SharedDeviceConnectCallback = Rc<RefCell<Option<DeviceConnectCallback>>>;
-type WebRtcHostCallback = Rc<dyn Fn()>;
+type WebRtcHostCallback = Rc<dyn Fn(bool)>;
 type SharedWebRtcHostCallback = Rc<RefCell<Option<WebRtcHostCallback>>>;
 type WebRtcJoinCallback = Rc<dyn Fn(String)>;
 type SharedWebRtcJoinCallback = Rc<RefCell<Option<WebRtcJoinCallback>>>;
@@ -46,8 +48,17 @@ pub enum ConnectionPhase {
     Handshaking,
     /// Connection established.
     Connected,
-    /// Connection failed or closed.
+    /// The peer explicitly ended its session.
+    Disconnected,
+    /// The connection or its teardown failed.
     Failed,
+}
+
+impl ConnectionPhase {
+    /// Both terminal outcomes retire the exact owner from the active session list.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Disconnected | Self::Failed)
+    }
 }
 
 /// Connection update payload for UI.
@@ -77,6 +88,11 @@ pub struct StreamingStatus {
 
 #[derive(Debug, Clone)]
 pub struct AmbientSnapshot {
+    pub kind: crate::weather::WeatherKind,
+    pub wind_kmh: f64,
+    pub aqi: Option<u16>,
+    pub estimated_aqi: bool,
+    pub source: String,
     pub icon_name: &'static str,
     pub location: String,
     pub condition: String,
@@ -127,7 +143,9 @@ fn apply_session_update(
             }
             true
         }
-        ConnectionPhase::Failed => sessions.remove(connection_id).is_some(),
+        ConnectionPhase::Disconnected | ConnectionPhase::Failed => {
+            sessions.remove(connection_id).is_some()
+        }
         _ => false,
     };
 
@@ -143,7 +161,10 @@ fn apply_session_update(
 /// Dashboard page
 pub struct DashboardPage {
     pub weather_refresh: gtk::Button,
-    weather_icon: gtk::Image,
+    pub enable_weather: gtk::Button,
+    weather_stack: gtk::Stack,
+    weather_enable_status: gtk::Label,
+    weather_icon: crate::weather::symbol::CardSymbol,
     pub account_devices: Rc<crate::pages::account_devices::AccountDevicesPanel>,
     /// Root widget
     pub widget: gtk::Box,
@@ -181,6 +202,17 @@ pub struct DashboardPage {
     ambient_temperature: gtk::Label,
     ambient_humidity: gtk::Label,
     ambient_visibility: gtk::Label,
+    ambient_aqi: gtk::Label,
+    ambient_source: gtk::Label,
+    pub shell_bar: gtk::Box,
+    network_speed: gtk::Label,
+    network_location: gtk::Label,
+    network_latency: gtk::Label,
+    notifications: gtk::MenuButton,
+    pub theme_menu: gtk::MenuButton,
+    notification_menu: gtk::gio::Menu,
+    notification_rows: RefCell<Vec<(String, String, String)>>,
+    notification_badge: gtk::Label,
     ambient_wind: gtk::Label,
     ambient_updated: gtk::Label,
 }
@@ -202,11 +234,105 @@ impl DashboardPage {
             .build();
 
         // Header bar
-        let header = build_shell_header(
-            utils::text("Main Console"),
-            utils::text("Searching for nearby devices"),
-            "status-discovering",
+        let header = dashboard_shell_header(
+            utils::localized_text("未连接", "Disconnected", "未接続"),
+            "status-disconnected",
         );
+        let capsule = |title: &str, help: &str, icon: Option<&str>| {
+            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            pill.set_tooltip_text(Some(help));
+            pill.set_valign(gtk::Align::Center);
+            pill.add_css_class("dashboard-network-pill");
+            let contents = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            contents.set_halign(gtk::Align::Center);
+            contents.set_hexpand(true);
+            if let Some(name) = icon {
+                let symbol = gtk::Image::from_icon_name(name);
+                crate::theme::set_icon_size(&symbol, 12);
+                symbol.add_css_class("network-symbol");
+                contents.append(&symbol);
+            }
+            let label = gtk::Label::builder()
+                .label(title)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .single_line_mode(true)
+                .build();
+            label
+                .bind_property("visible", &pill, "visible")
+                .sync_create()
+                .build();
+            contents.append(&label);
+            pill.append(&contents);
+            header.actions_box.prepend(&pill);
+            label
+        };
+        let network_latency = capsule(
+            "— ms",
+            utils::localized_text(
+                "到 SkyBridge 官网的 HTTPS 响应延迟",
+                "HTTPS response time to SkyBridge",
+                "SkyBridge の HTTPS 応答時間",
+            ),
+            Some("preferences-system-time-symbolic"),
+        );
+        let network_speed = capsule(
+            "↓ — · ↑ —",
+            utils::localized_text(
+                "接收与发送速率",
+                "Received and transmitted bytes per second",
+                "受信と送信の速度",
+            ),
+            None,
+        );
+        let network_location = capsule(
+            "IP · —",
+            utils::localized_text(
+                "公网 IP 所在城市",
+                "City of the public IP address",
+                "パブリック IP の都市",
+            ),
+            Some("web-browser-symbolic"),
+        );
+        let notifications = gtk::MenuButton::builder()
+            .icon_name("preferences-system-notifications-symbolic")
+            .tooltip_text(utils::localized_text("通知", "Notifications", "通知"))
+            .build();
+        notifications.add_css_class("flat");
+        notifications.add_css_class("circular");
+        let notification_menu = gtk::gio::Menu::new();
+        notification_menu.append(
+            Some(utils::localized_text(
+                "暂无通知",
+                "No notifications",
+                "通知はありません",
+            )),
+            None,
+        );
+        notifications.set_menu_model(Some(&notification_menu));
+        let bell = gtk::Overlay::new();
+        bell.set_child(Some(&utils::image_from_icon_name(
+            "preferences-system-notifications-symbolic",
+        )));
+        let notification_badge = gtk::Label::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .visible(false)
+            .build();
+        notification_badge.add_css_class("notification-badge");
+        bell.add_overlay(&notification_badge);
+        notifications.set_child(Some(&bell));
+        header.actions_box.append(&notifications);
+        let theme_menu = gtk::MenuButton::builder()
+            .icon_name("applications-graphics-symbolic")
+            .tooltip_text(utils::localized_text(
+                "主题外观",
+                "Appearance",
+                "テーマと外観",
+            ))
+            .has_frame(false)
+            .build();
+        theme_menu.add_css_class("circular");
+        header.actions_box.append(&theme_menu);
         let connection_status = header.status_label.clone();
         let conn_dot = header.status_dot.clone();
         root.append(&header.header);
@@ -260,12 +386,52 @@ impl DashboardPage {
             ambient_temperature,
             ambient_humidity,
             ambient_visibility,
+            ambient_aqi,
+            ambient_source,
             ambient_wind,
             ambient_updated,
             weather_refresh,
             weather_icon,
         ) = Self::create_ambient_panel();
-        dashboard.hero_slot.append(&ambient_panel);
+        let weather_stack = gtk::Stack::new();
+        weather_stack.add_named(&ambient_panel, Some("live"));
+        let disabled = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        disabled.add_css_class("liquid-glass-card");
+        let icon = utils::image_from_icon_name("weather-overcast-symbolic");
+        crate::theme::set_icon_size(&icon, 40);
+        disabled.append(&icon);
+        let copy = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let heading = gtk::Label::builder()
+            .xalign(0.)
+            .label(utils::localized_text(
+                "实时天气未启用",
+                "Real-time weather is off",
+                "リアルタイム天気はオフです",
+            ))
+            .build();
+        heading.add_css_class("heading");
+        copy.append(&heading);
+        let weather_enable_status = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.)
+            .label(utils::localized_text(
+                "启用后按需读取位置并显示实时天气效果。",
+                "Use your location to show current weather and its effects.",
+                "位置情報から現在の天気とエフェクトを表示します。",
+            ))
+            .build();
+        copy.append(&weather_enable_status);
+        let enable_weather = gtk::Button::with_label(utils::localized_text(
+            "启用实时天气",
+            "Enable real-time weather",
+            "リアルタイム天気を有効にする",
+        ));
+        enable_weather.set_halign(gtk::Align::Start);
+        copy.append(&enable_weather);
+        disabled.append(&copy);
+        weather_stack.add_named(&disabled, Some("disabled"));
+        weather_stack.set_visible_child_name("disabled");
+        dashboard.hero_slot.append(&weather_stack);
         let account_devices =
             Rc::new(crate::pages::account_devices::AccountDevicesPanel::summary());
         {
@@ -315,6 +481,18 @@ impl DashboardPage {
 
         Self {
             widget: root,
+            shell_bar: header.header,
+            weather_stack,
+            enable_weather,
+            weather_enable_status,
+            network_speed,
+            network_location,
+            network_latency,
+            notifications,
+            theme_menu,
+            notification_menu,
+            notification_rows: RefCell::new(Vec::new()),
+            notification_badge,
             weather_refresh,
             weather_icon,
             account_devices,
@@ -343,6 +521,8 @@ impl DashboardPage {
             ambient_temperature,
             ambient_humidity,
             ambient_visibility,
+            ambient_aqi,
+            ambient_source,
             ambient_wind,
             ambient_updated,
         }
@@ -357,8 +537,10 @@ impl DashboardPage {
         gtk::Label,
         gtk::Label,
         gtk::Label,
+        gtk::Label,
+        gtk::Label,
         gtk::Button,
-        gtk::Image,
+        crate::weather::symbol::CardSymbol,
     ) {
         let panel = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -381,11 +563,8 @@ impl DashboardPage {
             .halign(gtk::Align::Center)
             .css_classes(vec!["liquid-glass-weather-icon-bg".to_string()])
             .build();
-        let weather_icon = utils::image_from_icon_name("weather-overcast-symbolic");
-        weather_icon.set_pixel_size(44);
-        weather_icon.set_valign(gtk::Align::Center);
-        weather_icon.set_halign(gtk::Align::Center);
-        icon_box.append(&weather_icon);
+        let weather_icon = crate::weather::symbol::CardSymbol::new();
+        icon_box.append(&weather_icon.widget);
 
         let temperature = gtk::Label::builder()
             .label("—")
@@ -499,17 +678,18 @@ impl DashboardPage {
             "Visibility",
             "—",
             "status-good",
+            1,
             0,
-            2,
         );
         right_col.append(&metrics_grid);
 
+        let air_quality = build_metric("view-grid-symbolic", "AQI", "—", "weather-aqi", 1, 1);
         let footer_row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(16)
             .build();
         let source_lbl = gtk::Label::builder()
-            .label("wttr.in")
+            .label("")
             .css_classes(vec!["weather-metric-lbl".to_string()])
             .build();
         let updated = gtk::Label::builder()
@@ -531,6 +711,8 @@ impl DashboardPage {
             temperature,
             humidity,
             visibility,
+            air_quality,
+            source_lbl,
             wind,
             updated,
             refresh_btn,
@@ -551,7 +733,7 @@ impl DashboardPage {
             .build();
 
         let icon = utils::image_from_icon_name(icon_name);
-        icon.set_pixel_size(24);
+        crate::theme::set_icon_size(&icon, 24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("card-icon");
         card.append(&icon);
@@ -582,7 +764,7 @@ impl DashboardPage {
             .build();
 
         let icon = utils::image_from_icon_name("emblem-ok-symbolic");
-        icon.set_pixel_size(24);
+        crate::theme::set_icon_size(&icon, 24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("status-excellent");
         card.append(&icon);
@@ -665,7 +847,7 @@ impl DashboardPage {
             .vexpand(true)
             .build();
         let empty_icon = utils::image_from_icon_name("system-search-symbolic");
-        empty_icon.set_pixel_size(64);
+        crate::theme::set_icon_size(&empty_icon, 64);
         empty_icon.add_css_class("dim-label");
         let empty_label = gtk::Label::builder()
             .label(utils::text("No Devices Found"))
@@ -765,7 +947,7 @@ impl DashboardPage {
             .build();
 
         let empty_icon = utils::image_from_icon_name("video-display-symbolic");
-        empty_icon.set_pixel_size(64);
+        crate::theme::set_icon_size(&empty_icon, 64);
         empty_icon.add_css_class("dim-label");
         empty_box.append(&empty_icon);
 
@@ -821,6 +1003,98 @@ impl DashboardPage {
     }
 
     /// Update only the health indicator using measured CPU/memory utilization.
+    pub fn update_notifications(&self, mut rows: Vec<(String, String, String)>) {
+        rows.sort();
+        if *self.notification_rows.borrow() == rows {
+            return;
+        }
+        self.notification_menu.remove_all();
+        if rows.is_empty() {
+            self.notification_menu.append(
+                Some(utils::localized_text(
+                    "暂无通知",
+                    "No notifications",
+                    "通知はありません",
+                )),
+                None,
+            );
+        } else {
+            for (label, action, id) in &rows {
+                let item = gtk::gio::MenuItem::new(Some(label), None);
+                item.set_action_and_target_value(Some(action), Some(&id.to_variant()));
+                self.notification_menu.append_item(&item);
+            }
+        }
+        self.notification_badge.set_label(&rows.len().to_string());
+        self.notification_badge.set_visible(!rows.is_empty());
+        self.notifications.set_tooltip_text(Some(&format!(
+            "{} · {}",
+            utils::localized_text("通知", "Notifications", "通知"),
+            rows.len()
+        )));
+        *self.notification_rows.borrow_mut() = rows;
+    }
+    pub fn show_weather_panel(&self, enabled: bool) {
+        self.weather_stack
+            .set_visible_child_name(if enabled { "live" } else { "disabled" });
+    }
+    pub fn show_weather_enable_error(&self) {
+        self.weather_enable_status.set_text(utils::localized_text(
+            "无法保存天气设置",
+            "Could not save weather preferences",
+            "天気設定を保存できませんでした",
+        ));
+    }
+    pub fn apply_top_bar_settings(&self, appearance: &crate::settings::AppearanceSettings) {
+        self.network_location
+            .set_visible(appearance.top_bar_location);
+        self.network_speed
+            .set_visible(appearance.show_connection_stats && appearance.top_bar_speed);
+        self.network_latency
+            .set_visible(appearance.show_connection_stats && appearance.top_bar_latency);
+    }
+
+    pub fn show_connection_stats(&self, visible: bool) {
+        self.network_speed.set_visible(visible);
+        self.network_latency.set_visible(visible);
+    }
+
+    pub fn set_network_rates(&self, rates: Option<(f64, f64)>) {
+        fn speed(bytes: f64) -> String {
+            if bytes >= 1_000_000. {
+                format!("{:.1} MB/s", bytes / 1_000_000.)
+            } else {
+                format!("{:.1} KB/s", bytes / 1000.)
+            }
+        }
+        self.network_speed.set_text(&rates.map_or_else(
+            || "↓ — · ↑ —".into(),
+            |(down, up)| format!("↓ {} · ↑ {}", speed(down), speed(up)),
+        ));
+    }
+    pub fn set_network_location(&self, city: Option<&str>, proxy: Option<bool>) {
+        use crate::utils::localized_text as tr;
+        let route = match proxy {
+            Some(true) => tr("代理", "Proxy", "プロキシ"),
+            Some(false) => tr("直连", "Direct", "直接"),
+            None => tr("代理未知", "Proxy unknown", "プロキシ不明"),
+        };
+        self.network_location.set_text(&format!(
+            "IP · {} · {route}",
+            city.unwrap_or_else(|| tr("不可用", "Unavailable", "取得不可"))
+        ));
+        self.network_location.set_tooltip_text(Some(tr(
+            "IP 所在城市及到 SkyBridge 服务的系统代理状态",
+            "IP city and system proxy route to SkyBridge",
+            "IP の都市と SkyBridge へのシステムプロキシ経路",
+        )));
+    }
+    pub fn set_network_latency(&self, ms: Option<u64>) {
+        self.network_latency.set_text(&ms.map_or_else(
+            || utils::localized_text("延迟不可用", "Latency unavailable", "遅延取得不可").into(),
+            |n| format!("{n} ms"),
+        ));
+    }
     pub fn update_system_load(&self, cpu: Option<f64>, memory: Option<f64>) {
         let health = cpu.zip(memory).map(|(cpu, memory)| {
             if cpu < 50.0 && memory < 70.0 {
@@ -852,13 +1126,19 @@ impl DashboardPage {
             &self.ambient_temperature,
             &self.ambient_humidity,
             &self.ambient_visibility,
+            &self.ambient_aqi,
             &self.ambient_wind,
         ] {
             label.set_text("—");
         }
+        self.weather_icon.update(
+            crate::weather::WeatherKind::Cloudy,
+            crate::weather::WeatherKind::Cloudy.icon(),
+        );
+        self.ambient_source.set_text("");
+        self.ambient_location.set_text(utils::text("Weather"));
         self.ambient_condition.set_text(status);
-        self.ambient_updated
-            .set_text(utils::text("Approximate network location"));
+        self.ambient_updated.set_text("");
     }
 
     /// Called only after the runtime applies the discovery setting.
@@ -913,8 +1193,6 @@ impl DashboardPage {
     pub fn update_connection_status(&self, update: ConnectionUpdate) {
         self.connection_status
             .set_text(utils::text(&update.message));
-        self.apply_connection_phase(update.phase);
-
         let refresh_sessions = {
             let mut sessions = self.active_sessions.borrow_mut();
             apply_session_update(&mut sessions, &update)
@@ -923,6 +1201,7 @@ impl DashboardPage {
         if refresh_sessions {
             self.refresh_sessions();
         }
+        self.apply_connection_phase(update.phase);
     }
 
     /// Project only sessions whose existing media owner has activated streaming.
@@ -975,7 +1254,13 @@ impl DashboardPage {
     }
 
     pub fn set_ambient_snapshot(&self, snapshot: &AmbientSnapshot) {
-        self.weather_icon.set_icon_name(Some(snapshot.icon_name));
+        self.weather_icon.update(snapshot.kind, snapshot.icon_name);
+        self.ambient_aqi.set_text(
+            &snapshot
+                .aqi
+                .map_or_else(|| "—".into(), |aqi| aqi.to_string()),
+        );
+        self.ambient_source.set_text(&snapshot.source);
         self.ambient_location.set_text(&snapshot.location);
         self.ambient_condition
             .set_text(utils::text(&snapshot.condition));
@@ -1003,9 +1288,23 @@ impl DashboardPage {
     }
 
     fn apply_connection_phase(&self, phase: ConnectionPhase) {
+        if phase == ConnectionPhase::Discovering && self.active_sessions.borrow().is_empty() {
+            self.connection_status.set_text(utils::localized_text(
+                "未连接",
+                "Disconnected",
+                "未接続",
+            ));
+        }
         let (label_class, dot_class) = match phase {
             ConnectionPhase::Connected => ("status-connected", "status-connected"),
+            ConnectionPhase::Disconnected if !self.active_sessions.borrow().is_empty() => {
+                ("dim-label", "status-connected")
+            }
+            ConnectionPhase::Disconnected => ("dim-label", "dim-label"),
             ConnectionPhase::Failed => ("status-disconnected", "status-disconnected"),
+            ConnectionPhase::Discovering if self.active_sessions.borrow().is_empty() => {
+                ("status-disconnected", "status-disconnected")
+            }
             ConnectionPhase::Discovering
             | ConnectionPhase::Connecting
             | ConnectionPhase::Handshaking => ("dim-label", "status-discovering"),
@@ -1150,8 +1449,41 @@ impl DashboardPage {
 
         let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
         panel.append(&separator);
+        let (controls, code, peer, status) =
+            Self::build_connection_controls(on_webrtc_host, on_webrtc_join);
+        panel.append(&controls);
+        (panel, code, peer, status)
+    }
+
+    pub fn connection_code_controls(&self) -> gtk::Box {
+        let (panel, code, peer, status) = Self::build_connection_controls(
+            self.on_webrtc_host.clone(),
+            self.on_webrtc_join.clone(),
+        );
+        for (source, target) in [
+            (&self.cross_network_code, &code),
+            (&self.cross_network_peer, &peer),
+            (&self.cross_network_status, &status),
+        ] {
+            source
+                .bind_property("label", target, "label")
+                .sync_create()
+                .build();
+        }
+        panel
+    }
+
+    fn build_connection_controls(
+        on_webrtc_host: SharedWebRtcHostCallback,
+        on_webrtc_join: SharedWebRtcJoinCallback,
+    ) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label) {
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         let cross_network_title = gtk::Label::builder()
-            .label(utils::text("Cross-Network WebRTC"))
+            .label(utils::localized_text(
+                "连接码",
+                "Connection code",
+                "接続コード",
+            ))
             .xalign(0.0)
             .css_classes(vec!["title-4".to_string()])
             .build();
@@ -1164,7 +1496,11 @@ impl DashboardPage {
             .css_classes(vec!["caption".to_string()])
             .build();
         let cross_network_peer = gtk::Label::builder()
-            .label("Peer identity not resolved")
+            .label(utils::localized_text(
+                "等待对端设备",
+                "Waiting for the other device",
+                "相手のデバイスを待機中",
+            ))
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(vec!["caption".to_string(), "dim-label".to_string()])
@@ -1176,27 +1512,48 @@ impl DashboardPage {
             .css_classes(vec!["caption".to_string(), "dim-label".to_string()])
             .build();
         panel.append(&cross_network_code);
-        panel.append(&cross_network_peer);
         panel.append(&cross_network_status);
+        let details = gtk::Expander::builder()
+            .label(utils::localized_text(
+                "高级详情",
+                "Advanced details",
+                "詳細",
+            ))
+            .child(&cross_network_peer)
+            .build();
+        panel.append(&details);
 
         let connection_row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .build();
         let host_button = gtk::Button::builder()
-            .label(utils::text("Host"))
-            .icon_name("network-server-symbolic")
+            .label(utils::localized_text(
+                "生成连接码",
+                "Create code",
+                "コードを作成",
+            ))
             .css_classes(vec!["suggested-action".to_string()])
             .build();
         let join_entry = gtk::Entry::builder()
-            .placeholder_text("6–10 character code")
+            .placeholder_text(utils::localized_text(
+                "输入对方的连接码",
+                "Enter the other device’s connection code",
+                "相手の接続コードを入力",
+            ))
             .hexpand(true)
             .max_length(10)
             .build();
         let join_button = gtk::Button::builder()
-            .label(utils::text("Join"))
-            .icon_name("network-transmit-receive-symbolic")
+            .label(utils::localized_text("连接", "Connect", "接続"))
             .build();
+        join_button.set_sensitive(false);
+        let button = join_button.downgrade();
+        join_entry.connect_changed(move |entry| {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(!entry.text().trim().is_empty());
+            }
+        });
         connection_row.append(&host_button);
         connection_row.append(&join_entry);
         connection_row.append(&join_button);
@@ -1206,7 +1563,7 @@ impl DashboardPage {
             let callback = Rc::clone(&on_webrtc_host);
             host_button.connect_clicked(move |_| {
                 if let Some(callback) = callback.borrow().as_ref() {
-                    callback();
+                    callback(false);
                 }
             });
         }
@@ -1395,7 +1752,7 @@ impl DashboardPage {
     }
     pub fn set_on_webrtc_host<F>(&self, callback: F)
     where
-        F: Fn() + 'static,
+        F: Fn(bool) + 'static,
     {
         *self.on_webrtc_host.borrow_mut() = Some(Rc::new(callback));
     }
@@ -1407,8 +1764,11 @@ impl DashboardPage {
     }
     /// Invoke the same session owner as the dashboard's Host button.
     pub fn trigger_webrtc_host(&self) {
+        self.host_invitation(false);
+    }
+    pub fn host_invitation(&self, qr: bool) {
         if let Some(callback) = self.on_webrtc_host.borrow().as_ref() {
-            callback();
+            callback(qr);
         }
     }
     pub fn trigger_webrtc_join(&self, code: impl Into<String>) {

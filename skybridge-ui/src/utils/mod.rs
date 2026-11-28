@@ -5,10 +5,24 @@ use std::env;
 use gtk4::{self};
 use libadwaita as adw;
 
-use crate::settings::AppearanceMode;
+use crate::settings::{AppearanceMode, InterfaceLanguage};
+use std::sync::OnceLock;
+
+static INTERFACE_LANGUAGE: OnceLock<InterfaceLanguage> = OnceLock::new();
+
+/// Initialize before constructing widgets so one running UI uses a consistent language.
+pub fn initialize_language(language: InterfaceLanguage) {
+    INTERFACE_LANGUAGE.get_or_init(|| language);
+}
 
 /// Select account and brand strings using the desktop's language preference order.
 pub fn localized_text<'a>(zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
+    match INTERFACE_LANGUAGE.get().copied().unwrap_or_default() {
+        InterfaceLanguage::Chinese => return zh,
+        InterfaceLanguage::English => return en,
+        InterfaceLanguage::Japanese => return ja,
+        InterfaceLanguage::System => {}
+    }
     for language in gtk4::glib::language_names() {
         if language.starts_with("zh") {
             return zh;
@@ -76,6 +90,7 @@ pub fn text(source: &str) -> &str {
         }
         "Choose a device to start a session" => "选择设备以开始会话",
         "Session ready" => "会话已就绪",
+        "WebRTC peer left the session" => "对方已结束会话",
         "Session ended" => "会话已结束",
         "Main Console" => "主控制台",
         "Device Discovery" => "设备发现",
@@ -306,12 +321,12 @@ pub fn brand_logo_image(pixel_size: i32) -> gtk4::Image {
     match gtk4::gdk::Texture::from_bytes(&bytes) {
         Ok(texture) => {
             let image = gtk4::Image::from_paintable(Some(&texture));
-            image.set_pixel_size(pixel_size);
+            crate::theme::set_icon_size(&image, pixel_size);
             image
         }
         Err(_) => {
             let image = image_from_icon_name("com.skybridge.compass.ubuntu");
-            image.set_pixel_size(pixel_size);
+            crate::theme::set_icon_size(&image, pixel_size);
             image
         }
     }

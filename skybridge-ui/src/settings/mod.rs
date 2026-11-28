@@ -2,10 +2,17 @@
 //!
 //! Provides settings state management and persistence for SkyBridge Compass.
 
+mod interface;
+mod portable;
+pub use portable::PortablePreferences;
+mod monitor;
+pub use monitor::{MonitorChart, MonitorSettings, SamplingPrecision};
 mod state;
+pub use interface::InterfacePreferences;
+pub use state::WebRtcPqcSuite;
 
 pub use state::{
     AppSettings, AppearanceMode, AppearanceSettings, ClipboardPolicy, DeploymentProfile,
-    DeveloperSettings, LogLevel, NetworkSettings, RemoteDesktopSettings, SecuritySettings,
-    TransferSettings,
+    DeveloperSettings, HudCorner, InterfaceLanguage, LogLevel, NetworkSettings,
+    RemoteDesktopSettings, SecuritySettings, TransferSettings, VideoResolution, WallpaperTheme,
 };

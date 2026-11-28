@@ -129,6 +129,8 @@ pub(crate) struct VerifiedSignedKemRefresh {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrustedPeer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mutual_webrtc_fingerprint: Option<String>,
     device_id: String,
     #[serde(default)]
     verified: bool,
@@ -323,6 +325,49 @@ impl TrustStore {
         &mut self,
         transaction: ApprovedPeerTrustTransaction,
     ) -> Result<(), TrustError> {
+        self.commit_peer(transaction, false)
+    }
+
+    /// Store bilateral WebRTC evidence atomically with its exact signing authority.
+    pub fn commit_mutual_webrtc_peer(
+        &mut self,
+        transaction: ApprovedPeerTrustTransaction,
+        proof: super::MutualWebRtcApproval,
+    ) -> Result<(), TrustError> {
+        if transaction.pairing.transcript_hash != proof.0 {
+            return Err(TrustError::Conflict(
+                "WebRTC approval transcript changed".into(),
+            ));
+        }
+        self.commit_peer(transaction, true)
+    }
+
+    /// Existing TCP or legacy local-only approvals do not prove two-party comparison.
+    pub fn remembers_webrtc_authority(&self, peer: &PeerIdentity) -> Result<bool, TrustError> {
+        let Some(entry) = self.data.peers.get(&peer.device_id) else {
+            return Ok(false);
+        };
+        if !entry.verified {
+            return Ok(false);
+        }
+        let matches = authoritative_fingerprint_for_algorithm(entry, peer.signing_algorithm)
+            .is_some_and(|pin| pin.eq_ignore_ascii_case(&peer.public_key_fingerprint));
+        if !matches {
+            return Err(TrustError::Conflict(
+                "signing identity changed for this device".into(),
+            ));
+        }
+        Ok(entry
+            .mutual_webrtc_fingerprint
+            .as_deref()
+            .is_some_and(|pin| pin.eq_ignore_ascii_case(&peer.public_key_fingerprint)))
+    }
+
+    fn commit_peer(
+        &mut self,
+        transaction: ApprovedPeerTrustTransaction,
+        mutual: bool,
+    ) -> Result<(), TrustError> {
         ensure_approval_is_live(transaction.pairing.expires_at)?;
         let pairing = transaction.pairing;
         let expires_at = pairing.expires_at;
@@ -353,6 +398,7 @@ impl TrustStore {
                     data.peers
                         .entry(peer.device_id.clone())
                         .or_insert_with(|| TrustedPeer {
+                            mutual_webrtc_fingerprint: None,
                             device_id: peer.device_id.clone(),
                             verified: false,
                             signing_fingerprint: String::new(),
@@ -367,6 +413,9 @@ impl TrustStore {
                             signed_kem_refresh: None,
                         });
 
+                if mutual {
+                    entry.mutual_webrtc_fingerprint = Some(peer.public_key_fingerprint.clone());
+                }
                 entry.verified = true;
                 entry.current_device_id = Some(peer.device_id.clone());
                 if !entry
@@ -648,6 +697,7 @@ impl TrustStore {
                 .peers
                 .entry(device_id.to_string())
                 .or_insert_with(|| TrustedPeer {
+                    mutual_webrtc_fingerprint: None,
                     device_id: device_id.to_string(),
                     verified: false,
                     signing_fingerprint: fingerprint.to_string(),
@@ -1153,12 +1203,60 @@ mod tests {
     ) -> ApprovedPeerTrustTransaction {
         ApprovedPeerTrustTransaction {
             pairing: ValidatedPairingIdentity {
+                transcript_hash: vec![0; 32],
                 peer,
                 kem_public_keys,
                 verification_code: "123456".to_string(),
                 expires_at: std::time::Instant::now() + crate::p2p::INBOUND_APPROVAL_DEADLINE,
             },
         }
+    }
+
+    #[test]
+    fn bilateral_memory_survives_reload_only_for_the_same_authority_and_transcript() {
+        let dir = tempdir().unwrap();
+        let path = TrustStore::store_path_for_tests(dir.path());
+        let mut store = TrustStore {
+            path: path.clone(),
+            data: TrustStoreData::default(),
+        };
+        let peer = PeerIdentity {
+            device_id: "confirmed-peer".into(),
+            public_key_fingerprint: "abcd".into(),
+            signing_algorithm: SignatureAlgorithm::Ed25519,
+            signing_public_key: vec![2; 32],
+            kem_public_key: vec![],
+            platform: Platform::Linux,
+            protocol_version: "1".into(),
+        };
+        store
+            .commit_approved_peer(approved_transaction(peer.clone()))
+            .unwrap();
+        assert!(!store.remembers_webrtc_authority(&peer).unwrap());
+        let mutual = |v: u8| {
+            let mut local = crate::p2p::WebRtcSasComparison::new(&[v; 32]).unwrap();
+            let mut remote = crate::p2p::WebRtcSasComparison::new(&[v; 32]).unwrap();
+            local.local_vote(true).unwrap();
+            local.receive(remote.local_vote(true).unwrap()).unwrap();
+            local.proof().unwrap()
+        };
+        assert!(
+            store
+                .commit_mutual_webrtc_peer(approved_transaction(peer.clone()), mutual(2))
+                .is_err()
+        );
+        assert!(!store.remembers_webrtc_authority(&peer).unwrap());
+        store
+            .commit_mutual_webrtc_peer(approved_transaction(peer.clone()), mutual(0))
+            .unwrap();
+        let loaded = TrustStore {
+            data: serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap(),
+            path,
+        };
+        assert!(loaded.remembers_webrtc_authority(&peer).unwrap());
+        let mut other = peer;
+        other.public_key_fingerprint = "dcba".into();
+        assert!(loaded.remembers_webrtc_authority(&other).is_err());
     }
 
     #[test]
@@ -1431,6 +1529,7 @@ mod tests {
         };
         let transaction = ApprovedPeerTrustTransaction {
             pairing: ValidatedPairingIdentity {
+                transcript_hash: vec![0; 32],
                 peer,
                 kem_public_keys: HashMap::new(),
                 verification_code: "123456".to_string(),
@@ -1460,6 +1559,7 @@ mod tests {
         store.data.peers.insert(
             "late-peer".to_string(),
             TrustedPeer {
+                mutual_webrtc_fingerprint: None,
                 device_id: "late-peer".to_string(),
                 verified: true,
                 signing_fingerprint: "late-fingerprint".to_string(),
@@ -1509,6 +1609,7 @@ mod tests {
             .commit_approved_peer(approved_transaction(peer.clone()))
             .unwrap();
         let pairing = ValidatedPairingIdentity {
+            transcript_hash: vec![0; 32],
             peer,
             kem_public_keys: HashMap::from([(
                 CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
@@ -1646,6 +1747,7 @@ mod tests {
         store.data.peers.insert(
             "peer-1".to_string(),
             TrustedPeer {
+                mutual_webrtc_fingerprint: None,
                 device_id: "peer-1".to_string(),
                 verified: true,
                 signing_fingerprint: "fp-classic".to_string(),

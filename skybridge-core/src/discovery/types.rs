@@ -277,21 +277,32 @@ impl DiscoveredDevice {
         self.supported_suites.iter().any(|s| s.is_hybrid())
     }
 
-    /// Get the best address for connection
-    pub fn best_address(&self) -> Option<&SocketAddr> {
-        // Prefer IPv4 for now
-        self.addresses
-            .iter()
-            .find(|a| a.is_ipv4())
-            .or_else(|| self.addresses.first())
+    /// Service discovery is only a candidate route; authentication still happens on connection.
+    pub fn has_control_endpoint(&self) -> bool {
+        self.is_online && (!self.addresses.is_empty() || !self.quic_addresses.is_empty())
     }
 
-    /// Get a separately advertised QUIC endpoint; never infer it from a TCP port.
-    pub fn best_quic_address(&self) -> Option<&SocketAddr> {
-        self.quic_addresses
+    /// Select the address family inside this peer's advertised transport.
+    pub fn control_endpoint(&self, quic: bool, prefer_ipv6: bool) -> Option<&SocketAddr> {
+        let endpoints = if quic {
+            &self.quic_addresses
+        } else {
+            &self.addresses
+        };
+        endpoints
             .iter()
-            .find(|address| address.is_ipv4())
-            .or_else(|| self.quic_addresses.first())
+            .find(|addr| addr.is_ipv6() == prefer_ipv6)
+            .or_else(|| endpoints.first())
+    }
+
+    /// Pick the normal IPv4-first TCP advertisement for this device.
+    pub fn best_address(&self) -> Option<&SocketAddr> {
+        self.control_endpoint(false, false)
+    }
+
+    /// Pick a QUIC service address only from its separate UDP advertisement.
+    pub fn best_quic_address(&self) -> Option<&SocketAddr> {
+        self.control_endpoint(true, false)
     }
 
     /// Get the best remote-control endpoint (falls back to control endpoint).
@@ -372,4 +383,27 @@ pub mod txt_fields {
     pub const CRYPTO_SUITES: &str = "cryptoSuites";
     /// Remote video formats field (`jpeg,h264,hevc`)
     pub const REMOTE_VIDEO_FORMATS: &str = "remoteVideoFormats";
+}
+
+#[cfg(test)]
+mod control_route_preferences {
+    use super::*;
+
+    #[test]
+    fn a_preferred_family_only_selects_endpoints_from_its_own_control_service() {
+        let mut d = DiscoveredDevice::new("peer".into(), "Peer".into(), "".into(), Platform::Linux);
+        d.transfer_addresses.push("127.0.0.1:7000".parse().unwrap());
+        assert!(!d.has_control_endpoint());
+        let v4 = "127.0.0.1:4200".parse().unwrap();
+        let v6 = "[::1]:4201".parse().unwrap();
+        let udp = "[::1]:4300".parse().unwrap();
+        d.addresses.extend([v4, v6]);
+        d.quic_addresses.push(udp);
+        assert_eq!(d.control_endpoint(false, true), Some(&v6));
+        assert_eq!(d.best_address(), Some(&v4));
+        assert_eq!(d.control_endpoint(true, false), Some(&udp));
+        assert!(d.has_control_endpoint());
+        d.is_online = false;
+        assert!(!d.has_control_endpoint());
+    }
 }

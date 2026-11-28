@@ -59,6 +59,7 @@ pub struct DeviceDiscoveryManager {
     on_device_discovered: Option<DeviceDiscoveredHandler>,
     /// Removal callback
     on_device_removed: Option<DeviceRemovedHandler>,
+    browse_requested: bool,
     /// Running state
     is_running: bool,
     /// Current port
@@ -94,6 +95,7 @@ impl DeviceDiscoveryManager {
             advertiser: None,
             on_device_discovered: None,
             on_device_removed: None,
+            browse_requested: true,
             is_running: false,
             current_port: 0,
             config: DiscoveryConfig::default(),
@@ -240,9 +242,7 @@ impl DeviceDiscoveryManager {
         )))
     }
 
-    /// Start mDNS discovery
-    fn start_mdns(&mut self, port: u16) -> Result<(), Box<dyn std::error::Error>> {
-        // Start mDNS browser
+    fn create_browser(&self) -> Result<MdnsBrowser, Box<dyn std::error::Error>> {
         let mut browser = MdnsBrowser::new()?;
         browser.set_local_identity(&self.local_device);
 
@@ -255,13 +255,39 @@ impl DeviceDiscoveryManager {
         }
 
         browser.start_browse()?;
+        Ok(browser)
+    }
+
+    /// Whether the process currently owns a running mDNS browser.
+    pub fn is_browsing(&self) -> bool {
+        self.browser.is_some()
+    }
+
+    /// Browsing may stop while our advertised TCP/QUIC endpoints remain available.
+    pub fn set_browsing(&mut self, enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
+        if self.is_running && self.config.enable_mdns {
+            if enabled && self.browser.is_none() {
+                self.browser = Some(self.create_browser()?);
+            } else if !enabled && let Some(browser) = self.browser.take() {
+                browser.stop_until(Instant::now() + MDNS_OPERATION_TIMEOUT)?;
+            }
+        }
+        self.browse_requested = enabled;
+        Ok(())
+    }
+
+    fn start_mdns(&mut self, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+        let browser = self
+            .browse_requested
+            .then(|| self.create_browser())
+            .transpose()?;
 
         // Start mDNS advertiser
         let mut advertiser = match MdnsAdvertiser::new() {
             Ok(advertiser) => advertiser,
             Err(error) => {
                 let deadline = Instant::now() + MDNS_OPERATION_TIMEOUT;
-                let rollback_error = browser.stop_until(deadline).err();
+                let rollback_error = browser.and_then(|b| b.stop_until(deadline).err());
                 return Err(Self::startup_error(
                     "mDNS advertiser",
                     Box::new(error),
@@ -281,7 +307,9 @@ impl DeviceDiscoveryManager {
             if let Err(error) = advertiser.shutdown_until(deadline) {
                 rollback_failures.push(error.to_string());
             }
-            if let Err(error) = browser.stop_until(deadline) {
+            if let Some(browser) = browser
+                && let Err(error) = browser.stop_until(deadline)
+            {
                 rollback_failures.push(error.to_string());
             }
             let rollback_error = (!rollback_failures.is_empty()).then(|| {
@@ -294,7 +322,7 @@ impl DeviceDiscoveryManager {
                 rollback_error,
             ));
         }
-        self.browser = Some(browser);
+        self.browser = browser;
         self.advertiser = Some(advertiser);
 
         info!("mDNS discovery started");

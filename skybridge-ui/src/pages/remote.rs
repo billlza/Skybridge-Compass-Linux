@@ -19,6 +19,7 @@ pub struct RemoteSessionSummary {
 pub struct RemotePage {
     /// Root widget.
     pub widget: gtk::Box,
+    pub header: gtk::Box,
     pub open_preview: gtk::Button,
     top_status_label: gtk::Label,
     sessions_summary: gtk::Label,
@@ -31,6 +32,7 @@ pub struct RemotePage {
     preview_placeholder: gtk::Box,
     preview_connection: std::cell::RefCell<Option<String>>,
     session_list: gtk::Box,
+    session_search: gtk::SearchEntry,
 }
 
 impl RemotePage {
@@ -98,29 +100,63 @@ impl RemotePage {
         sessions_header.append(&sessions_summary);
         sessions_panel.append(&sessions_header);
 
-        let cards = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(14)
-            .homogeneous(true)
+        let primary_session_value = gtk::Label::builder()
+            .label(utils::text("No active session"))
+            .xalign(0.)
             .build();
-        let (primary_card, primary_session_value, primary_session_note) = Self::create_summary_tile(
-            "Primary Session",
-            "No active session",
-            "Trusted peers will surface here once a verified remote session is established.",
+        let primary_session_note = gtk::Label::builder()
+            .label(utils::text("Choose a device to start a session"))
+            .xalign(0.)
+            .wrap(true)
+            .build();
+        primary_session_note.add_css_class("dim-label");
+        sessions_panel.append(&primary_session_value);
+        sessions_panel.append(&primary_session_note);
+        let discovery_label = utils::localized_text(
+            "从设备发现连接",
+            "Connect from Device Discovery",
+            "デバイス検出から接続",
         );
-        let (transport_card, _, _) =
-            Self::create_summary_tile("Transport", "—", "Transport details appear when measured.");
-        let (latency_card, _, _) =
-            Self::create_summary_tile("Latency", "—", "No latency measurement available");
-        cards.append(&primary_card);
-        cards.append(&transport_card);
-        cards.append(&latency_card);
-        sessions_panel.append(&cards);
+        let connect_now = Self::discovery_button(discovery_label);
+        connect_now.set_halign(gtk::Align::Start);
+        sessions_panel.append(&connect_now);
         let session_list = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(8)
             .build();
-        sessions_panel.append(&session_list);
+        let rail = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        rail.add_css_class("remote-side-panel");
+        let session_search = gtk::SearchEntry::builder()
+            .placeholder_text(utils::localized_text(
+                "搜索会话",
+                "Search sessions",
+                "セッションを検索",
+            ))
+            .build();
+        rail.append(&session_search);
+        let roster_title = gtk::Label::builder()
+            .label(utils::text("Remote Sessions"))
+            .xalign(0.)
+            .build();
+        roster_title.add_css_class("heading");
+        rail.append(&roster_title);
+        rail.append(&session_list);
+        let roster = session_list.downgrade();
+        session_search.connect_search_changed(move |entry| {
+            if let Some(list) = roster.upgrade() {
+                Self::filter_session_rows(&list, &entry.text());
+            }
+        });
+        let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        spacer.set_vexpand(true);
+        rail.append(&spacer);
+        let connect = Self::discovery_button(utils::localized_text(
+            "新建连接",
+            "New connection",
+            "新しい接続",
+        ));
+        rail.append(&connect);
+
         let session_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
         session_controls.set_visible(false);
         sessions_panel.append(&session_controls);
@@ -157,7 +193,7 @@ impl RemotePage {
             .css_classes(vec!["remote-preview".to_string()])
             .build();
         let preview_icon = utils::image_from_icon_name("video-display-symbolic");
-        preview_icon.set_pixel_size(56);
+        crate::theme::set_icon_size(&preview_icon, 56);
         preview.append(&preview_icon);
         let preview_title = gtk::Label::builder()
             .label(utils::text("Waiting for a remote screen"))
@@ -182,6 +218,9 @@ impl RemotePage {
             .justify(gtk::Justification::Center)
             .build();
         preview.append(&preview_body);
+        let choose = Self::discovery_button(discovery_label);
+        choose.set_halign(gtk::Align::Center);
+        preview.append(&choose);
         preview_panel.append(&preview);
         let preview_picture = gtk::Picture::builder()
             .can_shrink(true)
@@ -192,11 +231,32 @@ impl RemotePage {
         preview_panel.append(&preview_picture);
         content.append(&preview_panel);
 
+        content.set_margin_start(20);
+        content.set_margin_end(0);
+        content.set_margin_top(0);
+        content.set_margin_bottom(0);
+        scrolled.set_hexpand(true);
         scrolled.set_child(Some(&content));
-        root.append(&scrolled);
+        let rail_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .min_content_width(272)
+            .max_content_width(272)
+            .hexpand(false)
+            .child(&rail)
+            .build();
+        rail_scroll.add_css_class("remote-session-rail");
+        // The Mac session list is 240 points wide with 16 points of padding per side.
+        crate::theme::register_scaled_size(&rail_scroll, Some(272), None);
+        let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        columns.set_vexpand(true);
+        columns.add_css_class("remote-layout");
+        columns.append(&rail_scroll);
+        columns.append(&scrolled);
+        root.append(&columns);
 
         Self {
             widget: root,
+            header: header.header,
             open_preview,
             top_status_label,
             sessions_summary,
@@ -209,6 +269,7 @@ impl RemotePage {
             preview_placeholder: preview,
             preview_connection: std::cell::RefCell::new(None),
             session_list,
+            session_search,
         }
     }
 
@@ -217,50 +278,28 @@ impl RemotePage {
         self.preview_connection.borrow().clone()
     }
 
-    fn create_summary_tile(
-        title: &str,
-        value: &str,
-        note: &str,
-    ) -> (gtk::Box, gtk::Label, gtk::Label) {
-        let card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .css_classes(vec![
-                "ultra-thin-material".to_string(),
-                "card".to_string(),
-                "remote-summary-card".to_string(),
-            ])
-            .build();
+    fn discovery_button(label: &str) -> gtk::Button {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("settings-small-button");
+        button.set_action_name(Some("app.navigate"));
+        button.set_action_target_value(Some(&"devices".to_variant()));
+        button
+    }
 
-        let title_label = gtk::Label::builder()
-            .label(utils::text(title))
-            .css_classes(vec!["card-title".to_string()])
-            .xalign(0.0)
-            .build();
-        let value_label = gtk::Label::builder()
-            .label(utils::text(value))
-            .css_classes(vec![
-                "card-value".to_string(),
-                "remote-summary-value".to_string(),
-            ])
-            .xalign(0.0)
-            .wrap(true)
-            .build();
-        let note_label = gtk::Label::builder()
-            .label(utils::text(note))
-            .css_classes(vec![
-                "dim-label".to_string(),
-                "remote-summary-note".to_string(),
-            ])
-            .xalign(0.0)
-            .wrap(true)
-            .build();
-
-        card.append(&title_label);
-        card.append(&value_label);
-        card.append(&note_label);
-
-        (card, value_label, note_label)
+    fn filter_session_rows(list: &gtk::Box, search: &str) {
+        let query = search.trim().to_lowercase();
+        let mut child = list.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                let matches = query.is_empty()
+                    || label.text().to_lowercase().contains(&query)
+                    || label
+                        .tooltip_text()
+                        .is_some_and(|s| s.to_lowercase().contains(&query));
+                label.set_visible(matches);
+            }
+        }
     }
 
     /// Update the projection of actual media owners; a paired peer alone is not a stream.
@@ -273,10 +312,13 @@ impl RemotePage {
                 .label(format!("{} · {}", session.title, session.state))
                 .xalign(0.0)
                 .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .max_width_chars(24)
                 .build();
             row.set_tooltip_text(Some(&session.subtitle));
             self.session_list.append(&row);
         }
+        Self::filter_session_rows(&self.session_list, &self.session_search.text());
         if let Some(primary) = sessions.first() {
             self.primary_session_value.set_text(&primary.title);
             self.primary_session_note.set_text(&primary.state);

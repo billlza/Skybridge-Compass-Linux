@@ -35,13 +35,311 @@ fn settle() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+/// Exercise the actual X11 surface and the normal GTK pages. A size request on an unshown
+/// widget would miss the GtkBox minimum-size failure seen when expanding the real desktop.
+fn check_responsive_pages(
+    settings: &SettingsPage,
+    devices: &DevicesPage,
+    dashboard: &DashboardPage,
+    transfers: &TransfersPage,
+    remote: &RemotePage,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    skybridge_ui::utils::init_css()?;
+    let window = gtk::Window::builder()
+        .title("SkyBridge native resize regression")
+        .default_width(1280)
+        .default_height(772)
+        .build();
+    window.add_css_class("main-window");
+    let pages = gtk::Stack::new();
+    pages.add_named(&settings.widget, Some("settings"));
+    pages.add_named(&devices.widget, Some("devices"));
+    pages.add_named(&dashboard.widget, Some("dashboard"));
+    pages.add_named(&transfers.widget, Some("transfers"));
+    pages.add_named(&remote.widget, Some("remote"));
+    window.set_child(Some(&pages));
+    skybridge_ui::theme::track_window(&window, skybridge_ui::utils::STYLE_CSS);
+    window.present();
+    settle();
+    let output = Command::new("xdotool")
+        .args([
+            "search",
+            "--all",
+            "--onlyvisible",
+            "--pid",
+            &std::process::id().to_string(),
+            "--name",
+            "^SkyBridge native resize regression$",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "private native window was not mapped"
+    );
+    let id = String::from_utf8(output.stdout)?;
+    assert_eq!(id.lines().count(), 1);
+    let surface = window.surface().expect("native probe surface");
+    for (width, height, page) in [
+        (1280, 772, "settings"),
+        (1280, 772, "devices"),
+        (1024, 680, "settings"),
+        (1024, 680, "devices"),
+        (1280, 772, "dashboard"),
+    ]
+    .into_iter()
+    .cycle()
+    .take(10)
+    {
+        let outcome = Command::new("xdotool")
+            .args([
+                "windowsize",
+                id.trim(),
+                &width.to_string(),
+                &height.to_string(),
+            ])
+            .status()?;
+        assert!(outcome.success());
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            settle();
+            if surface.width() == width && surface.height() == height {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "native surface never reached {width} × {height}"
+            );
+        }
+        pages.set_visible_child_name(page);
+        settle();
+        assert_eq!(pages.visible_child_name().as_deref(), Some(page));
+        assert!(
+            (skybridge_ui::theme::rendered_scale(&window).expect("allocated viewport")
+                - skybridge_ui::theme::factor_for(width, height))
+            .abs()
+                < 0.01
+        );
+    }
+    for (width, height) in [(1280, 772), (1024, 680)] {
+        let status = Command::new("xdotool")
+            .args([
+                "windowsize",
+                id.trim(),
+                &width.to_string(),
+                &height.to_string(),
+            ])
+            .status()?;
+        assert!(status.success());
+        for (page, class, reference) in [
+            ("transfers", "file-quick-rail", 240.0),
+            ("remote", "remote-session-rail", 272.0),
+        ] {
+            pages.set_visible_child_name(page);
+            settle();
+            assert_eq!((surface.width(), surface.height()), (width, height));
+            let child = pages.visible_child().expect("visible product page");
+            let rail = descendants(&child)
+                .into_iter()
+                .find(|w| w.has_css_class(class))
+                .expect("visible page rail");
+            let measured = rail.compute_bounds(&window).expect("mapped bounds").width();
+            let expected = reference * skybridge_ui::theme::factor_for(width, height) as f32;
+            assert!(
+                (measured - expected).abs() <= 1.0,
+                "{page} rail measured {measured} instead of {expected} at {width}"
+            );
+        }
+    }
+    window.close();
+    settle();
+    Ok(())
+}
+/// Exercise the application's own titlebar and sidebar with both desktop layouts.
+/// The optional WM run also checks that the mapped X11 toplevel changes state.
+fn check_window_controls(with_manager: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use skybridge_ui::components::{
+        ShellVariant, SidebarFooterModel, SidebarModel, build_sidebar, desktop_titlebar,
+    };
+    let app = adw::Application::builder()
+        .application_id("com.skybridge.validation.controls")
+        .build();
+    app.register(gtk::gio::Cancellable::NONE)?;
+    let window = adw::ApplicationWindow::builder()
+        .application(&app)
+        .title("SkyBridge native window controls")
+        .default_width(960)
+        .default_height(620)
+        .build();
+    let sidebar = build_sidebar(
+        ShellVariant::Runtime,
+        &SidebarModel {
+            title: "SkyBridge Compass",
+            subtitle: "",
+            device_label: String::new(),
+            items: Vec::new(),
+            footer: SidebarFooterModel {
+                avatar_text: "S".into(),
+                display_name: "SkyBridge".into(),
+                secondary_text: String::new(),
+                show_settings_button: false,
+            },
+            width_request: 280,
+        },
+    );
+    let detail = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    detail.set_hexpand(true);
+    let title = desktop_titlebar(&window, &gtk::Label::new(Some("SkyBridge")));
+    detail.append(&title);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.append(&sidebar.widget);
+    row.append(&detail);
+    window.set_content(Some(&row));
+    window.present();
+    settle();
+    let settings = gtk::Settings::default().ok_or("private GTK display required")?;
+    let original = settings.gtk_decoration_layout();
+    let toggle = descendants(sidebar.widget.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("sidebar-toggle"))
+        .and_then(|w| w.downcast::<gtk::ToggleButton>().ok())
+        .ok_or("missing sidebar toggle")?;
+    let groups: Vec<_> = descendants(row.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::WindowControls>().ok())
+        .collect();
+    assert_eq!(groups.len(), 2);
+    for (layout, side) in [
+        ("close,minimize,maximize:", gtk::PackType::Start),
+        (":minimize,maximize,close", gtk::PackType::End),
+    ] {
+        settings.set_gtk_decoration_layout(Some(layout));
+        settle();
+        let owner = groups
+            .iter()
+            .find(|c| c.side() == side)
+            .expect("native group at selected edge");
+        for compact in [false, true] {
+            toggle.set_active(compact);
+            settle();
+            assert!(
+                owner.is_mapped() && owner.is_visible(),
+                "desktop controls hidden with compact={compact}"
+            );
+            let close = descendants(owner.upcast_ref())
+                .into_iter()
+                .find(|w| w.has_css_class("close"))
+                .expect("desktop close button");
+            let b = close
+                .compute_bounds(&window)
+                .expect("mapped native control");
+            assert!(if side == gtk::PackType::Start {
+                b.center().x() < window.width() as f32 * 0.30
+            } else {
+                b.center().x() > window.width() as f32 * 0.70
+            });
+        }
+    }
+    toggle.set_active(false);
+    if with_manager {
+        let visible_button = |class: &str| -> Result<gtk::Button, Box<dyn std::error::Error>> {
+            descendants(row.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_mapped() && w.has_css_class(class))
+                .find_map(|w| w.downcast::<gtk::Button>().ok())
+                .ok_or_else(|| format!("missing mapped {class} button").into())
+        };
+        let bounded = |message: &str, predicate: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(4);
+            while !predicate() && Instant::now() < until {
+                settle();
+            }
+            assert!(predicate(), "{message}");
+        };
+        let toplevel = window
+            .surface()
+            .ok_or("missing native surface")?
+            .dynamic_cast::<gtk::gdk::Toplevel>()
+            .map_err(|_| "not a native toplevel")?;
+        visible_button("minimize")?.emit_clicked();
+        bounded("window manager did not minimize", &|| {
+            toplevel
+                .state()
+                .contains(gtk::gdk::ToplevelState::MINIMIZED)
+        });
+        window.unminimize();
+        window.present();
+        bounded("window manager did not restore", &|| {
+            !toplevel
+                .state()
+                .contains(gtk::gdk::ToplevelState::MINIMIZED)
+        });
+        visible_button("maximize")?.emit_clicked();
+        bounded("maximize state not set", &|| {
+            window.is_maximized() && !window.is_fullscreen()
+        });
+        visible_button("maximize")?.emit_clicked();
+        bounded("maximize did not restore", &|| !window.is_maximized());
+        visible_button("window-fullscreen-control")?.emit_clicked();
+        bounded("fullscreen state not set", &|| window.is_fullscreen());
+        visible_button("window-fullscreen-control")?.emit_clicked();
+        bounded("fullscreen did not restore", &|| !window.is_fullscreen());
+        visible_button("close")?.emit_clicked();
+        bounded("native close did not close the window", &|| {
+            !window.is_visible()
+        });
+        println!(
+            "WINDOW_MANAGER_VERIFIED: minimize, restore, maximize, restore, fullscreen, restore, close"
+        );
+    } else {
+        window.close();
+    }
+    settings.set_gtk_decoration_layout(original.as_deref());
+    settle();
+    println!(
+        "WINDOW_LAYOUT_VERIFIED: left and right desktop preference in expanded and collapsed sidebars"
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         std::env::var("SKYBRIDGE_ISOLATED_DISPLAY").as_deref(),
         Ok("1")
     );
     adw::init()?;
+    if std::env::args().nth(1).as_deref() == Some("--window-manager") {
+        return check_window_controls(true);
+    }
     let page = DevicesPage::new();
+    page.qr.start_scan("old-room");
+    page.qr.start_scan("current-room");
+    page.qr
+        .update_scan(Some("old-room"), "stale QR result", true);
+    page.qr
+        .update_scan(Some("current-room"), "current QR result", true);
+    page.qr
+        .update_scan(Some("current-room"), "late QR result", false);
+    let scanner_labels: Vec<_> = descendants(page.qr.widget.upcast_ref())
+        .into_iter()
+        .filter_map(|widget| {
+            widget
+                .downcast::<gtk::Label>()
+                .ok()
+                .map(|v| v.text().to_string())
+        })
+        .collect();
+    assert!(scanner_labels.iter().any(|v| v == "current QR result"));
+    assert!(
+        !scanner_labels
+            .iter()
+            .any(|v| v == "late QR result" || v == "stale QR result")
+    );
+    page.qr.reject_scan("expired QR result");
+    assert!(descendants(page.qr.widget.upcast_ref()).iter().any(|w| {
+        w.downcast_ref::<gtk::Label>()
+            .is_some_and(|l| l.text() == "expired QR result")
+    }));
     let mut laptop = DiscoveredDevice::new(
         "peer-laptop".into(),
         "MacBook Pro".into(),
@@ -84,6 +382,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         list.row_at_index(1).unwrap().is_child_visible(),
         "clearing search restores peers"
     );
+    let mut present = DiscoveredDevice::new(
+        "visible".into(),
+        "Online".into(),
+        String::new(),
+        Platform::Linux,
+    );
+    present.is_online = true;
+    let mut absent = DiscoveredDevice::new(
+        "absent".into(),
+        "Offline".into(),
+        String::new(),
+        Platform::MacOS,
+    );
+    absent.is_online = false;
+    page.update_devices(&[present, absent]);
+    let mut appearance = skybridge_ui::AppearanceSettings {
+        hide_offline_devices: true,
+        show_device_icons: false,
+        ..Default::default()
+    };
+    page.apply_device_presentation(&appearance);
+    assert!(list.row_at_index(0).is_some() && list.row_at_index(1).is_none());
+    let icons: Vec<_> = descendants(list.upcast_ref())
+        .into_iter()
+        .filter(|w| w.has_css_class("device-row-icon"))
+        .collect();
+    assert_eq!(icons.len(), 1);
+    assert!(!icons[0].is_visible());
+    appearance.hide_offline_devices = false;
+    appearance.show_device_icons = true;
+    page.apply_device_presentation(&appearance);
+    assert!(list.row_at_index(1).is_some());
+    assert!(
+        descendants(list.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("device-row-icon"))
+            .all(|w| w.is_visible())
+    );
     let settings = AppSettings::default();
     let settings_page = SettingsPage::new(&settings)?;
     let controls = descendants(settings_page.widget.upcast_ref());
@@ -124,6 +460,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         applied.borrow().device.name,
         "An unrelated concurrent update"
     );
+    // Exercise native controls, then independently inspect their consumers.
+    let checked = |title: &str| -> gtk::CheckButton {
+        descendants(settings_page.widget.upcast_ref())
+            .into_iter()
+            .find_map(|w| {
+                w.downcast::<gtk::CheckButton>()
+                    .ok()
+                    .filter(|b| b.label().as_deref() == Some(title))
+            })
+            .expect("a labeled native settings control")
+    };
+    let metric_title = skybridge_ui::utils::localized_text("CPU 使用率", "CPU usage", "CPU使用率");
+    let cpu_toggle = checked(metric_title);
+    cpu_toggle.set_active(false);
+    let configured = applied.borrow().clone();
+    assert!(!configured.monitoring.show_cpu);
+    let monitor = skybridge_ui::pages::MonitorPage::new();
+    monitor.apply_settings(&configured.monitoring);
+    let cpu_card = descendants(monitor.widget.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("monitor-cpu"))
+        .expect("actual CPU card");
+    assert!(!cpu_card.is_visible());
+    cpu_toggle.set_active(true);
+    monitor.apply_settings(&applied.borrow().monitoring);
+    assert!(cpu_card.is_visible());
+    let bar = DashboardPage::new();
+    let latency = checked(skybridge_ui::utils::localized_text(
+        "显示网络延迟",
+        "Show network latency",
+        "ネットワーク遅延を表示",
+    ));
+    latency.set_active(false);
+    bar.apply_top_bar_settings(&applied.borrow().appearance);
+    let pills: Vec<_> = descendants(bar.widget.upcast_ref())
+        .into_iter()
+        .filter(|w| w.has_css_class("dashboard-network-pill"))
+        .collect();
+    assert_eq!(pills.len(), 3);
+    assert_eq!(pills.iter().filter(|w| w.is_visible()).count(), 2);
+    latency.set_active(true);
+    bar.apply_top_bar_settings(&applied.borrow().appearance);
+    assert!(pills.iter().all(|w| w.is_visible()));
+    let header_buttons: Vec<_> = descendants(settings_page.header.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .filter_map(|b| b.action_name())
+        .collect();
+    for action in [
+        "win.export-interface",
+        "win.import-interface",
+        "win.reset-interface",
+    ] {
+        assert!(header_buttons.iter().any(|name| name == action));
+    }
+    let security_tab = descendants(settings_page.widget.upcast_ref())
+        .into_iter()
+        .find_map(|w| {
+            let b = w.downcast::<gtk::ToggleButton>().ok()?;
+            let text = descendants(b.upcast_ref())
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::Label>().ok())?;
+            (text.text().as_str()
+                == skybridge_ui::utils::localized_text("权限", "Permissions", "権限"))
+            .then_some(b)
+        })
+        .ok_or("missing permissions category")?;
+    security_tab.set_active(true);
+    let prefs = skybridge_ui::InterfacePreferences::from_appearance(&applied.borrow().appearance);
+    settings_page.apply_change(SettingsChange::Interface(prefs))?;
+    settings_page.reload_editor(&applied.borrow())?;
+    let restored = descendants(settings_page.widget.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Stack>().ok())
+        .any(|s| s.visible_child_name().as_deref() == Some("security"));
+    assert!(restored, "import lost the selected settings page");
     let labels = |root: &gtk::Widget| {
         descendants(root)
             .iter()
@@ -147,6 +559,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         product_id: 0x1234,
         port: "1-2".into(),
         speed_mbps: Some(480.0),
+        functions: None,
     }]);
     let populated = labels(usb.widget.upcast_ref()).join(" ");
     assert!(populated.contains("05ac:1234") && populated.contains("480 Mb/s"));
@@ -280,5 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "NATIVE_UI_VERIFIED: GTK discovery filtering, settings rollback, account presence and expiry, live USB model, transfer failure receipt, remote session identity and terminal preview cleanup"
     );
+    check_responsive_pages(&settings_page, &page, &dashboard, &transfer_page, &remote)?;
+    check_window_controls(false)?;
     Ok(())
 }

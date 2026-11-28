@@ -1,0 +1,325 @@
+//! Optional local history contains terminal outcome metadata and never authorizes a transfer.
+use serde::{Deserialize, Serialize};
+use skybridge_core::transfer::{
+    FileTransfer, IncomingTransferCompleted, IncomingTransferSource, TransferDirection,
+    TransferState,
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+};
+
+const CAPACITY: usize = 128;
+const MAX_BYTES: u64 = 512 * 1024;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    id: String,
+    peer: Option<String>,
+    route: String,
+    name: String,
+    bytes: u64,
+    completed: bool,
+}
+impl Entry {
+    pub(super) fn incoming(event: &IncomingTransferCompleted) -> Self {
+        let route = match event.source {
+            IncomingTransferSource::WebRtcDataChannel => "webrtc-in",
+            IncomingTransferSource::MacLanJson => "tcp-in",
+            IncomingTransferSource::QuantumWire => "p2p-in",
+        };
+        Self {
+            id: event.transfer_id.clone(),
+            peer: event.sender_device_id.clone(),
+            route: route.into(),
+            name: event.file_name.clone(),
+            bytes: event.received_bytes,
+            completed: event.success,
+        }
+    }
+    pub(super) fn outgoing(file: &FileTransfer) -> Option<Self> {
+        if file.direction != TransferDirection::Send || !file.is_complete() {
+            return None;
+        }
+        Some(Self {
+            id: file.id.clone(),
+            peer: Some(file.remote_device_id.clone()),
+            route: "send".into(),
+            name: file.metadata.name.clone(),
+            bytes: file.progress.bytes_transferred,
+            completed: file.state == TransferState::Completed,
+        })
+    }
+    pub(super) fn label(&self) -> String {
+        use skybridge_ui::utils::localized_text as tr;
+        let direction = if self.route == "send" {
+            tr("发送", "Sent", "送信")
+        } else {
+            tr("接收", "Received", "受信")
+        };
+        let outcome = if self.completed {
+            tr("已完成", "Completed", "完了")
+        } else {
+            tr("未完成", "Incomplete", "未完了")
+        };
+        format!("{direction} · {} · {} B · {outcome}", self.name, self.bytes)
+    }
+    fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 256
+            && self.peer.as_ref().is_none_or(|v| v.len() <= 256)
+            && matches!(
+                self.route.as_str(),
+                "webrtc-in" | "tcp-in" | "p2p-in" | "send"
+            )
+            && !self.name.is_empty()
+            && self.name.len() <= 1024
+            && skybridge_core::transfer::validate_transfer_file_name(&self.name, 1024).is_ok()
+    }
+    fn same_transfer(&self, other: &Self) -> bool {
+        self.route == other.route && self.peer == other.peer && self.id == other.id
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    version: u8,
+    entries: Vec<Entry>,
+}
+
+pub(super) fn load_or_merge(dir: &Path, additions: &[Entry]) -> io::Result<Vec<Entry>> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("transfer-history.lock"))?;
+    // A different process may have an outstanding write. Report contention without blocking GTK.
+    lock.try_lock().map_err(io::Error::from)?;
+    let path = dir.join("transfer-history.json");
+    let mut entries = match File::open(&path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "transfer history exceeds its limit",
+                ));
+            }
+            let doc: Ledger = serde_json::from_slice(&bytes)?;
+            if doc.version != 1
+                || doc.entries.len() > CAPACITY
+                || !doc.entries.iter().all(Entry::valid)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid transfer history",
+                ));
+            }
+            doc.entries
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut changed = false;
+    for entry in additions {
+        if !entry.valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid terminal transfer metadata",
+            ));
+        }
+        if let Some(index) = entries.iter().position(|v| v.same_transfer(entry)) {
+            if &entries[index] == entry {
+                continue;
+            }
+            entries.remove(index);
+        }
+        changed = true;
+        entries.insert(0, entry.clone());
+        entries.truncate(CAPACITY);
+    }
+    if changed {
+        let doc = Ledger {
+            version: 1,
+            entries,
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut temp, &doc)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path).map_err(|e| e.error)?;
+        File::open(dir)?.sync_all()?;
+        entries = doc.entries;
+    }
+    Ok(entries)
+}
+/// Serialize store reads and writes on one worker. Every accepted event is drained at shutdown.
+pub(crate) struct Archive {
+    sender: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<Vec<Entry>>>>,
+    worker: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
+    seen: std::cell::RefCell<std::collections::VecDeque<Entry>>,
+    active: std::cell::Cell<bool>,
+    label: gtk4::Label,
+}
+
+impl Archive {
+    pub(super) fn new(label: &gtk4::Label) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            sender: Default::default(),
+            worker: Default::default(),
+            seen: Default::default(),
+            active: Default::default(),
+            label: label.clone(),
+        })
+    }
+    pub(super) fn enable(self: &std::rc::Rc<Self>, enabled: bool) {
+        use gtk4::prelude::*;
+        if enabled == self.active.replace(enabled) {
+            return;
+        }
+        self.label.set_visible(enabled);
+        if !enabled {
+            self.label.set_text("");
+            self.seen.borrow_mut().clear();
+            return;
+        }
+        if self.sender.borrow().is_none() {
+            let (updates, incoming) = std::sync::mpsc::sync_channel::<Vec<Entry>>(64);
+            let (reply, mut views) =
+                tokio::sync::mpsc::unbounded_channel::<Result<Vec<Entry>, String>>();
+            let handle = std::thread::Builder::new()
+                .name("transfer-history".into())
+                .spawn(move || {
+                    while let Ok(entries) = incoming.recv() {
+                        let result = skybridge_ui::AppSettings::config_dir()
+                            .and_then(|root| load_or_merge(&root.join("history"), &entries))
+                            .map_err(|error| error.to_string());
+                        if let Err(err) = reply.send(result)
+                            && err.0.is_err()
+                        {
+                            tracing::error!("transfer history could not be saved during shutdown");
+                        }
+                    }
+                });
+            let handle = match handle {
+                Ok(handle) => handle,
+                Err(reason) => {
+                    self.show_error(&reason.to_string());
+                    return;
+                }
+            };
+            self.sender.replace(Some(updates));
+            self.worker.replace(Some(handle));
+            let weak = std::rc::Rc::downgrade(self);
+            gtk4::glib::MainContext::default().spawn_local(async move {
+                while let Some(result) = views.recv().await {
+                    let Some(owner) = weak.upgrade() else {
+                        break;
+                    };
+                    if !owner.active.get() {
+                        continue;
+                    }
+                    match result {
+                        Ok(rows) => {
+                            let lines = rows.iter().map(Entry::label).collect::<Vec<_>>();
+                            owner.label.set_text(&lines.join("\n"));
+                            owner.label.set_visible(!rows.is_empty());
+                        }
+                        Err(reason) => owner.show_error(&reason),
+                    }
+                }
+            });
+        }
+        self.enqueue(Vec::new());
+    }
+    fn show_error(&self, reason: &str) {
+        use gtk4::prelude::*;
+        let label = skybridge_ui::utils::localized_text(
+            "无法读取或保存传输历史",
+            "Could not read or save transfer history",
+            "転送履歴を読み書きできません",
+        );
+        self.label.set_text(&format!("{label} · {reason}"));
+        self.label.set_visible(true);
+    }
+    fn enqueue(&self, jobs: Vec<Entry>) -> bool {
+        if let Some(sender) = self.sender.borrow().as_ref() {
+            match sender.try_send(jobs) {
+                Ok(()) => return true,
+                Err(reason) => self.show_error(&reason.to_string()),
+            }
+        }
+        false
+    }
+    pub(super) fn add(&self, entries: impl IntoIterator<Item = Entry>) {
+        if !self.active.get() {
+            return;
+        }
+        let entries = entries
+            .into_iter()
+            .filter(|entry| !self.seen.borrow().contains(entry))
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return;
+        }
+        if self.enqueue(entries.clone()) {
+            let mut seen = self.seen.borrow_mut();
+            for entry in entries {
+                seen.retain(|e| !e.same_transfer(&entry));
+                seen.push_front(entry);
+            }
+            seen.truncate(CAPACITY);
+        }
+    }
+    pub(super) fn close(&self) {
+        self.sender.borrow_mut().take();
+        if let Some(worker) = self.worker.borrow_mut().take()
+            && worker.join().is_err()
+        {
+            tracing::error!("transfer history worker exited unexpectedly");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn receipt_history_roundtrips_without_paths_and_preserves_malformed_originals() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let one = Entry {
+            id: "one".into(),
+            peer: Some("peer".into()),
+            route: "send".into(),
+            name: "first.txt".into(),
+            bytes: 37,
+            completed: true,
+        };
+        let different = Entry {
+            peer: Some("another".into()),
+            ..one.clone()
+        };
+        let list =
+            load_or_merge(dir.path(), &[one.clone(), different.clone(), one.clone()]).unwrap();
+        assert_eq!(list, [different, one]);
+        assert_eq!(list, load_or_merge(dir.path(), &[]).unwrap());
+        let path = dir.path().join("transfer-history.json");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(load_or_merge(dir.path(), &list).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"broken");
+    }
+}

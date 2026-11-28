@@ -21,6 +21,10 @@ mod soa;
 mod tcp_control;
 mod trust;
 mod types;
+mod webrtc_sas;
+pub use webrtc_sas::{
+    MutualWebRtcApproval, WEBRTC_SAS_CAPABILITY, WebRtcSasComparison, WebRtcSasVote,
+};
 
 pub use admission::{
     ApprovedPeerTrustTransaction, INBOUND_APPROVAL_DEADLINE, InboundWorkAdmissionController,

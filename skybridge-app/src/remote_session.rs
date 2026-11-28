@@ -30,10 +30,19 @@ pub(super) struct Snapshot {
     pub generation: u64,
 }
 pub(super) enum Command {
-    Start { clipboard: bool, audio: bool },
+    Start {
+        clipboard: bool,
+        audio: bool,
+    },
     Stop,
-    Key { hardware: u32, down: bool },
-    Mouse(MouseEventWire),
+    Key {
+        hardware: u32,
+        down: bool,
+    },
+    Mouse {
+        event: MouseEventWire,
+        touchpad: bool,
+    },
     ReleaseInput,
     Clipboard(RemoteClipboardWire),
 }
@@ -41,6 +50,7 @@ pub(super) struct Entry {
     pub session: String,
     pub token: uuid::Uuid,
     pub commands: mpsc::Sender<Command>,
+    pub local_departure: tokio::sync::watch::Sender<bool>,
     pub snapshot: Mutex<Snapshot>,
     pub closed: Arc<AtomicBool>,
 }
@@ -93,6 +103,18 @@ impl Registry {
             .filter(|entry| !entry.closed.load(Ordering::Acquire))
             .cloned()
     }
+    fn request_departure(&self, owner: uuid::Uuid) -> bool {
+        let entries = self.entries.lock();
+        let Some(entry) = entries
+            .values()
+            .find(|entry| entry.token == owner && !entry.closed.load(Ordering::Acquire))
+        else {
+            return false;
+        };
+        entry.local_departure.send_replace(true);
+        true
+    }
+
     fn targets(&self) -> Vec<String> {
         self.entries
             .lock()
@@ -135,6 +157,7 @@ pub(super) struct SessionRemote {
     keys: BTreeMap<u32, HidKey>,
     buttons: BTreeSet<u8>,
     last_pointer: (f64, f64),
+    last_source_pointer: Option<(f64, f64)>,
     presentation_closed: Arc<AtomicBool>,
     host: Option<host::Host>,
     host_configuration: skybridge_core::webrtc::StreamConfigurationNegotiator,
@@ -157,6 +180,7 @@ impl SessionRemote {
             session: session.into(),
             token: uuid::Uuid::new_v4(),
             commands,
+            local_departure: tokio::sync::watch::channel(false).0,
             snapshot: Mutex::new(Snapshot {
                 status: "已连接，可请求远程屏幕".into(),
                 ..Default::default()
@@ -173,6 +197,7 @@ impl SessionRemote {
                 keys: BTreeMap::new(),
                 buttons: BTreeSet::new(),
                 last_pointer: (0.5, 0.5),
+                last_source_pointer: None,
                 presentation_closed: Arc::new(AtomicBool::new(true)),
                 host: None,
                 host_configuration: skybridge_core::webrtc::StreamConfigurationNegotiator::new(),
@@ -228,11 +253,23 @@ impl SessionRemote {
                 if self.preparing.is_some() {
                     return Err("audio preparation is already in progress".into());
                 }
-                let config = StreamConfigurationWire::viewer(
+                let mut config = StreamConfigurationWire::viewer(
                     settings.remote_desktop.framerate,
                     clipboard,
                     now()?,
                 );
+                if let Some((width, height)) = settings.remote_desktop.resolution.size() {
+                    config.width = Some(width as i32);
+                    config.height = Some(height as i32);
+                }
+                config.video_compression_level = settings
+                    .remote_desktop
+                    .display_compression_percent
+                    .map(i32::from);
+                config.enable_apple_silicon_optimization =
+                    settings.remote_desktop.prefer_apple_encoder;
+                config.enable_hardware_acceleration = settings.remote_desktop.hardware_encoder
+                    != skybridge_core::remote::HardwareEncoder::Software;
                 // This command originates from an explicit local viewer action.
                 *state.remote_view_approval.lock().await =
                     super::SessionPermissionApproval::Approved;
@@ -300,8 +337,14 @@ impl SessionRemote {
                     self.keys.remove(&hardware);
                 }
             }
-            Command::Mouse(event) => {
+            Command::Mouse {
+                mut event,
+                touchpad,
+            } => {
                 self.require_input()?;
+                if touchpad && !settings.remote_desktop.trackpad_gestures {
+                    return Ok(());
+                }
                 if !event.x.is_finite()
                     || !event.y.is_finite()
                     || !(0.0..=1.0).contains(&event.x)
@@ -309,6 +352,15 @@ impl SessionRemote {
                 {
                     return Err("pointer is outside the displayed remote frame".into());
                 }
+                let point = (event.x, event.y);
+                if event.event_type == MouseEventTypeWire::MouseMoved {
+                    (event.x, event.y) = adjusted_pointer(
+                        self.last_source_pointer,
+                        point,
+                        settings.remote_desktop.mouse_sensitivity_tenths,
+                    );
+                }
+                self.last_source_pointer = Some(point);
                 self.last_pointer = (event.x, event.y);
                 send(handle, RemoteMessageTypeWire::MouseEvent, &event).await?;
                 match event.event_type {
@@ -488,6 +540,7 @@ impl SessionRemote {
         send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await
     }
     fn retire(&mut self) {
+        self.last_source_pointer = None;
         self.presentation_closed.store(true, Ordering::Release);
         for config in [
             self.pending.take().map(|(config, _)| config),
@@ -534,6 +587,20 @@ fn clipboard_allowed(settings: &super::AppSettings) -> bool {
             || settings.deployment.clipboard_policy
                 == skybridge_ui::settings::ClipboardPolicy::Enabled)
 }
+fn adjusted_pointer(
+    previous: Option<(f64, f64)>,
+    point: (f64, f64),
+    sensitivity: u8,
+) -> (f64, f64) {
+    let Some(previous) = previous.filter(|_| sensitivity != 10) else {
+        return point;
+    };
+    let scale = f64::from(sensitivity) / 10.0;
+    (
+        (previous.0 + (point.0 - previous.0) * scale).clamp(0.0, 1.0),
+        (previous.1 + (point.1 - previous.1) * scale).clamp(0.0, 1.0),
+    )
+}
 fn now() -> Result<f64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -545,11 +612,21 @@ async fn send<T: serde::Serialize>(
     kind: RemoteMessageTypeWire,
     value: &T,
 ) -> Result<(), String> {
+    send_counted(handle, kind, value).await.map(|_| ())
+}
+
+/// Bytes submitted to the authenticated application channel, excluding transport overhead.
+async fn send_counted<T: serde::Serialize>(
+    handle: &WebRtcCrossNetworkHandle,
+    kind: RemoteMessageTypeWire,
+    value: &T,
+) -> Result<usize, String> {
     let message = RemoteMessageWire {
         msg_type: kind,
         payload: serde_json::to_vec(value).map_err(|e| e.to_string())?,
     };
     let encoded = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+    let byte_count = encoded.len();
     handle
         .send_app_payload_and_wait(
             encoded,
@@ -560,6 +637,7 @@ async fn send<T: serde::Serialize>(
             },
         )
         .await
+        .map(|()| byte_count)
         .map_err(|e| e.to_string())
 }
 
@@ -573,3 +651,24 @@ mod audio;
 pub(super) use audio::MediaAccess;
 
 mod host;
+
+#[cfg(test)]
+mod pointer_sensitivity_tests {
+    use super::adjusted_pointer;
+    #[test]
+    fn absolute_input_stays_bounded_and_a_new_view_has_no_previous_device_delta() {
+        assert_eq!(adjusted_pointer(None, (0.8, 0.2), 30), (0.8, 0.2));
+        assert_eq!(
+            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 10),
+            (0.75, 0.25)
+        );
+        assert_eq!(
+            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 30),
+            (1., 0.)
+        );
+        assert_eq!(
+            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 5),
+            (0.625, 0.375)
+        );
+    }
+}

@@ -171,7 +171,8 @@ def main() -> int:
     base_env.setdefault("GSETTINGS_BACKEND", "memory")
     base_env.setdefault("RUST_LOG", "error")
     base_env["SKYBRIDGE_UI_CAPTURE_REFERENCE_MODE"] = "render"
-    base_env.setdefault("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR", str(args.mac_dir))
+    # Expected pixels are input to the comparator only.
+    base_env.pop("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR", None)
 
     for capture in manifest:
         capture_id = str(capture["id"])

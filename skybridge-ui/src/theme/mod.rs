@@ -1,25 +1,14 @@
-//! Proportional UI scaling.
+//! Reference-space metrics and proportional GTK window content.
 //!
-//! The macOS app is laid out against a 1280x720 reference frame. Every metric in
-//! this port — shell margins, sidebar width, top-bar height, panel radii, row
-//! paddings — is expressed in that reference space and multiplied by one scale
-//! factor derived from the current window size, so the whole shell grows and
-//! shrinks in proportion instead of leaving a fixed-size layout stranded inside
-//! a large window.
-//!
-//! Two things are deliberately excluded from scaling:
-//!
-//! - **Typography.** Font family stays a preference chain and font size stays
-//!   relative, so the desktop font and the accessibility text-scaling factor
-//!   keep working. Geometry scales; text does not get overridden.
-//! - **Baseline capture fixtures.** Selectors under `.baseline-` back the
-//!   fixed-size screenshot parity gate, which is only meaningful at 1:1.
-//!
-//! Scaling is applied in two places that must agree: [`px`] for Rust-side widget
-//! metrics, and [`scale_css_lengths`] for the stylesheet.
+//! The desktop is laid out in the same 1280 × 720 reference space as the Mac.
+//! The viewport applies a single allocation transform to its child, including text,
+//! icons and pointer coordinates. GTK retains its native font and accessibility settings.
+//! The fixed-size screenshot scenes continue to render at their specified logical size.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod viewport;
+pub mod wallpaper;
+
+use std::cell::{Cell, RefCell};
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
@@ -48,10 +37,9 @@ const RELOAD_EPSILON: f64 = 0.02;
 /// left alone, which keeps pill radii such as `999px` from being rescaled.
 const UNSCALED_LENGTH_FLOOR: f64 = 500.0;
 
-/// Current scale in per-mille, so the value is cheap to compare and store.
-static SCALE_PER_MILLE: AtomicU32 = AtomicU32::new(1_000);
-
 thread_local! {
+    // GTK layout and style providers belong to the thread that owns the display.
+    static ACTIVE_SCALE: Cell<f64> = const { Cell::new(1.0) };
     /// Provider holding the scaled stylesheet for the active display.
     static SCALED_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     /// Scale the provider was last built at.
@@ -107,7 +95,12 @@ pub fn register_scaled_size<W: IsA<gtk::Widget>>(
     SCALED_WIDGETS.with(|widgets| widgets.borrow_mut().push(entry));
 }
 
-/// Re-applies every registered size request at the current scale.
+/// Set a GTK image size in the reference space shared by desktop controls.
+pub fn set_icon_size(image: &gtk::Image, reference: i32) {
+    image.set_pixel_size(px(reference));
+}
+
+/// Apply registered size requests after an explicit change of reference density.
 pub fn reapply_scaled_sizes() {
     SCALED_WIDGETS.with(|widgets| {
         widgets.borrow_mut().retain(ScaledWidget::apply);
@@ -134,7 +127,7 @@ pub fn factor_for(width: i32, height: i32) -> f64 {
 
 /// Current scale factor.
 pub fn current() -> f64 {
-    f64::from(SCALE_PER_MILLE.load(Ordering::Relaxed)) / 1_000.0
+    ACTIVE_SCALE.get()
 }
 
 /// Sets the current scale factor, clamped to the supported range.
@@ -147,8 +140,11 @@ pub fn set_current(scale: f64) -> bool {
         1.0
     };
     let previous = current();
-    SCALE_PER_MILLE.store((clamped * 1_000.0).round() as u32, Ordering::Relaxed);
-    (clamped - previous).abs() >= RELOAD_EPSILON
+    if (clamped - previous).abs() < RELOAD_EPSILON {
+        return false;
+    }
+    ACTIVE_SCALE.set(clamped);
+    true
 }
 
 /// Scales one reference-space length to device-independent pixels.
@@ -327,43 +323,25 @@ pub fn reload_scaled_css(base_css: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Tracks a window's size and keeps the scale factor and stylesheet in step.
-///
-/// A resize that leaves the scale factor within the update threshold does not
-/// rebuild the stylesheet or reapply widget sizes.
+/// Install one responsive viewport for the window. Controls use reference points inside it;
+/// GTK applies the same transform when drawing and when dispatching pointer events.
 pub fn track_window<W: IsA<gtk::Window>>(window: &W, base_css: &'static str) {
-    let apply = {
-        let window = window.clone().upcast::<gtk::Window>();
-        move || {
-            let width = window.width().max(window.default_width());
-            let height = window.height().max(window.default_height());
-            if set_current(factor_for(width, height)) {
-                let _ = reload_scaled_css(base_css);
-                reapply_scaled_sizes();
-            }
-        }
-    };
+    if let Err(reason) = reload_scaled_css(base_css) {
+        tracing::error!(%reason,"Window stylesheet unavailable");
+    }
+    viewport::track(window.as_ref());
+}
 
-    let window_ref = window.clone().upcast::<gtk::Window>();
-    let on_width = apply.clone();
-    window_ref.connect_default_width_notify(move |_| on_width());
-    let on_height = apply.clone();
-    window_ref.connect_default_height_notify(move |_| on_height());
-
-    // The first allocation is what actually establishes the runtime size, so the
-    // initial factor is applied once the window is mapped rather than at build
-    // time when the size is still the requested default.
-    let on_map = apply.clone();
-    window_ref.connect_map(move |_| on_map());
-
-    apply();
+/// Actual scale of the visible window content after GTK allocated its viewport.
+pub fn rendered_scale<W: IsA<gtk::Window>>(window: &W) -> Option<f64> {
+    viewport::scale(window.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SCALE, MIN_SCALE, REFERENCE_HEIGHT, REFERENCE_WIDTH, factor_for, px, scale_css_lengths,
-        set_current,
+        MAX_SCALE, MIN_SCALE, REFERENCE_HEIGHT, REFERENCE_WIDTH, current, factor_for, px,
+        scale_css_lengths, set_current,
     };
 
     #[test]
@@ -389,6 +367,15 @@ mod tests {
         assert!((factor_for(-5, -5) - 1.0).abs() < 1e-9);
     }
 
+    #[test]
+    fn incremental_resizes_accumulate_from_the_last_applied_layout() {
+        set_current(1.0);
+        for width in (1240..1280).rev() {
+            set_current(factor_for(width, 720));
+        }
+        assert!(current() < 0.982 && current() > 0.95);
+        set_current(1.0);
+    }
     #[test]
     fn lengths_scale_and_hairlines_survive() {
         set_current(1.5);

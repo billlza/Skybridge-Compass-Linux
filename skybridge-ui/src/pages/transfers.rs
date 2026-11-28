@@ -13,8 +13,13 @@ use std::collections::VecDeque;
 pub struct TransfersPage {
     /// Root widget
     pub widget: gtk::Box,
+    pub header: gtk::Box,
     /// Native outbound controls installed by the authenticated session controller.
     pub outgoing_controls: gtk::Box,
+    pub choose_shortcut: gtk::Button,
+    pub folder_shortcut: gtk::Button,
+    pub discovery_shortcut: gtk::Button,
+    recent_files: gtk::Box,
     /// Transfer list
     transfer_list: gtk::ListBox,
     /// Stack for empty/list states
@@ -24,8 +29,29 @@ pub struct TransfersPage {
     /// Header status label
     top_status_label: gtk::Label,
     receipt_list: gtk::Box,
+    pub saved_history: gtk::Label,
     receipts: RefCell<VecDeque<IncomingTransferCompleted>>,
     rows: RefCell<Vec<(String, TransferRow)>>,
+}
+
+fn shortcut(icon_name: &str, title: &str) -> gtk::Button {
+    let button = gtk::Button::builder().has_frame(false).build();
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    crate::theme::set_icon_size(&icon, 16);
+    row.append(&icon);
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .hexpand(true)
+        .build();
+    row.append(&label);
+    row.append(&gtk::Image::from_icon_name("go-next-symbolic"));
+    button.set_child(Some(&row));
+    button.update_property(&[gtk::accessible::Property::Label(title)]);
+    button.add_css_class("transfer-shortcut");
+    button
 }
 
 impl TransfersPage {
@@ -101,7 +127,7 @@ impl TransfersPage {
             .vexpand(true)
             .build();
         let empty_icon_widget = gtk::Image::from_icon_name("folder-download-symbolic");
-        empty_icon_widget.set_pixel_size(64);
+        crate::theme::set_icon_size(&empty_icon_widget, 64);
         empty_icon_widget.add_css_class("dim-label");
         let empty_title = gtk::Label::builder()
             .label(utils::text("No Transfers"))
@@ -131,7 +157,7 @@ impl TransfersPage {
 
         stack.set_visible_child_name("empty");
         panel.append(&stack);
-        content.append(&panel);
+
         let receipt_panel = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
@@ -156,19 +182,130 @@ impl TransfersPage {
                 .build(),
         );
         receipt_panel.append(&receipt_list);
-        content.append(&receipt_panel);
-        let root_scrolled = gtk::ScrolledWindow::builder().vexpand(true).build();
+        let saved_history = gtk::Label::builder()
+            .xalign(0.)
+            .selectable(true)
+            .wrap(true)
+            .build();
+        saved_history.set_visible(false);
+        receipt_panel.append(&saved_history);
+        let section = gtk::Stack::builder().vexpand(true).build();
+        section.add_titled(
+            &panel,
+            Some("transfer"),
+            utils::localized_text("传输", "Transfer", "転送"),
+        );
+        section.add_titled(
+            &receipt_panel,
+            Some("history"),
+            utils::localized_text("历史", "History", "履歴"),
+        );
+        section.set_visible_child_name("transfer");
+        section.set_vhomogeneous(false);
+        let tabs = gtk::StackSwitcher::builder()
+            .stack(&section)
+            .halign(gtk::Align::Fill)
+            .build();
+        tabs.add_css_class("transfer-tabs");
+        let rail = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        rail.add_css_class("transfer-side-panel");
+        let heading = |text: &str| {
+            let title = gtk::Label::builder().label(text).xalign(0.).build();
+            title.add_css_class("heading");
+            title
+        };
+        rail.append(&heading(utils::localized_text(
+            "传输状态",
+            "Transfer status",
+            "転送状態",
+        )));
+        let current = gtk::Label::builder().xalign(0.).build();
+        top_status_label
+            .bind_property("label", &current, "label")
+            .sync_create()
+            .build();
+        rail.append(&current);
+        rail.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        rail.append(&heading(utils::localized_text(
+            "快速操作",
+            "Quick actions",
+            "クイック操作",
+        )));
+        let choose_shortcut = shortcut(
+            "document-new-symbolic",
+            utils::localized_text("选择文件", "Choose files", "ファイルを選択"),
+        );
+        let folder_shortcut = shortcut(
+            "folder-open-symbolic",
+            utils::localized_text(
+                "从文件夹选择文件",
+                "Choose from a folder",
+                "フォルダーから選択",
+            ),
+        );
+        let discovery_shortcut = shortcut(
+            "camera-photo-symbolic",
+            utils::localized_text(
+                "扫码或使用连接码",
+                "Scan or use a connection code",
+                "スキャンまたは接続コードを使用",
+            ),
+        );
+        for button in [&choose_shortcut, &folder_shortcut] {
+            button.set_sensitive(false);
+            rail.append(button);
+        }
+        rail.append(&discovery_shortcut);
+        rail.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        rail.append(&heading(utils::localized_text(
+            "最近传输",
+            "Recent transfers",
+            "最近の転送",
+        )));
+        let recent_files = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        rail.append(&recent_files);
+        let side = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .min_content_width(240)
+            .max_content_width(240)
+            .child(&rail)
+            .build();
+        side.add_css_class("file-quick-rail");
+        side.set_hexpand(false);
+        crate::theme::register_scaled_size(&side, Some(240), None);
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.add_css_class("transfer-layout");
+        body.set_vexpand(true);
+        body.append(&side);
+        content.set_margin_start(0);
+        content.set_margin_end(0);
+        content.set_margin_top(0);
+        content.set_margin_bottom(0);
+        content.append(&tabs);
+        content.append(&section);
+        let root_scrolled = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
         root_scrolled.set_child(Some(&content));
-        root.append(&root_scrolled);
+        body.append(&root_scrolled);
+        root.append(&body);
 
         Self {
             widget: root,
+            header: header.header,
             outgoing_controls,
+            choose_shortcut,
+            folder_shortcut,
+            discovery_shortcut,
+            recent_files,
             transfer_list,
             stack,
             summary_label,
             top_status_label,
             receipt_list,
+            saved_history,
             receipts: RefCell::new(VecDeque::new()),
             rows: RefCell::new(Vec::new()),
         }
@@ -236,6 +373,27 @@ impl TransfersPage {
         });
         receipts.push_front(completion.clone());
         receipts.truncate(64);
+        while let Some(child) = self.recent_files.first_child() {
+            self.recent_files.remove(&child);
+        }
+        for receipt in receipts.iter().take(3) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::from_icon_name(if receipt.success {
+                "emblem-ok-symbolic"
+            } else {
+                "dialog-error-symbolic"
+            });
+            icon.add_css_class(if receipt.success { "success" } else { "error" });
+            row.append(&icon);
+            let name = gtk::Label::builder()
+                .label(&receipt.file_name)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .max_width_chars(22)
+                .xalign(0.)
+                .build();
+            row.append(&name);
+            self.recent_files.append(&row);
+        }
         while let Some(child) = self.receipt_list.first_child() {
             self.receipt_list.remove(&child);
         }

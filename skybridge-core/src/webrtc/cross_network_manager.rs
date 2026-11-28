@@ -1589,6 +1589,8 @@ impl WebRtcCrossNetworkManager {
                     })
                     .collect(),
             ),
+            join_receipt_version: (control_path_signing_algorithm == SignatureAlgorithm::MlDsa65)
+                .then_some(1),
             platform: Some("Ubuntu".into()),
             os_version: crate::p2p::local_ubuntu_version_id(),
             ..Default::default()
@@ -1645,8 +1647,7 @@ impl WebRtcCrossNetworkManager {
         let channel_send_lock = Arc::new(Mutex::new(()));
         let closed = Arc::new(AtomicBool::new(false));
         let transport_ready = Arc::new(AtomicBool::new(false));
-        let signaling_synchronized = Arc::new(AtomicBool::new(false));
-        let latest_local_offer = Arc::new(SyncMutex::new(None::<String>));
+        let joined_ice_recipient = Arc::new(SyncMutex::new(None::<String>));
         let (join_ready_tx, join_ready_rx) = tokio::sync::watch::channel(false);
 
         let (initiator_ready_tx, initiator_handshake_task) = if role == WebRtcRole::Offerer {
@@ -1737,7 +1738,6 @@ impl WebRtcCrossNetworkManager {
             let mgr = self.callback.clone();
             let closed = Arc::clone(&closed);
             let transport_ready_for_callback = Arc::clone(&transport_ready);
-            let signaling_synchronized = Arc::clone(&signaling_synchronized);
             let session_for_failure = Arc::downgrade(&session);
             *session.on_ready.lock().await = Some(Box::new(move || {
                 if closed.load(Ordering::SeqCst)
@@ -1760,9 +1760,7 @@ impl WebRtcCrossNetworkManager {
                         &session_for_failure,
                         &format!("WebRTC readiness queue rejected transport event: {error}"),
                     );
-                    return;
                 }
-                signaling_synchronized.store(true, Ordering::SeqCst);
             }));
         }
 
@@ -2014,32 +2012,7 @@ impl WebRtcCrossNetworkManager {
             })
         };
 
-        // WebRTC local SDP/ICE → signaling
-        {
-            let sid = session_id.clone();
-            let from = local_device_id.clone();
-            let sig_tx_offer = sig_tx.clone();
-            let latest_local_offer = Arc::clone(&latest_local_offer);
-            let mgr = self.callback.clone();
-            let closed = Arc::clone(&closed);
-            let session_for_failure = Arc::downgrade(&session);
-            *session.on_local_offer.lock().await = Some(Box::new(move |sdp: String| {
-                let sdp_for_cache = sdp.clone();
-                let env = WebRtcSignalingEnvelope::new(
-                    sid.clone(),
-                    from.clone(),
-                    WebRtcSignalingType::Offer,
-                )
-                .with_payload(WebRtcSignalingPayload::sdp(sdp));
-                if let Err(error) = sig_tx_offer.send(env) {
-                    let failure = format!("signaling local-offer submission failed: {error}");
-                    fail_session_callback(&mgr, &sid, &closed, &session_for_failure, &failure);
-                    return;
-                }
-                emit_status(&mgr, &sid, "Signaling sent: offer");
-                *latest_local_offer.lock() = Some(sdp_for_cache);
-            }));
-        }
+        // The offerer gathers locally. Its first remote-visible offer follows an admitted JOIN.
         {
             let sid = session_id.clone();
             let from = local_device_id.clone();
@@ -2065,12 +2038,18 @@ impl WebRtcCrossNetworkManager {
         {
             let sid = session_id.clone();
             let from = local_device_id.clone();
+            let joined_ice_recipient = Arc::clone(&joined_ice_recipient);
             let sig_tx_ice = sig_tx.clone();
             let mgr = self.callback.clone();
             let closed = Arc::clone(&closed);
             let session_for_failure = Arc::downgrade(&session);
             *session.on_local_ice_candidate.lock().await = Some(Box::new(move |cand| {
-                let env = WebRtcSignalingEnvelope::new(
+                let recipient = joined_ice_recipient.lock().clone();
+                if role == WebRtcRole::Offerer && recipient.is_none() {
+                    // This candidate will be in the agent's local SDP snapshot at JOIN.
+                    return;
+                }
+                let mut env = WebRtcSignalingEnvelope::new(
                     sid.clone(),
                     from.clone(),
                     WebRtcSignalingType::IceCandidate,
@@ -2080,6 +2059,7 @@ impl WebRtcCrossNetworkManager {
                     cand.sdp_mid,
                     cand.sdp_mline_index.map(|v| v as i32),
                 ));
+                env.to = recipient;
                 if let Err(error) = sig_tx_ice.send(env) {
                     let failure = format!("signaling local-ICE submission failed: {error}");
                     fail_session_callback(&mgr, &sid, &closed, &session_for_failure, &failure);
@@ -2170,49 +2150,6 @@ impl WebRtcCrossNetworkManager {
                 }
             })
         };
-        let offer_resend_task = if role == WebRtcRole::Offerer {
-            let sid = session_id.clone();
-            let from = local_device_id.clone();
-            let sig_tx_offer = sig_tx.clone();
-            let latest_local_offer = Arc::clone(&latest_local_offer);
-            let closed = Arc::clone(&closed);
-            let signaling_synchronized = Arc::clone(&signaling_synchronized);
-            let mgr = self.callback.clone();
-            let session_for_failure = Arc::downgrade(&session);
-            Some(tokio::spawn(async move {
-                for _ in 0..40 {
-                    if closed.load(Ordering::SeqCst)
-                        || signaling_synchronized.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    if closed.load(Ordering::SeqCst)
-                        || signaling_synchronized.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    let Some(sdp) = latest_local_offer.lock().clone() else {
-                        continue;
-                    };
-                    let env = WebRtcSignalingEnvelope::new(
-                        sid.clone(),
-                        from.clone(),
-                        WebRtcSignalingType::Offer,
-                    )
-                    .with_payload(WebRtcSignalingPayload::sdp(sdp));
-                    if let Err(error) = sig_tx_offer.send(env) {
-                        let failure = format!("signaling offer-resend submission failed: {error}");
-                        fail_session_callback(&mgr, &sid, &closed, &session_for_failure, &failure);
-                        break;
-                    }
-                    emit_status(&mgr, &sid, "Signaling resent: offer");
-                }
-            }))
-        } else {
-            None
-        };
-
         // Signaling driver task: apply inbound envelopes to session
         let signaling_driver_task: JoinHandle<()> = {
             let session = Arc::clone(&session);
@@ -2222,8 +2159,6 @@ impl WebRtcCrossNetworkManager {
             let mgr = self.callback.clone();
             let resolved_hint = Arc::clone(&resolved_hint);
             let closed = Arc::clone(&closed);
-            let signaling_synchronized = Arc::clone(&signaling_synchronized);
-            let latest_local_offer = Arc::clone(&latest_local_offer);
             let mut remote_signaling_owner = initial_remote_signaling_owner;
             let mut remote_ice_candidates = HashSet::new();
             let mut pending_remote_ice_candidates = Vec::new();
@@ -2372,7 +2307,6 @@ impl WebRtcCrossNetworkManager {
                                 }
                             }
                             accepted_remote_sdp = Some(validated_sdp);
-                            signaling_synchronized.store(true, Ordering::SeqCst);
                         }
                         WebRtcSignalingType::Answer => {
                             emit_status(
@@ -2445,7 +2379,6 @@ impl WebRtcCrossNetworkManager {
                                 }
                             }
                             accepted_remote_sdp = Some(validated_sdp);
-                            signaling_synchronized.store(true, Ordering::SeqCst);
                         }
                         WebRtcSignalingType::IceCandidate => {
                             emit_status(
@@ -2534,6 +2467,84 @@ impl WebRtcCrossNetworkManager {
                                     hint.expected_peer_fingerprint =
                                         Some(bootstrap.fingerprint.clone());
                                 }
+                                let mut reply = local_join_payload.clone();
+                                if bootstrap.receipt_nonce.is_some() {
+                                    match chan
+                                        .lock()
+                                        .await
+                                        .sign_join_receipt(&sid, &env.from, &bootstrap)
+                                        .await
+                                    {
+                                        Ok(signature) => {
+                                            reply.join_receipt_signature = Some(signature)
+                                        }
+                                        Err(error) => {
+                                            fail_session_task(&mgr, &sid, &closed, &session, error)
+                                                .await;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let mut confirmation = WebRtcSignalingEnvelope::new(
+                                    sid.clone(),
+                                    local.clone(),
+                                    WebRtcSignalingType::Join,
+                                )
+                                .with_payload(reply);
+                                confirmation.to = Some(env.from.clone());
+                                if let Err(error) = sig_tx.send(confirmation) {
+                                    fail_session_task(
+                                        &mgr,
+                                        &sid,
+                                        &closed,
+                                        &session,
+                                        &format!("validated JOIN delivery failed: {error}"),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                if role == WebRtcRole::Offerer {
+                                    // Publish the recipient before reading SDP: every candidate is now either
+                                    // embedded by the agent or trickled to this exact, already present peer.
+                                    *joined_ice_recipient.lock() = Some(env.from.clone());
+                                    let offer = match session.offer_for_joined_peer().await {
+                                        Ok(sdp) => sdp,
+                                        Err(error) => {
+                                            fail_session_task(
+                                                &mgr,
+                                                &sid,
+                                                &closed,
+                                                &session,
+                                                &error.to_string(),
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                    };
+                                    let summary = summarize_sdp_candidates(&offer);
+                                    let mut outgoing = WebRtcSignalingEnvelope::new(
+                                        sid.clone(),
+                                        local.clone(),
+                                        WebRtcSignalingType::Offer,
+                                    )
+                                    .with_payload(WebRtcSignalingPayload::sdp(offer));
+                                    outgoing.to = Some(env.from.clone());
+                                    if let Err(error) = sig_tx.send(outgoing) {
+                                        fail_session_task(
+                                            &mgr,
+                                            &sid,
+                                            &closed,
+                                            &session,
+                                            &format!("offer for joined peer failed: {error}"),
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    tracing::info!(candidates = %summary, "Sent gathered offer to admitted peer");
+                                }
+                                if bootstrap.receipt_nonce.is_some() {
+                                    tracing::info!("Sent signed receipt for validated JOIN");
+                                }
                                 accepted_join = Some(bootstrap);
                                 join_ready_tx.send_replace(true);
                             }
@@ -2542,30 +2553,6 @@ impl WebRtcCrossNetworkManager {
                                 &sid,
                                 format!("Signaling received: join from {}", env.from),
                             );
-                            let cached_offer = latest_local_offer.lock().clone();
-                            if role == WebRtcRole::Offerer
-                                && let Some(sdp) = cached_offer
-                            {
-                                let env = WebRtcSignalingEnvelope::new(
-                                    sid.clone(),
-                                    local.clone(),
-                                    WebRtcSignalingType::Offer,
-                                )
-                                .with_payload(WebRtcSignalingPayload::sdp(sdp));
-                                if let Err(error) = sig_tx.send(env) {
-                                    let failure = format!(
-                                        "signaling offer-after-join submission failed: {error}"
-                                    );
-                                    fail_session_task(&mgr, &sid, &closed, &session, &failure)
-                                        .await;
-                                    break;
-                                }
-                                emit_status(
-                                    &mgr,
-                                    &sid,
-                                    "Signaling resent: offer after remote join",
-                                );
-                            }
                         }
                         WebRtcSignalingType::Leave => {
                             emit_terminal_event(
@@ -2575,6 +2562,7 @@ impl WebRtcCrossNetworkManager {
                                     session_id: sid.clone(),
                                 },
                             );
+                            sig_rx.finish_after_peer_leave().await;
                             if let Err(close_error) = session.close().await {
                                 error!(%close_error, "failed to close WebRTC session after remote leave");
                             }
@@ -2716,9 +2704,6 @@ impl WebRtcCrossNetworkManager {
             rekey_watchdog_task,
             join_heartbeat_task,
         ];
-        if let Some(task) = offer_resend_task {
-            tasks.push(task);
-        }
         if let Some(task) = initiator_handshake_task {
             tasks.push(task);
         }
@@ -2860,6 +2845,43 @@ impl WebRtcCrossNetworkHandle {
             .map_err(anyhow::Error::new)
     }
 
+    /// Snapshot the authenticated peer and transcript from the same channel epoch.
+    pub async fn current_pairing_owner(&self) -> Option<(PeerIdentity, Vec<u8>)> {
+        let channel = self.channel.lock().await;
+        Some((
+            channel.peer_identity()?.clone(),
+            channel.session_keys()?.transcript_hash().to_vec(),
+        ))
+    }
+
+    /// Authorize completion only in the key epoch that approved the metadata.
+    /// A claimed Merkle proof is checked against the actual receive-direction key.
+    pub async fn verify_file_completion(
+        &self,
+        owner_transcript: &[u8],
+        transfer_id: &str,
+        file_sha256: &[u8; 32],
+        proof: Option<&super::FileMerkleProof>,
+        received_root: Option<[u8; 32]>,
+    ) -> Result<(), &'static str> {
+        let channel = self.channel.lock().await;
+        let keys = channel
+            .session_keys()
+            .ok_or("File session is no longer established")?;
+        if self.is_closed() || keys.transcript_hash() != owner_transcript {
+            return Err("File session changed before completion");
+        }
+        if let Some(proof) = proof {
+            proof.verify(
+                keys.app_secure_receive_key(),
+                transfer_id,
+                received_root,
+                file_sha256,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Return the suite of the currently committed key epoch.
     pub async fn negotiated_suite(&self) -> Option<CryptoSuiteId> {
         self.channel
@@ -2969,18 +2991,56 @@ impl WebRtcCrossNetworkHandle {
 
     /// Close signaling and transport tasks and await bounded teardown.
     pub async fn close(&self) -> anyhow::Result<()> {
-        self.closed.store(true, Ordering::SeqCst);
+        self.close_inner(false).await
+    }
+
+    /// Explicit local retirement, directed only to the peer of the committed channel.
+    pub async fn leave(&self) -> anyhow::Result<()> {
+        self.close_inner(true).await
+    }
+
+    async fn close_inner(&self, notify_peer: bool) -> anyhow::Result<()> {
         self.teardown
             .run(|| {
+                let was_open = !self.closed.swap(true, Ordering::SeqCst);
+                let channel = Arc::clone(&self.channel);
+                let local = self.local_device_id.clone();
                 let tasks = std::mem::take(&mut *self.tasks.lock());
                 let signaling_task = self.signaling_task.lock().take();
                 let session = Arc::clone(&self.session);
                 async move {
                     let mut errors = Vec::new();
-                    if let Some(signaling_task) = signaling_task
-                        && let Err(error) = signaling_task.close().await
-                    {
-                        errors.push(format!("WebRTC signaling task failed: {error}"));
+                    let peer = if notify_peer && was_open {
+                        let channel = channel.lock().await;
+                        channel
+                            .session_keys()
+                            .and_then(|_| channel.peer_identity().map(|p| p.device_id.clone()))
+                    } else {
+                        None
+                    };
+                    debug!(
+                        target: "skybridge_departure",
+                        notify_peer, was_open, authenticated_peer = peer.is_some(),
+                        has_signaling = signaling_task.is_some(), "WebRTC handle retiring"
+                    );
+                    if let Some(signaling_task) = signaling_task {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        let closed = match peer {
+                            Some(peer) => {
+                                signaling_task
+                                    .close_with_leave(
+                                        local,
+                                        peer,
+                                        session.control_end_observer().await,
+                                        deadline,
+                                    )
+                                    .await
+                            }
+                            None => signaling_task.close().await,
+                        };
+                        if let Err(error) = closed {
+                            errors.push(format!("WebRTC signaling task failed: {error}"));
+                        }
                     }
                     for task in &tasks {
                         task.abort();

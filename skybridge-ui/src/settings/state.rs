@@ -46,6 +46,9 @@ pub struct AppSettings {
     /// Appearance and shell presentation settings.
     #[serde(default)]
     pub appearance: AppearanceSettings,
+    /// Host monitor presentation and alert policy.
+    #[serde(default)]
+    pub monitoring: super::MonitorSettings,
     /// Device settings
     pub device: DeviceSettings,
     /// Transfer settings
@@ -92,14 +95,130 @@ impl AppearanceMode {
     }
 }
 
-/// Shell appearance settings.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Backgrounds exposed by the desktop palette.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperTheme {
+    #[default]
+    StarryNight,
+    DeepSpace,
+    Aurora,
+    Classic,
+    Custom,
+}
+impl WallpaperTheme {
+    pub const ALL: [Self; 5] = [
+        Self::StarryNight,
+        Self::DeepSpace,
+        Self::Aurora,
+        Self::Classic,
+        Self::Custom,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::StarryNight => "starry-night",
+            Self::DeepSpace => "deep-space",
+            Self::Aurora => "aurora",
+            Self::Classic => "classic",
+            Self::Custom => "custom",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        use crate::utils::localized_text as tr;
+        match self {
+            Self::StarryNight => tr("星空夜晚", "Starry night", "星空の夜"),
+            Self::DeepSpace => tr("深空探索", "Deep space", "深宇宙"),
+            Self::Aurora => tr("极光幻境", "Aurora", "オーロラ"),
+            Self::Classic => tr("经典模式", "Classic", "クラシック"),
+            Self::Custom => tr("自定义背景", "Custom background", "カスタム背景"),
+        }
+    }
+}
+/// UI language selected by the user. System follows the desktop language order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceLanguage {
+    #[default]
+    System,
+    Chinese,
+    English,
+    Japanese,
+}
+
+/// Missing fields in existing preferences use the same defaults as the Mac.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceSettings {
-    #[serde(default)]
+    pub language: InterfaceLanguage,
+    pub system_notifications: bool,
+    pub show_device_details: bool,
+    pub show_connection_stats: bool,
+    pub compact_mode: bool,
+    pub accent: Option<[u8; 3]>,
+    pub top_bar_location: bool,
+    pub top_bar_speed: bool,
+    pub top_bar_latency: bool,
+    pub hide_offline_devices: bool,
+    pub show_device_icons: bool,
+    pub connectable_devices_only: bool,
+    pub show_bluetooth_rssi: bool,
+    pub sort_bluetooth_by_signal: bool,
+    pub minimum_bluetooth_rssi: Option<i16>,
+    pub bluetooth_weight_percent: u8,
+    pub realtime_weather: bool,
     pub mode: AppearanceMode,
+    pub wallpaper: WallpaperTheme,
+    pub animations: bool,
+    pub glass: bool,
+    pub background_image: Option<PathBuf>,
+}
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            realtime_weather: false,
+            language: InterfaceLanguage::System,
+            system_notifications: true,
+            show_device_details: true,
+            show_connection_stats: true,
+            compact_mode: false,
+            accent: None,
+            top_bar_location: true,
+            top_bar_speed: true,
+            top_bar_latency: true,
+            hide_offline_devices: false,
+            show_device_icons: true,
+            connectable_devices_only: false,
+            show_bluetooth_rssi: true,
+            sort_bluetooth_by_signal: false,
+            minimum_bluetooth_rssi: None,
+            bluetooth_weight_percent: 100,
+            mode: AppearanceMode::System,
+            wallpaper: WallpaperTheme::StarryNight,
+            animations: true,
+            glass: true,
+            background_image: None,
+        }
+    }
 }
 
 impl AppSettings {
+    /// Local media preference is an upper bound even when a peer requests hardware encoding.
+    pub fn local_media_encoder(&self) -> HardwareEncoder {
+        if self.developer.media_hardware_acceleration {
+            self.remote_desktop.hardware_encoder
+        } else {
+            HardwareEncoder::Software
+        }
+    }
+
+    pub fn allows_webrtc_files(&self) -> bool {
+        self.remote_desktop.enable_file_transfer
+            && self
+                .device
+                .capabilities
+                .contains(&DeviceCapability::FileTransfer)
+    }
+
     fn settings_override_path() -> Result<Option<PathBuf>, std::io::Error> {
         Self::settings_override_path_from(std::env::var("SKYBRIDGE_SETTINGS_PATH"))
     }
@@ -532,6 +651,23 @@ impl AppSettings {
 
     /// Validate every persisted value that controls allocation, concurrency, or media rate.
     pub fn validate(&self) -> Result<(), std::io::Error> {
+        if self
+            .appearance
+            .minimum_bluetooth_rssi
+            .is_some_and(|v| !(-100..=-30).contains(&v))
+        {
+            return Err(invalid_settings_data(
+                "minimum Bluetooth signal strength must be -100 to -30 dBm",
+            ));
+        }
+        if !(1..=100).contains(&self.appearance.bluetooth_weight_percent)
+            || !(1..=4).contains(&self.network.webrtc_session_limit)
+        {
+            return Err(invalid_settings_data(
+                "invalid Bluetooth smoothing or WebRTC concurrency setting",
+            ));
+        }
+        self.monitoring.validate()?;
         self.transfer.validate()?;
         self.remote_desktop.validate()?;
         self.security.validate()?;
@@ -608,8 +744,14 @@ pub struct TransferSettings {
     pub auto_accept_trusted: bool,
     /// Ask before overwriting files
     pub confirm_overwrite: bool,
+    /// Aggregate outgoing file payload rate in MiB/s; zero is unlimited.
+    pub rate_limit_mib_per_sec: u32,
     /// Show notification on complete
     pub notify_on_complete: bool,
+    pub keep_history: bool,
+    pub keep_awake: bool,
+    pub scan_files: bool,
+    pub scan_level: skybridge_core::transfer::FileScanLevel,
 }
 
 impl Default for TransferSettings {
@@ -633,7 +775,12 @@ impl Default for TransferSettings {
             verify_chunks: true,
             auto_accept_trusted: false,
             confirm_overwrite: true,
+            rate_limit_mib_per_sec: 0,
             notify_on_complete: true,
+            keep_history: false,
+            keep_awake: false,
+            scan_files: false,
+            scan_level: Default::default(),
         }
     }
 }
@@ -653,6 +800,16 @@ struct TransferSettingsWire {
     verify_chunks: bool,
     auto_accept_trusted: bool,
     confirm_overwrite: bool,
+    #[serde(default)]
+    rate_limit_mib_per_sec: u32,
+    #[serde(default)]
+    keep_history: bool,
+    #[serde(default)]
+    keep_awake: bool,
+    #[serde(default)]
+    scan_files: bool,
+    #[serde(default)]
+    scan_level: skybridge_core::transfer::FileScanLevel,
     notify_on_complete: bool,
 }
 
@@ -704,18 +861,44 @@ impl<'de> Deserialize<'de> for TransferSettings {
             verify_chunks: wire.verify_chunks,
             auto_accept_trusted: wire.auto_accept_trusted,
             confirm_overwrite: wire.confirm_overwrite,
+            rate_limit_mib_per_sec: wire.rate_limit_mib_per_sec,
             notify_on_complete: wire.notify_on_complete,
+            keep_history: wire.keep_history,
+            keep_awake: wire.keep_awake,
+            scan_files: wire.scan_files,
+            scan_level: wire.scan_level,
         })
     }
 }
 
 impl TransferSettings {
+    pub fn local_policy(&self) -> skybridge_core::transfer::LocalFilePolicy {
+        skybridge_core::transfer::LocalFilePolicy {
+            keep_awake: self.keep_awake,
+            scan: self.scan_files.then_some(self.scan_level),
+        }
+    }
+
+    pub fn set_chunk_size_kib(&mut self, size: u32) -> Result<(), String> {
+        let size = size as usize;
+        if !(64..=CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES / 1024).contains(&size) {
+            return Err("Transfer chunk size outside the supported 64–512 KiB range".into());
+        }
+        self.chunk_size_kib = size;
+        Ok(())
+    }
+
     /// Validated cross-platform wire chunk size in bytes.
     pub const fn chunk_size_bytes(&self) -> usize {
         self.chunk_size_kib * 1024
     }
 
     fn validate(&self) -> Result<(), std::io::Error> {
+        if self.rate_limit_mib_per_sec > 500 {
+            return Err(invalid_settings_data(
+                "transfer rate limit exceeds 500 MiB/s",
+            ));
+        }
         let chunk_size_bytes = self.chunk_size_kib.checked_mul(1024).ok_or_else(|| {
             invalid_settings_data("transfer.chunk_size_kib overflows a byte count")
         })?;
@@ -757,9 +940,55 @@ fn default_audio_mode() -> AudioMode {
     AudioMode::LowLatency
 }
 
+/// Limit the video dimensions without cropping the monitor or remapping the pointer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoResolution {
+    #[default]
+    Native,
+    FullHd,
+    Qhd,
+    UltraHd,
+    FiveK,
+}
+
+impl VideoResolution {
+    pub fn size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Native => None,
+            Self::FullHd => Some((1920, 1080)),
+            Self::Qhd => Some((2560, 1440)),
+            Self::UltraHd => Some((3840, 2160)),
+            Self::FiveK => Some((5120, 2880)),
+        }
+    }
+}
+
 /// Remote desktop settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDesktopSettings {
+    /// None preserves the existing encoder target and omits the optional viewer request.
+    #[serde(default)]
+    pub display_compression_percent: Option<u8>,
+    #[serde(default)]
+    pub bandwidth_limit_mbps: u32,
+    #[serde(default)]
+    pub adaptive_bitrate: bool,
+    #[serde(default)]
+    pub adaptive_bandwidth: bool,
+    #[serde(default = "default_trackpad_gestures")]
+    pub trackpad_gestures: bool,
+    #[serde(default = "default_mouse_sensitivity")]
+    pub mouse_sensitivity_tenths: u8,
+    #[serde(default)]
+    pub resolution: VideoResolution,
+    #[serde(default)]
+    pub fullscreen_preview: bool,
+    #[serde(default)]
+    pub prefer_apple_encoder: bool,
+    /// Additional local permission for files on authenticated WebRTC sessions.
+    #[serde(default = "remote_files_enabled_by_default")]
+    pub enable_file_transfer: bool,
     /// Video codec
     pub codec: VideoCodec,
     /// Hardware encoder preference
@@ -799,9 +1028,30 @@ pub struct RemoteDesktopSettings {
     pub require_confirmation: bool,
 }
 
+fn remote_files_enabled_by_default() -> bool {
+    true
+}
+
+fn default_trackpad_gestures() -> bool {
+    true
+}
+fn default_mouse_sensitivity() -> u8 {
+    10
+}
+
 impl Default for RemoteDesktopSettings {
     fn default() -> Self {
         Self {
+            display_compression_percent: None,
+            bandwidth_limit_mbps: 0,
+            adaptive_bitrate: false,
+            adaptive_bandwidth: false,
+            trackpad_gestures: default_trackpad_gestures(),
+            enable_file_transfer: remote_files_enabled_by_default(),
+            mouse_sensitivity_tenths: default_mouse_sensitivity(),
+            resolution: VideoResolution::Native,
+            fullscreen_preview: false,
+            prefer_apple_encoder: false,
             codec: VideoCodec::H264,
             hardware_encoder: HardwareEncoder::Auto,
             preset: EncoderPreset::Fast,
@@ -822,7 +1072,60 @@ impl Default for RemoteDesktopSettings {
 }
 
 impl RemoteDesktopSettings {
+    /// Apply a complete user-selected profile in one settings update. Session grants are independent.
+    pub fn apply_video_profile(&mut self, profile: &str) -> Result<(), &'static str> {
+        use VideoResolution::{FiveK, FullHd, UltraHd};
+        let (resolution, framerate, preset, quality, adaptive) = match profile {
+            "balanced" => (FullHd, 30, EncoderPreset::Fast, 23, true),
+            "performance" => (FiveK, 120, EncoderPreset::VeryFast, 30, true),
+            "quality" => (UltraHd, 60, EncoderPreset::Slow, 18, false),
+            "latency" => (FullHd, 60, EncoderPreset::LowLatency, 30, true),
+            _ => return Err("unknown video profile"),
+        };
+        self.resolution = resolution;
+        self.framerate = framerate;
+        self.preset = preset;
+        self.quality = quality;
+        self.adaptive_bitrate = adaptive;
+        if self.hardware_encoder == HardwareEncoder::Software {
+            self.hardware_encoder = HardwareEncoder::Auto;
+        }
+        self.prefer_apple_encoder = true;
+        Ok(())
+    }
+
+    /// The Apple viewer sends a percentage. A Linux host applies the same bounded rate scale
+    /// as ScreenCaptureKitStreamer, followed by its own bandwidth ceiling.
+    pub fn video_bitrate_bps(
+        &self,
+        requested_compression: Option<i32>,
+    ) -> Result<u32, &'static str> {
+        let level = requested_compression
+            .or(self.display_compression_percent.map(i32::from))
+            .unwrap_or(50);
+        if !(0..=100).contains(&level) {
+            return Err("invalid requested display compression");
+        }
+        let scale = (1350 - 7 * level).clamp(650, 1250) as u64;
+        let scaled = u64::from(self.bitrate_mbps) * 1000 * scale;
+        let limit = if self.bandwidth_limit_mbps == 0 {
+            MAX_REMOTE_BITRATE_MBPS
+        } else {
+            self.bandwidth_limit_mbps.min(MAX_REMOTE_BITRATE_MBPS)
+        };
+        u32::try_from(scaled.min(u64::from(limit) * 1_000_000))
+            .map_err(|_| "video bitrate exceeds encoder range")
+    }
+
     fn validate(&self) -> Result<(), std::io::Error> {
+        if self.display_compression_percent.is_some_and(|n| n > 100)
+            || self.bandwidth_limit_mbps > 1000
+            || !(1..=30).contains(&self.mouse_sensitivity_tenths)
+        {
+            return Err(invalid_settings_data(
+                "invalid remote display compression, bandwidth limit or pointer sensitivity",
+            ));
+        }
         let bitrate = self
             .bitrate_mbps
             .checked_mul(1_000_000)
@@ -856,9 +1159,30 @@ fn invalid_settings_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
+/// Optional additional WebRTC restriction. The manager intersects the selected suite with
+/// the current signed identity, admitted runtime, local policy and the peer offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebRtcPqcSuite {
+    MlKem768,
+    XWing,
+    QPeriaptAbi2,
+}
+impl WebRtcPqcSuite {
+    pub fn suite_id(self) -> CryptoSuiteId {
+        match self {
+            Self::MlKem768 => CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
+            Self::XWing => CryptoSuiteId::XWingAes256GcmMlDsa65,
+            Self::QPeriaptAbi2 => CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65,
+        }
+    }
+}
+
 /// Security settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecuritySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webrtc_suite: Option<WebRtcPqcSuite>,
     /// Enable post-quantum cryptography
     pub enable_pqc: bool,
     /// Prefer hybrid PQC (X-Wing)
@@ -877,6 +1201,7 @@ pub struct SecuritySettings {
 impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
+            webrtc_suite: None,
             enable_pqc: true,
             prefer_hybrid: true,
             prefer_qperiapt_beta: false,
@@ -888,7 +1213,19 @@ impl Default for SecuritySettings {
 }
 
 impl SecuritySettings {
+    pub fn exact_webrtc_suites(&self) -> Option<Vec<CryptoSuiteId>> {
+        self.webrtc_suite.map(|choice| vec![choice.suite_id()])
+    }
+
     fn validate(&self) -> Result<(), std::io::Error> {
+        if let Some(selected) = self.webrtc_suite
+            && (!self.enable_pqc
+                || (selected == WebRtcPqcSuite::QPeriaptAbi2) != self.prefer_qperiapt_beta)
+        {
+            return Err(invalid_settings_data(
+                "WebRTC suite selection conflicts with the configured PQC admission policy",
+            ));
+        }
         if self.prefer_qperiapt_beta && !self.enable_pqc {
             return Err(invalid_settings_data(
                 "security.prefer_qperiapt_beta requires security.enable_pqc",
@@ -906,6 +1243,32 @@ impl SecuritySettings {
 /// Network settings
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkSettings {
+    /// Start the device browser automatically. Advertising our real listener is independent.
+    #[serde(default = "scan_at_start_default")]
+    pub scan_at_start: bool,
+    #[serde(default = "scan_at_start_default")]
+    pub scan_when_hidden: bool,
+    #[serde(default)]
+    pub dial_retries: u8,
+    #[serde(default = "default_webrtc_session_limit")]
+    pub webrtc_session_limit: u8,
+    #[serde(default)]
+    pub show_hidden_wifi: bool,
+    #[serde(default)]
+    pub prefer_fast_wifi: bool,
+    #[serde(default = "wifi_scan_deadline")]
+    pub wifi_scan_timeout_secs: u32,
+    #[serde(default)]
+    pub custom_services: Vec<String>,
+    #[serde(default)]
+    pub discover_apple_tv: bool,
+    #[serde(default = "scan_at_start_default")]
+    pub show_homepod: bool,
+    #[serde(default = "scan_at_start_default")]
+    pub show_third_party_airplay: bool,
+    /// Zero keeps continuous browsing. Positive values schedule bounded scan windows.
+    #[serde(default)]
+    pub scan_interval_secs: u32,
     /// QUIC port for P2P connections
     pub quic_port: u16,
     /// Enable mDNS discovery
@@ -965,6 +1328,18 @@ pub struct NetworkSettings {
     /// TURN password (optional)
     #[serde(default)]
     pub webrtc_turn_password: String,
+}
+
+fn default_webrtc_session_limit() -> u8 {
+    4
+}
+
+fn wifi_scan_deadline() -> u32 {
+    10
+}
+
+fn scan_at_start_default() -> bool {
+    true
 }
 
 impl std::fmt::Debug for NetworkSettings {
@@ -1038,6 +1413,18 @@ impl Default for NetworkSettings {
         Self {
             quic_port: 51820,
             enable_mdns: true,
+            scan_at_start: true,
+            scan_when_hidden: true,
+            dial_retries: 0,
+            webrtc_session_limit: default_webrtc_session_limit(),
+            show_hidden_wifi: false,
+            prefer_fast_wifi: false,
+            wifi_scan_timeout_secs: wifi_scan_deadline(),
+            custom_services: Vec::new(),
+            discover_apple_tv: false,
+            show_homepod: true,
+            show_third_party_airplay: true,
+            scan_interval_secs: 0,
             enable_bluetooth: false,
             enable_wifi_direct: false,
             prefer_ipv6: false,
@@ -1065,6 +1452,27 @@ impl Default for NetworkSettings {
 
 impl NetworkSettings {
     fn validate(&self) -> Result<(), std::io::Error> {
+        let mut unique = std::collections::BTreeSet::new();
+        if self.custom_services.len() > 12
+            || self.custom_services.iter().any(|item| {
+                skybridge_core::discovery::service_type(item)
+                    .map_or(true, |kind| !unique.insert(kind))
+            })
+        {
+            return Err(invalid_settings_data(
+                "invalid or duplicate custom DNS-SD service type",
+            ));
+        }
+        if self.dial_retries > 3
+            || !(1..=120).contains(&self.wifi_scan_timeout_secs)
+            || ![0, 15, 30, 60, 120, 300].contains(&self.scan_interval_secs)
+            || !(1..=120).contains(&self.discovery_timeout_secs)
+            || !(1..=120).contains(&self.connection_timeout_secs)
+        {
+            return Err(invalid_settings_data(
+                "invalid discovery interval or connection timeout",
+            ));
+        }
         if self.quic_port == 0 {
             return Err(invalid_settings_data(
                 "network.quic_port must be between 1 and 65535",
@@ -1156,9 +1564,29 @@ pub enum ClipboardPolicy {
     Disabled,
 }
 
+/// The on-screen performance display follows the logical corners of the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HudCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 /// Developer settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeveloperSettings {
+    /// Machine-local permission to select a hardware capture or encode path.
+    pub media_hardware_acceleration: bool,
+    pub save_network_stages: bool,
+    pub live_metrics: bool,
+    pub show_hud: bool,
+    pub hud_fps: bool,
+    pub hud_memory: bool,
+    pub hud_corner: HudCorner,
     /// Log verbosity level
     #[serde(default)]
     pub log_level: LogLevel,
@@ -1167,13 +1595,20 @@ pub struct DeveloperSettings {
 impl Default for DeveloperSettings {
     fn default() -> Self {
         Self {
+            media_hardware_acceleration: true,
+            live_metrics: false,
+            save_network_stages: false,
+            show_hud: false,
+            hud_fps: true,
+            hud_memory: true,
+            hud_corner: HudCorner::default(),
             log_level: LogLevel::Debug,
         }
     }
 }
 
 /// Log level preference
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LogLevel {
     /// Error only
     Error,
@@ -1222,6 +1657,203 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_webrtc_suite_selection_is_an_additional_single_suite_restriction() {
+        use super::WebRtcPqcSuite::*;
+        use skybridge_core::crypto::suite::CryptoSuiteId;
+        let mut policy = SecuritySettings::default();
+        assert!(policy.exact_webrtc_suites().is_none());
+        for choice in [MlKem768, XWing] {
+            policy.webrtc_suite = Some(choice);
+            policy.validate().unwrap();
+            assert_eq!(policy.exact_webrtc_suites(), Some(vec![choice.suite_id()]));
+        }
+        policy.enable_pqc = false;
+        assert!(policy.validate().is_err());
+        policy.enable_pqc = true;
+        policy.webrtc_suite = Some(QPeriaptAbi2);
+        assert!(policy.validate().is_err());
+        policy.prefer_qperiapt_beta = true;
+        policy.allow_classic_only = false;
+        policy.validate().unwrap();
+        assert_eq!(
+            policy.exact_webrtc_suites(),
+            Some(vec![CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65])
+        );
+        policy.webrtc_suite = Some(MlKem768);
+        assert!(policy.validate().is_err());
+        assert!(serde_json::from_str::<super::WebRtcPqcSuite>(r#""classic""#).is_err());
+    }
+    #[test]
+    fn composite_video_profiles_change_stream_quality_without_granting_screen_or_input_access() {
+        let mut prefs = RemoteDesktopSettings::default();
+        for (id, size, fps, adaptive) in [
+            ("balanced", Some((1920, 1080)), 30, true),
+            ("quality", Some((3840, 2160)), 60, false),
+            ("performance", Some((5120, 2880)), 120, true),
+            ("latency", Some((1920, 1080)), 60, true),
+        ] {
+            prefs.apply_video_profile(id).unwrap();
+            assert_eq!(
+                (
+                    prefs.resolution.size(),
+                    prefs.framerate,
+                    prefs.adaptive_bitrate
+                ),
+                (size, fps, adaptive)
+            );
+            assert!(
+                !prefs.allow_screen_sharing
+                    && !prefs.allow_control
+                    && !prefs.audio_redirection
+                    && prefs.require_confirmation
+            );
+        }
+        let old = serde_json::to_value(&prefs).unwrap();
+        assert!(prefs.apply_video_profile("unknown").is_err());
+        assert_eq!(old, serde_json::to_value(prefs).unwrap());
+    }
+    #[test]
+    fn remote_compression_matches_apple_rate_scale_and_never_exceeds_the_local_cap() {
+        let mut prefs = RemoteDesktopSettings::default();
+        assert_eq!(prefs.video_bitrate_bps(None), Ok(8_000_000));
+        assert_eq!(prefs.video_bitrate_bps(Some(100)), Ok(5_200_000));
+        assert_eq!(prefs.video_bitrate_bps(Some(0)), Ok(10_000_000));
+        assert!(prefs.video_bitrate_bps(Some(101)).is_err());
+        prefs.bandwidth_limit_mbps = 2;
+        assert_eq!(prefs.video_bitrate_bps(Some(1)), Ok(2_000_000));
+        prefs.mouse_sensitivity_tenths = 0;
+        assert!(prefs.validate().is_err());
+    }
+    #[test]
+    fn local_acceleration_limits_host_even_after_selecting_a_video_profile() {
+        use skybridge_core::remote::HardwareEncoder;
+        let mut settings = AppSettings::default();
+        let mut legacy = serde_json::to_value(&settings).unwrap();
+        legacy["developer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("media_hardware_acceleration");
+        let restored: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert!(restored.developer.media_hardware_acceleration);
+        settings.remote_desktop.hardware_encoder = HardwareEncoder::Vaapi;
+        crate::SettingsChange::MediaHardwareAcceleration(false)
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(settings.local_media_encoder(), HardwareEncoder::Software);
+        settings
+            .remote_desktop
+            .apply_video_profile("balanced")
+            .unwrap();
+        assert_eq!(settings.local_media_encoder(), HardwareEncoder::Software);
+        crate::SettingsChange::MediaHardwareAcceleration(true)
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(settings.local_media_encoder(), HardwareEncoder::Vaapi);
+        settings.remote_desktop.hardware_encoder = HardwareEncoder::Software;
+        assert_eq!(settings.local_media_encoder(), HardwareEncoder::Software);
+    }
+
+    #[test]
+    fn legacy_remote_files_keep_the_global_capability_and_local_permission_independent() {
+        let current = AppSettings::default();
+        let mut document = serde_json::to_value(&current).unwrap();
+        document["remote_desktop"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enable_file_transfer");
+        let mut settings: AppSettings = serde_json::from_value(document).unwrap();
+        assert!(settings.allows_webrtc_files());
+        settings.remote_desktop.enable_file_transfer = false;
+        assert!(!settings.allows_webrtc_files());
+        crate::SettingsChange::ResetRemotePreferences
+            .apply(&mut settings)
+            .unwrap();
+        assert!(
+            !settings.allows_webrtc_files(),
+            "a video reset must preserve the local file restriction"
+        );
+        crate::settings::PortablePreferences::capture(&current)
+            .apply(&mut settings)
+            .unwrap();
+        assert!(
+            !settings.allows_webrtc_files(),
+            "portable preferences must preserve the local file restriction"
+        );
+
+        assert!(
+            settings
+                .device
+                .capabilities
+                .contains(&skybridge_core::discovery::DeviceCapability::FileTransfer)
+        );
+        settings
+            .device
+            .capabilities
+            .retain(|cap| *cap != skybridge_core::discovery::DeviceCapability::FileTransfer);
+        settings.remote_desktop.enable_file_transfer = true;
+        assert!(!settings.allows_webrtc_files());
+    }
+
+    #[test]
+    fn general_preferences_round_trip_without_changing_security_or_device_identity() {
+        let legacy: super::AppearanceSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.show_device_details && legacy.system_notifications);
+        assert!(legacy.show_connection_stats);
+        assert_eq!(legacy.language, super::InterfaceLanguage::System);
+        let mut settings = super::AppSettings {
+            appearance: legacy,
+            ..Default::default()
+        };
+        let secure = serde_json::to_value(&settings.security).unwrap();
+        let device = serde_json::to_value(&settings.device).unwrap();
+        for change in [
+            crate::SettingsChange::Language(super::InterfaceLanguage::English),
+            crate::SettingsChange::Notifications(false),
+            crate::SettingsChange::ShowDeviceDetails(false),
+            crate::SettingsChange::ShowConnectionStats(false),
+        ] {
+            change.apply(&mut settings).unwrap();
+        }
+        let parsed: super::AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            parsed.appearance.language,
+            super::InterfaceLanguage::English
+        );
+        assert!(!parsed.appearance.show_device_details && !parsed.appearance.system_notifications);
+        assert!(!parsed.appearance.show_connection_stats);
+        assert_eq!(serde_json::to_value(parsed.security).unwrap(), secure);
+        assert_eq!(serde_json::to_value(parsed.device).unwrap(), device);
+    }
+
+    #[test]
+    fn existing_appearance_keeps_weather_opt_in_and_round_trips_explicit_effects() {
+        let old: super::AppearanceSettings = serde_json::from_str(r#"{"mode":"dark"}"#).unwrap();
+        assert_eq!(old.mode, super::AppearanceMode::Dark);
+        assert_eq!(old.wallpaper, super::WallpaperTheme::StarryNight);
+        assert!(old.glass && old.animations);
+        assert!(!old.realtime_weather);
+        let mut current = AppSettings {
+            appearance: old,
+            ..AppSettings::default()
+        };
+        for change in [
+            crate::SettingsChange::Wallpaper(super::WallpaperTheme::Aurora),
+            crate::SettingsChange::RealtimeWeather(true),
+            crate::SettingsChange::Animations(false),
+            crate::SettingsChange::Glass(false),
+        ] {
+            change.apply(&mut current).unwrap();
+        }
+        let restored: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(restored.appearance, current.appearance);
+        assert_eq!(restored.appearance.wallpaper, super::WallpaperTheme::Aurora);
+        assert!(restored.appearance.realtime_weather);
+        assert!(!restored.appearance.animations && !restored.appearance.glass);
     }
 
     fn settings_value() -> serde_json::Value {

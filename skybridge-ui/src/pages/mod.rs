@@ -3,11 +3,20 @@
 pub mod account_devices;
 mod dashboard;
 mod devices;
+mod discovery_camera;
+mod discovery_icons;
+mod discovery_qr;
 mod login;
 mod monitor;
+mod monitor_history;
 mod remote;
 mod settings;
+mod settings_bluetooth;
+mod settings_catalog;
 mod settings_editor;
+mod settings_permissions;
+mod settings_symbols;
+mod settings_wifi;
 mod transfers;
 mod usb;
 
@@ -25,6 +34,6 @@ pub use settings::{
 pub use settings_editor::SettingsChange;
 pub use transfers::TransfersPage;
 pub use usb::{
-    UsbContentModel, UsbContentParts, UsbDeviceSummary, UsbPage, build_usb_content_with_variant,
-    default_usb_fixture_rows,
+    UsbContentModel, UsbContentParts, UsbDeviceSummary, UsbFunctionClasses, UsbPage,
+    build_usb_content_with_variant, default_usb_fixture_rows,
 };

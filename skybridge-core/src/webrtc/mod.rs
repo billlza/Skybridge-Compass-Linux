@@ -5,9 +5,11 @@
 
 mod app_secure_envelope;
 mod application_payload;
+#[cfg(feature = "webrtc")]
+mod file_merkle;
 mod file_transfer_wire;
 #[cfg(feature = "webrtc")]
-mod join_bootstrap;
+pub(crate) mod join_bootstrap;
 mod remote_wire;
 #[cfg(feature = "webrtc")]
 mod screen_channel;
@@ -44,6 +46,8 @@ pub use app_secure_envelope::{
 pub use application_payload::{
     ApplicationPayloadError, DecodedApplicationPayload, decode_application_payload,
 };
+#[cfg(feature = "webrtc")]
+pub use file_merkle::{FileChunkMerkleTree, FileMerkleProof};
 pub use file_transfer_wire::{
     CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, FileResponseExpectation,
 };
@@ -59,8 +63,9 @@ pub use signaling::{
 pub(crate) use signaling::{WebRtcSignalingEnvelope, WebRtcSignalingPayload, WebRtcSignalingType};
 #[cfg(feature = "webrtc")]
 pub use signaling_rest::{
-    CurrentPathRemoteAuthority, LookupLease, ProtocolIdentityBinding, RegisterCodeLease,
-    SignalingControlClient, SignalingControlError, TurnCredentialResponse,
+    CurrentPathRemoteAuthority, HostedInvitation, HostedSession, LookupLease,
+    ProtocolIdentityBinding, QrInvitation, RegisterCodeLease, SignalingControlClient,
+    SignalingControlError, TurnCredentialResponse,
 };
 pub use stream_config_wire::{
     AudioDecision, FRAME_PRESENTATION_ACK_VERSION, FramePresentationAckWire,

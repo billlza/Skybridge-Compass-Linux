@@ -8,10 +8,11 @@ use crate::crypto::{
 use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct JoinBootstrap {
+pub(crate) struct JoinBootstrap {
     pub algorithm: SignatureAlgorithm,
     pub fingerprint: String,
     pub keys: HashMap<CryptoSuiteId, Vec<u8>>,
+    pub receipt_nonce: Option<[u8; 32]>,
 }
 
 impl JoinBootstrap {
@@ -85,17 +86,147 @@ impl JoinBootstrap {
         if algorithm.is_pqc() && keys.is_empty() {
             return Err("PQC join contains no supported KEM key");
         }
+        if payload.join_receipt_signature.is_some() {
+            return Err("unsolicited join receipt for a peer that did not request one");
+        }
+        let receipt_nonce = payload
+            .join_receipt_nonce
+            .as_deref()
+            .map(|nonce| {
+                if algorithm != SignatureAlgorithm::MlDsa65
+                    || keys.is_empty()
+                    || keys.len() != advertised.len()
+                {
+                    return Err("receipt requires a complete, unambiguous PQC KEM inventory");
+                }
+                nonce
+                    .try_into()
+                    .map_err(|_| "join receipt nonce must be 32 bytes")
+            })
+            .transpose()?;
         Ok(Self {
+            receipt_nonce,
             algorithm,
             fingerprint,
             keys,
         })
+    }
+    pub(crate) fn receipt_transcript(
+        &self,
+        room: &str,
+        sender: &str,
+        receiver: &str,
+    ) -> Result<Vec<u8>, &'static str> {
+        use sha2::{Digest, Sha256};
+        let nonce = self.receipt_nonce.ok_or("missing join receipt nonce")?;
+        let mut out = b"SkyBridge/WebRTC/JoinReceipt/v1\0".to_vec();
+        for field in [
+            room,
+            sender,
+            receiver,
+            self.algorithm.protocol_name(),
+            &self.fingerprint,
+        ] {
+            let bytes = field.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| "join receipt field is too long")?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(&nonce);
+        let mut keys: Vec<_> = self.keys.iter().collect();
+        keys.sort_unstable_by_key(|(suite, _)| suite.wire_id());
+        out.extend_from_slice(&(keys.len() as u16).to_be_bytes());
+        for (suite, key) in keys {
+            out.extend_from_slice(&suite.wire_id().to_be_bytes());
+            out.extend_from_slice(&Sha256::digest(key));
+        }
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn receipt_is_signed_only_after_installing_the_matching_peer_keys() {
+        use crate::crypto::signature::verify_with_algorithm;
+        use crate::p2p::{CrossNetworkChannel, HandshakePolicy, LocalIdentity};
+        let sender = "123e4567-e89b-12d3-a456-426614174000";
+        let receiver = "123e4567-e89b-12d3-a456-426614174001";
+        let suite = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let algorithm = SignatureAlgorithm::MlDsa65;
+        let identity = LocalIdentity::generate(receiver.into(), &[suite]).unwrap();
+        let public_key = identity.signing_public_key(algorithm).unwrap().to_vec();
+        let source = LocalIdentity::generate(sender.into(), &[suite]).unwrap();
+        let join = JoinBootstrap {
+            algorithm,
+            fingerprint: compute_authoritative_public_key_fingerprint(
+                algorithm,
+                source.signing_public_key(algorithm).unwrap(),
+            ),
+            keys: source
+                .kem_public_keys()
+                .iter()
+                .map(|(s, k)| (*s, k.clone()))
+                .collect(),
+            receipt_nonce: Some([9; 32]),
+        };
+        let mut channel =
+            CrossNetworkChannel::new_responder(identity, HandshakePolicy::strict_pqc()).unwrap();
+        channel.set_peer_device_id(Some(sender.into()));
+        channel.set_expected_peer_authority(algorithm, join.fingerprint.clone());
+        assert!(
+            channel
+                .sign_join_receipt("room", sender, &join)
+                .await
+                .is_err()
+        );
+        channel.set_peer_kem_public_keys(join.keys.clone());
+        let signature = channel
+            .sign_join_receipt("room", sender, &join)
+            .await
+            .unwrap();
+        let message = join.receipt_transcript("room", sender, receiver).unwrap();
+        assert!(
+            verify_with_algorithm(algorithm, &message, &signature, &public_key)
+                .await
+                .unwrap()
+        );
+        assert!(
+            channel
+                .sign_join_receipt("room", receiver, &join)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn receipt_binds_the_room_direction_fresh_nonce_and_every_kem() {
+        use sha2::{Digest, Sha256};
+        let mut join = JoinBootstrap {
+            algorithm: SignatureAlgorithm::MlDsa65,
+            fingerprint: "ab".repeat(32),
+            keys: HashMap::from([(
+                CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65,
+                vec![0x97; 1216],
+            )]),
+            receipt_nonce: Some(std::array::from_fn(|i| i as u8)),
+        };
+        let a = "123e4567-e89b-12d3-a456-426614174000";
+        let b = "123e4567-e89b-12d3-a456-426614174001";
+        let bytes = join.receipt_transcript("room-vector", a, b).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "53915a7c1df929556aa44f9ed264dd5270e7efe2d9e1717b5011f3b32bcb2b28"
+        );
+        assert_ne!(join.receipt_transcript("other-room", a, b).unwrap(), bytes);
+        assert_ne!(join.receipt_transcript("room-vector", b, a).unwrap(), bytes);
+        join.keys.values_mut().next().unwrap()[0] ^= 1;
+        assert_ne!(join.receipt_transcript("room-vector", a, b).unwrap(), bytes);
+        join.receipt_nonce = None;
+        assert!(join.receipt_transcript("room-vector", a, b).is_err());
+    }
     #[test]
     fn join_material_is_bound_to_the_exact_authority_and_supported_kem_shape() {
         let algorithm = SignatureAlgorithm::MlDsa65;

@@ -17,8 +17,16 @@ pub struct DevicesPage {
     pub account_devices: Rc<crate::pages::account_devices::AccountDevicesPanel>,
     page_stack: gtk::Stack,
     account_tab: gtk::ToggleButton,
+    local_title: gtk::Label,
+    recent_connections: gtk::Box,
+    recent_peers: RefCell<Vec<(String, String)>>,
+    qr_tab: gtk::ToggleButton,
     /// Root widget
     pub widget: gtk::Box,
+    pub header: gtk::Box,
+    tabs: gtk::Box,
+    pub qr: Rc<super::discovery_qr::QrPage>,
+    pub cloud: gtk::Box,
     /// Device list
     device_list: gtk::ListBox,
     devices: Rc<RefCell<Vec<DiscoveredDevice>>>,
@@ -26,10 +34,71 @@ pub struct DevicesPage {
     /// Status label
     status_label: gtk::Label,
     discovery_enabled: Cell<bool>,
+    show_details: Cell<bool>,
+    hide_offline: Cell<bool>,
+    connectable_only: Cell<bool>,
+    optimize_memory: Cell<bool>,
+    show_icons: Cell<bool>,
     /// Panel summary label
     panel_summary: gtk::Label,
     /// Activated callback
     on_device_activated: SharedDeviceActivatedCallback,
+}
+
+fn mode_tab(
+    id: &'static str,
+    group: Option<&gtk::ToggleButton>,
+    stack: &gtk::Stack,
+    status: &gtk::Label,
+) -> gtk::ToggleButton {
+    use crate::utils::localized_text as tr;
+    let (title, subtitle) = match id {
+        "account" => (
+            utils::text("Account devices"),
+            tr("同一账号", "Same account", "同じアカウント"),
+        ),
+        "nearby" => (
+            utils::text("Nearby devices"),
+            tr("同网络", "Local network", "同じネットワーク"),
+        ),
+        "qr" => (
+            tr("扫码连接", "QR code", "QR接続"),
+            tr("扫一扫", "Scan", "スキャン"),
+        ),
+        "cloud" => ("iCloud", tr("零配置", "Cloud devices", "クラウド端末")),
+        _ => (
+            tr("智能连接码", "Connection code", "接続コード"),
+            tr("短期连接码", "Temporary code", "一時コード"),
+        ),
+    };
+    let button = gtk::ToggleButton::new();
+    button.set_group(group);
+    button.set_hexpand(true);
+    button.add_css_class("discovery-mode");
+    button.add_css_class(id);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.add_css_class("mode-copy");
+    let image = super::discovery_icons::glyph(id);
+    let primary = gtk::Label::new(Some(title));
+    primary.add_css_class("mode-title");
+    let secondary = gtk::Label::new(Some(subtitle));
+    secondary.add_css_class("mode-subtitle");
+    column.append(&image);
+    column.append(&primary);
+    column.append(&secondary);
+    button.set_child(Some(&column));
+    button.update_property(&[gtk::accessible::Property::Label(title)]);
+    let stack = stack.downgrade();
+    let status = status.downgrade();
+    button.connect_toggled(move |b| {
+        if b.is_active()
+            && let (Some(stack), Some(status)) = (stack.upgrade(), status.upgrade())
+        {
+            stack.set_visible_child_name(id);
+            status.set_text(title);
+        }
+    });
+    button
 }
 
 impl DevicesPage {
@@ -52,26 +121,26 @@ impl DevicesPage {
         root.append(&header.header);
         let page_stack = gtk::Stack::new();
         page_stack.set_vexpand(true);
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         tabs.add_css_class("discovery-tabs");
-        let account_tab = gtk::ToggleButton::with_label(utils::text("Account devices"));
-        let nearby_tab = gtk::ToggleButton::with_label(utils::text("Nearby devices"));
-        nearby_tab.set_group(Some(&account_tab));
-        for (button, page) in [(&account_tab, "account"), (&nearby_tab, "nearby")] {
-            button.set_hexpand(true);
-            let stack = page_stack.clone();
-            let status = chip.clone();
-            button.connect_toggled(move |button| {
-                if button.is_active() {
-                    stack.set_visible_child_name(page);
-                    status.set_text(utils::text(if page == "account" {
-                        "Account devices"
-                    } else {
-                        "Nearby devices"
-                    }));
-                }
-            });
-            tabs.append(button);
+        tabs.set_homogeneous(true);
+        let account_tab = mode_tab("account", None, &page_stack, &chip);
+        let nearby_tab = mode_tab("nearby", Some(&account_tab), &page_stack, &chip);
+        tabs.append(&account_tab);
+        tabs.append(&nearby_tab);
+        let qr = super::discovery_qr::QrPage::new();
+        let cloud = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        cloud.add_css_class("discovery-card");
+        let qr_tab = mode_tab("qr", Some(&account_tab), &page_stack, &chip);
+        let cloud_tab = mode_tab("cloud", Some(&account_tab), &page_stack, &chip);
+        for (id, content, tab) in [("qr", &qr.widget, &qr_tab), ("cloud", &cloud, &cloud_tab)] {
+            tabs.append(tab);
+            let scroll = gtk::ScrolledWindow::builder()
+                .child(content)
+                .vexpand(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .build();
+            page_stack.add_named(&scroll, Some(id));
         }
         root.append(&tabs);
         let account_devices =
@@ -93,6 +162,39 @@ impl DevicesPage {
             .margin_top(20)
             .margin_bottom(24)
             .build();
+
+        let scan_header = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        scan_header.add_css_class("nearby-scan-header");
+        scan_header.append(&super::discovery_icons::glyph("nearby"));
+        let caption = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let title = gtk::Label::builder()
+            .label(utils::localized_text(
+                "近距设备扫描",
+                "Nearby device scan",
+                "近くのデバイスをスキャン",
+            ))
+            .xalign(0.)
+            .build();
+        title.add_css_class("heading");
+        let description = gtk::Label::builder()
+            .label(utils::localized_text(
+                "自动发现同一网络下的设备",
+                "Discover devices on this network",
+                "同じネットワークの端末を検出",
+            ))
+            .xalign(0.)
+            .build();
+        description.add_css_class("caption");
+        description.add_css_class("dim-label");
+        caption.append(&title);
+        caption.append(&description);
+        caption.set_hexpand(true);
+        scan_header.append(&caption);
+        let scan = gtk::Button::with_label(utils::localized_text("扫描", "Scan", "スキャン"));
+        scan.set_valign(gtk::Align::Center);
+        scan.set_action_name(Some("app.scan-nearby"));
+        scan_header.append(&scan);
+        content.append(&scan_header);
 
         let panel = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -174,7 +276,7 @@ impl DevicesPage {
             .vexpand(true)
             .build();
         let empty_icon_widget = gtk::Image::from_icon_name(&empty_icon);
-        empty_icon_widget.set_pixel_size(64);
+        crate::theme::set_icon_size(&empty_icon_widget, 64);
         empty_icon_widget.add_css_class("dim-label");
         let empty_title = gtk::Label::builder()
             .label(utils::text("No Devices Found"))
@@ -198,6 +300,38 @@ impl DevicesPage {
 
         list_frame.set_child(Some(&stack));
         panel.append(&list_frame);
+        let local_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        local_card.add_css_class("discovery-local-card");
+        let heading = gtk::Label::builder()
+            .label(utils::localized_text(
+                "我的设备",
+                "My device",
+                "マイデバイス",
+            ))
+            .xalign(0.)
+            .build();
+        heading.add_css_class("heading");
+        let identity = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let symbol = gtk::Image::from_icon_name("computer-symbolic");
+        crate::theme::set_icon_size(&symbol, 22);
+        let local_title = gtk::Label::builder()
+            .xalign(0.)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        identity.append(&symbol);
+        identity.append(&local_title);
+        identity.append(&gtk::Label::new(Some(utils::localized_text(
+            "本机",
+            "This device",
+            "このデバイス",
+        ))));
+        local_card.append(&heading);
+        local_card.append(&identity);
+        content.append(&local_card);
+        let recent_connections = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        recent_connections.add_css_class("discovery-recent-card");
+        recent_connections.set_visible(false);
+        content.append(&recent_connections);
         content.append(&panel);
         scrolled.set_child(Some(&content));
         page_stack.add_named(&scrolled, Some("nearby"));
@@ -205,10 +339,23 @@ impl DevicesPage {
         root.append(&page_stack);
 
         Self {
+            show_details: Cell::new(true),
+            hide_offline: Cell::new(false),
+            connectable_only: Cell::new(false),
+            optimize_memory: Cell::new(false),
+            show_icons: Cell::new(true),
             widget: root,
+            header: header.header,
             account_devices,
             page_stack,
             account_tab,
+            local_title,
+            recent_connections,
+            recent_peers: RefCell::default(),
+            qr_tab,
+            tabs,
+            qr,
+            cloud,
             device_list,
             devices,
             stack,
@@ -217,6 +364,75 @@ impl DevicesPage {
             panel_summary,
             on_device_activated: Rc::new(RefCell::new(None)),
         }
+    }
+
+    pub fn add_connection_codes(&self, controls: gtk::Box) {
+        controls.add_css_class("feature-panel");
+        controls.set_margin_top(16);
+        controls.set_margin_start(24);
+        controls.set_margin_end(24);
+        controls.set_valign(gtk::Align::Start);
+        let scroll = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&controls)
+            .build();
+        self.page_stack.add_named(&scroll, Some("code"));
+        let tab = mode_tab(
+            "code",
+            Some(&self.account_tab),
+            &self.page_stack,
+            &self.status_label,
+        );
+        self.tabs.append(&tab);
+    }
+    pub fn set_local_device_name(&self, name: &str) {
+        self.local_title.set_text(name);
+    }
+
+    /// A read-only history of authenticated connections never becomes a recipient selection.
+    pub fn note_connected_peer(&self, id: &str, name: Option<&str>) {
+        if id.is_empty() {
+            return;
+        }
+        let mut peers = self.recent_peers.borrow_mut();
+        let display = name.filter(|value| !value.is_empty()).unwrap_or(id);
+        if peers
+            .first()
+            .is_some_and(|(peer, label)| peer == id && label == display)
+        {
+            return;
+        }
+        peers.retain(|(peer, _)| peer != id);
+        peers.insert(0, (id.to_owned(), display.to_owned()));
+        peers.truncate(5);
+        while let Some(child) = self.recent_connections.first_child() {
+            self.recent_connections.remove(&child);
+        }
+        let title = gtk::Label::builder()
+            .label(utils::localized_text(
+                "最近连接",
+                "Recent connections",
+                "最近の接続",
+            ))
+            .xalign(0.)
+            .build();
+        title.add_css_class("heading");
+        self.recent_connections.append(&title);
+        for (_, name) in peers.iter() {
+            self.recent_connections.append(
+                &gtk::Label::builder()
+                    .label(name)
+                    .xalign(0.)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .build(),
+            );
+        }
+        self.recent_connections.set_visible(true);
+    }
+
+    pub fn show_pairing_options(&self) {
+        self.qr_tab.set_active(true);
     }
 
     pub fn show_account_devices(&self) {
@@ -230,6 +446,43 @@ impl DevicesPage {
         }
     }
 
+    /// Reveal advertised device metadata only when detail rows are enabled.
+    pub fn show_device_details(&self, show: bool) {
+        if self.show_details.replace(show) != show {
+            let devices = self.devices.borrow().clone();
+            self.update_devices(&devices);
+        }
+    }
+
+    pub fn apply_device_presentation(&self, appearance: &crate::settings::AppearanceSettings) {
+        let details = self.show_details.replace(appearance.show_device_details);
+        let offline = self.hide_offline.replace(appearance.hide_offline_devices);
+        let icons = self.show_icons.replace(appearance.show_device_icons);
+        let changed_filter = self
+            .connectable_only
+            .replace(appearance.connectable_devices_only)
+            != appearance.connectable_devices_only;
+        if changed_filter
+            || (details, offline, icons)
+                != (
+                    appearance.show_device_details,
+                    appearance.hide_offline_devices,
+                    appearance.show_device_icons,
+                )
+        {
+            let previous = self.devices.borrow().clone();
+            self.update_devices(&previous);
+        }
+    }
+
+    /// Limit rendered rows while preserving the authenticated device registry and selection.
+    pub fn set_memory_optimization(&self, enabled: bool) {
+        if self.optimize_memory.replace(enabled) != enabled {
+            let devices = self.devices.borrow().clone();
+            self.update_devices(&devices);
+        }
+    }
+
     /// Update device list
     pub fn update_devices(&self, devices: &[DiscoveredDevice]) {
         *self.devices.borrow_mut() = devices.to_vec();
@@ -239,7 +492,17 @@ impl DevicesPage {
         }
 
         let callback = self.on_device_activated.borrow().clone();
-        if devices.is_empty() {
+        let visible: Vec<_> = devices
+            .iter()
+            .filter(|peer| !self.hide_offline.get() || peer.is_online)
+            .filter(|peer| !self.connectable_only.get() || peer.has_control_endpoint())
+            .take(if self.optimize_memory.get() {
+                120
+            } else {
+                usize::MAX
+            })
+            .collect();
+        if visible.is_empty() {
             self.set_nearby_status(utils::text(if self.discovery_enabled.get() {
                 "No peers discovered"
             } else {
@@ -250,11 +513,15 @@ impl DevicesPage {
         } else {
             self.set_nearby_status(utils::text("Nearby peers available"));
             self.panel_summary
-                .set_text(&format!("{} {}", devices.len(), utils::text("devices")));
+                .set_text(&format!("{} {}", visible.len(), utils::text("devices")));
             self.stack.set_visible_child_name("list");
 
-            for device in devices {
-                let card = DeviceCard::new(device);
+            for device in visible {
+                let card = DeviceCard::with_presentation(
+                    device,
+                    self.show_details.get(),
+                    self.show_icons.get(),
+                );
                 if let Some(cb) = callback.as_ref() {
                     let device_clone = device.clone();
                     let cb = cb.clone();

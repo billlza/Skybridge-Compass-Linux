@@ -3,7 +3,6 @@
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use skybridge_core::{
-    discovery::DeviceCapability,
     transfer::{FileTransferEngine, PreparedOutgoingFile},
     webrtc::{
         AppSecurePacketType, CrossNetworkFileTransferMessage as Message,
@@ -18,13 +17,18 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
-const CHUNK_BYTES: usize = 64 * 1024;
 const MAX_RETIRED: usize = 128;
 
 pub(super) struct Request {
     pub path: PathBuf,
     pub cancelled: watch::Receiver<bool>,
     pub completion: oneshot::Sender<Result<(), String>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    session: String,
+    token: uuid::Uuid,
 }
 
 struct Entry {
@@ -36,7 +40,8 @@ struct Entry {
 
 pub(super) struct Registry {
     entries: Mutex<BTreeMap<String, Entry>>,
-    pub engine: Arc<FileTransferEngine>,
+    engine: Arc<FileTransferEngine>,
+    receipts: Mutex<VecDeque<serde_json::Value>>,
 }
 
 impl Registry {
@@ -44,10 +49,11 @@ impl Registry {
         Arc::new(Self {
             entries: Mutex::new(BTreeMap::new()),
             engine,
+            receipts: Mutex::default(),
         })
     }
 
-    pub fn targets(&self) -> Vec<(String, String)> {
+    fn targets(&self) -> Vec<(Target, String)> {
         self.entries
             .lock()
             .iter()
@@ -57,14 +63,23 @@ impl Registry {
                     .upgrade()
                     .is_some_and(|closed| !closed.load(std::sync::atomic::Ordering::Acquire))
             })
-            .map(|(id, entry)| (id.clone(), entry.label.clone()))
+            .map(|(id, entry)| {
+                (
+                    Target {
+                        session: id.clone(),
+                        token: entry.token,
+                    },
+                    entry.label.clone(),
+                )
+            })
             .collect()
     }
 
-    pub fn submit(&self, session: &str, request: Request) -> Result<(), String> {
+    fn submit(&self, target: &Target, request: Request) -> Result<(), String> {
         let entries = self.entries.lock();
         let entry = entries
-            .get(session)
+            .get(&target.session)
+            .filter(|entry| entry.token == target.token)
             .ok_or("selected session is no longer available")?;
         if entry
             .closed
@@ -160,7 +175,7 @@ impl SessionFiles {
         request: Request,
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::WebRtcSessionState,
-        engine: Arc<FileTransferEngine>,
+        registry: Arc<Registry>,
         local_device: String,
     ) {
         let Request {
@@ -184,27 +199,40 @@ impl SessionFiles {
             return;
         }
         let mut shutdown = state.shutdown.subscribe();
+        let engine = &registry.engine;
         let mut registered = false;
         let mut metadata_attempted = false;
         let transfer = async {
             let peer = validate_owner(&handle, &state).await?;
+            // Capture the size once; subsequent settings changes belong to later files.
+            let options = engine.config();
+            let _sleep =
+                skybridge_core::transfer::SleepLease::acquire(options.local_policy.keep_awake)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let chunk_bytes = options.chunk_size;
+            if !(64 * 1024..=skybridge_core::transfer::CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES)
+                .contains(&chunk_bytes)
+            {
+                return Err("unsupported outbound file chunk size".into());
+            }
             let mut source = PreparedOutgoingFile::open(&path)
                 .await
                 .map_err(|error| format!("cannot prepare selected file: {error}"))?;
             validate_owner(&handle, &state).await?;
             let metadata = source.metadata().clone();
             engine
-                .register_prepared_send(id.clone(), path, metadata.clone(), peer)
+                .register_prepared_send(id.clone(), path, metadata.clone(), peer.clone())
                 .await?;
             registered = true;
             let size = i64::try_from(metadata.size).map_err(|_| "file size exceeds wire range")?;
-            let total_chunks = i32::try_from(metadata.size.div_ceil(CHUNK_BYTES as u64))
+            let total_chunks = i32::try_from(metadata.size.div_ceil(chunk_bytes as u64))
                 .map_err(|_| "chunk count exceeds wire range")?;
             let mut message = Message::new(Op::Metadata, id.clone());
             message.sender_device_id = Some(local_device);
-            message.file_name = Some(metadata.name);
+            message.file_name = Some(metadata.name.clone());
             message.file_size = Some(size);
-            message.chunk_size = Some(CHUNK_BYTES as i32);
+            message.chunk_size = Some(chunk_bytes as i32);
             message.total_chunks = Some(total_chunks);
             message.mime_type = metadata.mime_type;
             metadata_attempted = true;
@@ -216,15 +244,22 @@ impl SessionFiles {
                 FileResponseExpectation::Metadata,
             )
             .await?;
+            let data_started = Instant::now();
             let mut received = 0_i64;
             for index in 0..total_chunks {
                 validate_owner(&handle, &state).await?;
                 let bytes = source
-                    .read_chunk(CHUNK_BYTES)
+                    .read_chunk(chunk_bytes)
                     .await
                     .map_err(|error| format!("selected file read failed: {error}"))?;
                 received +=
                     i64::try_from(bytes.len()).map_err(|_| "chunk length exceeds wire range")?;
+                engine
+                    .pace_outbound_chunk(
+                        u32::try_from(bytes.len()).map_err(|_| "chunk size exceeds wire range")?,
+                    )
+                    .await;
+                validate_owner(&handle, &state).await?;
                 let mut chunk = Message::new(Op::Chunk, id.clone());
                 chunk.chunk_index = Some(index);
                 chunk.chunk_sha256 = Some(Sha256::digest(&bytes).to_vec());
@@ -267,7 +302,18 @@ impl SessionFiles {
             validate_owner(&handle, &state).await?;
             engine
                 .record_outbound_receipt(&id, metadata.size, true)
-                .await
+                .await?;
+            let mut receipts = registry.receipts.lock();
+            if receipts.len() == MAX_RETIRED {
+                receipts.pop_front();
+            }
+            receipts.push_back(serde_json::json!({
+                "transfer_id": id, "file_name": metadata.name, "bytes": metadata.size,
+                "sha256": hex::encode(digest), "recipient":peer, "receipt_verified": true,
+                "chunk_bytes": chunk_bytes, "chunks_acknowledged": total_chunks,
+                "data_phase_ms": data_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+            }));
+            Ok::<(), String>(())
         };
         let result = {
             tokio::pin!(transfer);
@@ -334,17 +380,20 @@ async fn validate_owner(
     if handle.is_closed() || state.closed.load(std::sync::atomic::Ordering::Acquire) {
         return Err("file transfer session has ended".into());
     }
-    let settings = state.runtime_settings.require_current()?;
-    if !settings
-        .device
-        .capabilities
-        .contains(&DeviceCapability::FileTransfer)
-    {
-        return Err("file transfer is disabled in local settings".into());
-    }
+    state.runtime_settings.require_webrtc_files()?;
     Ok(super::exact_trusted_webrtc_peer(handle, state)
         .await?
         .device_id)
+}
+
+fn response_deadline(expected: &FileResponseExpectation) -> Duration {
+    match expected {
+        // The recipient gets the full decision window. The allowance covers delivery of its ACK.
+        FileResponseExpectation::Metadata => {
+            Duration::from_secs(super::INCOMING_TRANSFER_DECISION_TIMEOUT_SECS + 15)
+        }
+        _ => Duration::from_secs(30),
+    }
 }
 
 async fn exchange(
@@ -362,7 +411,7 @@ async fn exchange(
         .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
         .await
         .map_err(|error| error.to_string())?;
-    let response = tokio::time::timeout(Duration::from_secs(30), responses.recv())
+    let response = tokio::time::timeout(response_deadline(&expected), responses.recv())
         .await
         .map_err(|_| "peer file receipt timed out")?
         .ok_or("file response owner ended")?;
@@ -371,7 +420,7 @@ async fn exchange(
 }
 
 use gtk4::{self as gtk, gio, glib, prelude::*};
-use skybridge_ui::utils::text;
+use skybridge_ui::utils::{localized_text as tr, text};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -381,143 +430,300 @@ struct SendControls {
     registry: Arc<Registry>,
     parent: glib::WeakRef<gtk::Window>,
     picker: gtk::DropDown,
+    files_label: gtk::Label,
+    local_files: gtk::Box,
+    draft: RefCell<Vec<PathBuf>>,
+    pinned: RefCell<Option<Target>>,
     send: gtk::Button,
     cancel: gtk::Button,
     status: gtk::Label,
     observed_status: gio::SimpleAction,
-    targets: RefCell<Vec<(String, String)>>,
+    targets: RefCell<Vec<(Target, String)>>,
     cancellation: RefCell<Option<watch::Sender<bool>>>,
     busy: Cell<bool>,
     stopped: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
 }
 
+/// A batch retains the exact registration selected by the user. The next file
+/// enters that registration only after the previous receiver receipt verifies.
+async fn send_batch(
+    registry: &Registry,
+    target: &Target,
+    files: &[PathBuf],
+    cancelled: watch::Receiver<bool>,
+) -> Result<(), (usize, String)> {
+    for (verified, path) in files.iter().enumerate() {
+        if *cancelled.borrow() {
+            return Err((verified, text("Cancelled").into()));
+        }
+        let (completion, receipt) = oneshot::channel();
+        registry
+            .submit(
+                target,
+                Request {
+                    path: path.clone(),
+                    cancelled: cancelled.clone(),
+                    completion,
+                },
+            )
+            .map_err(|reason| (verified, reason))?;
+        let result = receipt.await.map_err(|_| {
+            (
+                verified,
+                "File transfer owner ended without a completion receipt".to_owned(),
+            )
+        })?;
+        result.map_err(|reason| (verified, reason))?;
+    }
+    Ok(())
+}
+const MAX_SELECTED_FILES: usize = 256;
 impl SendControls {
+    fn selected(&self) -> Option<Target> {
+        let index = usize::try_from(self.picker.selected())
+            .ok()?
+            .checked_sub(1)?;
+        self.targets.borrow().get(index).map(|(id, _)| id.clone())
+    }
+    fn buttons(&self) {
+        let idle = !self.busy.get() && !self.stopped.get();
+        self.local_files.set_sensitive(idle);
+        self.picker
+            .set_sensitive(idle && !self.targets.borrow().is_empty());
+        let can_send = self
+            .selected()
+            .is_some_and(|id| self.pinned.borrow().as_ref().is_none_or(|p| *p == id));
+        self.send
+            .set_sensitive(idle && can_send && !self.draft.borrow().is_empty());
+    }
+    fn show_draft(&self) {
+        let files = self.draft.borrow();
+        let label = match files.as_slice() {
+            [] => tr(
+                "拖入文件，或选择要发送的文件",
+                "Drop files here or choose files to send",
+                "ファイルをドロップまたは選択",
+            )
+            .to_owned(),
+            [one] => one
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => format!(
+                "{} · {}",
+                tr("已选文件", "Selected files", "選択したファイル"),
+                files.len()
+            ),
+        };
+        self.files_label.set_text(&label);
+        self.buttons();
+    }
     fn refresh(&self) {
         if self.stopped.get() || self.busy.get() {
             return;
         }
         let targets = self.registry.targets();
         if *self.targets.borrow() != targets {
-            let old_selection = self
-                .targets
-                .borrow()
-                .get(self.picker.selected() as usize)
-                .map(|(id, _)| id.clone());
-            let labels = targets
-                .iter()
-                .map(|(_, label)| label.as_str())
+            let previous = self.selected();
+            let selected = previous.and_then(|old| targets.iter().position(|(id, _)| *id == old));
+            let placeholder = if targets.is_empty() {
+                tr(
+                    "等待已配对的设备",
+                    "Waiting for a paired device",
+                    "ペアリング済みデバイスを待機中",
+                )
+            } else {
+                tr("选择接收设备", "Choose a recipient", "受信デバイスを選択")
+            };
+            let names = std::iter::once(placeholder)
+                .chain(targets.iter().map(|(_, name)| name.as_str()))
                 .collect::<Vec<_>>();
-            self.picker.set_model(Some(&gtk::StringList::new(&labels)));
-            let selected = old_selection
-                .and_then(|id| targets.iter().position(|(candidate, _)| candidate == &id))
-                .unwrap_or(0);
-            if !targets.is_empty() {
-                self.picker.set_selected(selected as u32);
-            }
+            let model = gtk::StringList::new(&names);
             *self.targets.borrow_mut() = targets;
+            self.picker.set_model(Some(&model));
+            self.picker
+                .set_selected(selected.map_or(0, |i| i as u32 + 1));
         }
-        let ready = !self.targets.borrow().is_empty();
-        self.picker.set_sensitive(ready);
-        self.send.set_sensitive(ready);
-        if !ready {
-            self.status
-                .set_text(text("Connect and approve a device to send files"));
-        }
+        self.buttons();
     }
 
-    fn choose(self: &Rc<Self>) {
-        if self.busy.replace(true) {
+    async fn pick(&self, from_folder: bool) -> Result<Vec<gio::File>, glib::Error> {
+        let parent = self.parent.upgrade();
+        let dialog = gtk::FileDialog::builder()
+            .title(tr("选择文件", "Choose files", "ファイルを選択"))
+            .modal(true)
+            .build();
+        if from_folder {
+            let folder = gtk::FileDialog::builder()
+                .title(tr("选择文件夹", "Choose a folder", "フォルダーを選択"))
+                .modal(true)
+                .build()
+                .select_folder_future(parent.as_ref())
+                .await?;
+            dialog.set_initial_folder(Some(&folder));
+        }
+        let model = dialog.open_multiple_future(parent.as_ref()).await?;
+        if model.n_items() as usize > MAX_SELECTED_FILES {
+            return Err(glib::Error::new(
+                gio::IOErrorEnum::InvalidArgument,
+                tr(
+                    "每批最多选择 256 个文件",
+                    "Select up to 256 files per batch",
+                    "一度に選択できるのは256ファイルまでです",
+                ),
+            ));
+        }
+        model
+            .iter::<gio::File>()
+            .map(|item| {
+                item.map_err(|_| {
+                    glib::Error::new(
+                        gio::IOErrorEnum::InvalidData,
+                        "File picker returned an invalid item",
+                    )
+                })
+            })
+            .collect()
+    }
+    async fn stage(&self, items: Vec<gio::File>) -> Result<(), String> {
+        if items.is_empty() || items.len() > MAX_SELECTED_FILES {
+            return Err(tr(
+                "请选择 1 至 256 个文件",
+                "Choose between 1 and 256 files",
+                "1〜256個のファイルを選択してください",
+            )
+            .into());
+        }
+        let mut files = Vec::with_capacity(items.len());
+        for item in items {
+            let path = item.path().filter(|p| p.is_absolute()).ok_or_else(|| {
+                tr(
+                    "请选择本地文件",
+                    "Choose local files",
+                    "ローカルファイルを選択してください",
+                )
+                .to_string()
+            })?;
+            let info = item
+                .query_info_future(
+                    "standard::type",
+                    gio::FileQueryInfoFlags::NONE,
+                    glib::Priority::DEFAULT,
+                )
+                .await
+                .map_err(|_| {
+                    tr(
+                        "无法读取所选文件",
+                        "Could not read the selection",
+                        "ファイルを読み取れません",
+                    )
+                    .to_owned()
+                })?;
+            if info.file_type() != gio::FileType::Regular {
+                return Err(tr(
+                    "请选择普通文件",
+                    "Choose regular files",
+                    "通常のファイルを選択してください",
+                )
+                .into());
+            }
+            files.push(path);
+        }
+        if !self.stopped.get() {
+            *self.draft.borrow_mut() = files;
+            self.pinned.borrow_mut().take();
+            self.status.set_text(tr(
+                "选择已配对的接收设备，然后发送。",
+                "Choose a paired recipient, then send.",
+                "ペアリング済みの受信デバイスを選んで送信します。",
+            ));
+        }
+        Ok(())
+    }
+    fn choose(self: &Rc<Self>, from_folder: bool, drop_files: Option<Vec<gio::File>>) {
+        if self.stopped.get() || self.busy.replace(true) {
             return;
         }
-        let selected = self
-            .targets
-            .borrow()
-            .get(self.picker.selected() as usize)
-            .map(|(id, _)| id.clone());
-        let Some(session) = selected else {
-            self.busy.set(false);
-            self.refresh();
-            return;
-        };
-        self.send.set_sensitive(false);
-        self.picker.set_sensitive(false);
+        self.buttons();
         let owner = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let dialog = gtk::FileDialog::builder()
-                .title(text("Choose a file to send"))
-                .modal(true)
-                .build();
-            let result = dialog.open_future(owner.parent.upgrade().as_ref()).await;
-            owner.busy.set(false);
-            if owner.stopped.get() {
-                return;
-            }
-            match result {
-                Ok(file) => match file.path() {
-                    Some(path) => owner.start(session, path),
-                    None => owner.status.set_text("The selected file has no local path"),
-                },
+            let picked = match drop_files {
+                Some(files) => Ok(files),
+                None => owner.pick(from_folder).await,
+            };
+            match picked {
+                Ok(files) => {
+                    if let Err(reason) = owner.stage(files).await {
+                        owner.status.set_text(&reason);
+                    }
+                }
                 Err(error) if error.matches(gtk::DialogError::Dismissed) => {}
-                Err(error) => owner
-                    .status
-                    .set_text(&format!("File selection failed: {error}")),
+                Err(error) => owner.status.set_text(&error.to_string()),
             }
+            owner.busy.set(false);
+            owner.show_draft();
             owner.refresh();
         });
     }
-
-    fn start(self: &Rc<Self>, session: String, path: PathBuf) {
+    fn send_draft(self: &Rc<Self>) {
+        let Some(target) = self.selected() else {
+            return;
+        };
+        if self.pinned.borrow().as_ref().is_some_and(|p| *p != target) {
+            self.status.set_text(text("Selected connection has ended"));
+            return;
+        }
+        let files = self.draft.borrow().clone();
+        if !files.is_empty() && !self.busy.get() {
+            *self.pinned.borrow_mut() = Some(target.clone());
+            self.start(target, files, true);
+        }
+    }
+    fn start(self: &Rc<Self>, target: Target, files: Vec<PathBuf>, from_draft: bool) {
         if self.stopped.get() || self.busy.replace(true) {
             return;
         }
         let (cancel, cancelled) = watch::channel(false);
-        let (completion, result) = oneshot::channel();
-        if let Err(error) = self.registry.submit(
-            &session,
-            Request {
-                path,
-                cancelled,
-                completion,
-            },
-        ) {
-            self.busy.set(false);
-            self.status.set_text(&error);
-            self.observed_status.set_state(&"failed".to_variant());
-            self.refresh();
-            return;
-        }
         *self.cancellation.borrow_mut() = Some(cancel);
-        self.picker.set_sensitive(false);
-        self.send.set_sensitive(false);
+        self.buttons();
         self.cancel.set_sensitive(true);
         self.status.set_text(text("Preparing and sending file"));
         self.observed_status.set_state(&"sending".to_variant());
         let owner = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = result.await.unwrap_or_else(|_| {
-                Err("File transfer owner ended without a completion receipt".into())
-            });
+            let result = send_batch(&owner.registry, &target, &files, cancelled).await;
             owner.cancellation.borrow_mut().take();
             owner.busy.set(false);
             owner.cancel.set_sensitive(false);
             if owner.stopped.get() {
                 return;
             }
-            match result {
+            let verified = match result {
                 Ok(()) => {
                     owner.status.set_text(text("File verified by receiver"));
                     owner.observed_status.set_state(&"completed".to_variant());
+                    files.len()
                 }
-                Err(error) => {
-                    owner.status.set_text(&error);
+                Err((verified, reason)) => {
+                    owner
+                        .status
+                        .set_text(&format!("{verified}/{} · {reason}", files.len()));
                     owner.observed_status.set_state(&"failed".to_variant());
+                    verified
                 }
+            };
+            if from_draft {
+                owner.draft.borrow_mut().drain(..verified);
+                if owner.draft.borrow().is_empty() {
+                    owner.pinned.borrow_mut().take();
+                }
+                owner.show_draft();
             }
             owner.refresh();
         });
     }
-
     fn cancel(&self) {
         if let Some(cancel) = self.cancellation.borrow().as_ref() {
             cancel.send_replace(true);
@@ -538,8 +744,34 @@ pub(super) fn install_ui(
     parent: &libadwaita::ApplicationWindow,
     page: &skybridge_ui::TransfersPage,
 ) {
+    let local_files = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    local_files.add_css_class("file-selection");
+    let icon = gtk::Image::from_icon_name("list-add-symbolic");
+    icon.set_pixel_size(36);
+    let files_label = gtk::Label::builder()
+        .wrap(true)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build();
+    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    choices.set_halign(gtk::Align::Center);
+    let choose = gtk::Button::with_label(tr("选择文件", "Choose files", "ファイルを選択"));
+    let folder = gtk::Button::with_label(tr(
+        "从文件夹选择文件",
+        "Choose from a folder",
+        "フォルダーから選択",
+    ));
+    choices.append(&choose);
+    choices.append(&folder);
+    local_files.append(&icon);
+    local_files.append(&files_label);
+    local_files.append(&choices);
+    page.outgoing_controls.append(&local_files);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let picker = gtk::DropDown::from_strings(&[]);
+    let picker = gtk::DropDown::from_strings(&[tr(
+        "等待已配对的设备",
+        "Waiting for a paired device",
+        "ペアリング済みデバイスを待機中",
+    )]);
     picker.set_hexpand(true);
     let send = gtk::Button::with_label(text("Send file"));
     send.add_css_class("suggested-action");
@@ -560,10 +792,23 @@ pub(super) fn install_ui(
         gio::SimpleAction::new_stateful("outbound-transfer-status", None, &"idle".to_variant());
     observed_status.set_enabled(false);
     app.add_action(&observed_status);
+    let recipients = gio::SimpleAction::new_stateful("file-recipients", None, &"[]".to_variant());
+    let receipts =
+        gio::SimpleAction::new_stateful("file-delivery-receipts", None, &"[]".to_variant());
+    for action in [&recipients, &receipts] {
+        action.set_enabled(false);
+        app.add_action(action);
+    }
+    let observed_registry = registry.clone();
+
     let owner = Rc::new(SendControls {
         registry,
         parent: parent.clone().upcast::<gtk::Window>().downgrade(),
         picker,
+        files_label,
+        local_files,
+        draft: RefCell::new(Vec::new()),
+        pinned: RefCell::new(None),
         send,
         cancel,
         status,
@@ -574,10 +819,48 @@ pub(super) fn install_ui(
         stopped: Cell::new(false),
         timer: RefCell::new(None),
     });
+    page.choose_shortcut.set_sensitive(true);
+    page.folder_shortcut.set_sensitive(true);
+    for (button, from_folder) in [
+        (choose, false),
+        (folder, true),
+        (page.choose_shortcut.clone(), false),
+        (page.folder_shortcut.clone(), true),
+    ] {
+        let weak = Rc::downgrade(&owner);
+        button.connect_clicked(move |_| {
+            if let Some(owner) = weak.upgrade() {
+                owner.choose(from_folder, None);
+            }
+        });
+    }
+    let drop = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::COPY,
+    );
+    let weak = Rc::downgrade(&owner);
+    drop.connect_drop(move |_, value, _, _| {
+        let Some(owner) = weak.upgrade().filter(|o| !o.busy.get() && !o.stopped.get()) else {
+            return false;
+        };
+        let Ok(list) = value.get::<gtk::gdk::FileList>() else {
+            return false;
+        };
+        owner.choose(false, Some(list.files()));
+        true
+    });
+    owner.local_files.add_controller(drop);
+    let weak = Rc::downgrade(&owner);
+    owner.picker.connect_selected_notify(move |_| {
+        if let Some(owner) = weak.upgrade() {
+            owner.buttons();
+        }
+    });
+    owner.show_draft();
     let weak = Rc::downgrade(&owner);
     owner.send.connect_clicked(move |_| {
         if let Some(owner) = weak.upgrade() {
-            owner.choose();
+            owner.send_draft();
         }
     });
     let weak = Rc::downgrade(&owner);
@@ -592,6 +875,22 @@ pub(super) fn install_ui(
             return glib::ControlFlow::Break;
         };
         owner.refresh();
+        let live: Vec<_> = observed_registry.targets().into_iter().map(|(target,name)| {
+            serde_json::json!({"recipient":name,"reference":format!("peer:{}", target.token),
+                "session_ref":format!("sha256:{}",hex::encode(&Sha256::digest(target.session.as_bytes())[..8]))})
+        }).collect();
+        for (action, projection) in [
+            (&recipients, serde_json::json!(live)),
+            (
+                &receipts,
+                serde_json::json!(&*observed_registry.receipts.lock()),
+            ),
+        ] {
+            let next = projection.to_string().to_variant();
+            if action.state().as_ref() != Some(&next) {
+                action.set_state(&next);
+            }
+        }
         glib::ControlFlow::Continue
     }));
     // The CLI action uses the same selected-file, exact-session and receipt path.
@@ -605,10 +904,163 @@ pub(super) fn install_ui(
             && let Some((session, path)) =
                 parameter.and_then(|value| value.get::<(String, String)>())
         {
-            owner.start(session, PathBuf::from(path));
+            // An action submits immediately. A file chooser keeps the exact
+            // registration it displayed even if the signaling ID gets reused.
+            if let Some((target, _)) = owner.registry.targets().into_iter().find(|(target, _)| {
+                match session.strip_prefix("peer:") {
+                    Some(reference) => uuid::Uuid::parse_str(reference).ok() == Some(target.token),
+                    None => target.session == session,
+                }
+            }) {
+                owner.start(target, vec![PathBuf::from(path)], false);
+            } else {
+                owner.status.set_text(text("Selected connection has ended"));
+                owner.observed_status.set_state(&"failed".to_variant());
+            }
         }
     });
     app.add_action(&action);
     owner.refresh();
     app.connect_shutdown(move |_| owner.stop());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn metadata_deadline_covers_the_receivers_full_review_window() {
+        assert_eq!(
+            response_deadline(&FileResponseExpectation::Metadata),
+            Duration::from_secs(75)
+        );
+        assert_eq!(
+            response_deadline(&FileResponseExpectation::Chunk {
+                index: 0,
+                received_bytes: 1
+            }),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            response_deadline(&FileResponseExpectation::Complete {
+                size: 1,
+                sha256: [0; 32]
+            }),
+            Duration::from_secs(30)
+        );
+    }
+
+    fn request() -> Request {
+        let (_, cancelled) = watch::channel(false);
+        let (completion, _) = oneshot::channel();
+        Request {
+            path: PathBuf::from("selected-file.txt"),
+            cancelled,
+            completion,
+        }
+    }
+
+    #[test]
+    fn file_picker_cannot_deliver_to_a_replacement_session() {
+        let registry = Registry::new(Arc::new(FileTransferEngine::new()));
+        let old_owner = Arc::new(AtomicBool::new(false));
+        let (old_tx, _old_rx) = mpsc::channel(1);
+        let old = registry.register("reused-session", "first".into(), old_tx, &old_owner);
+        let selected = registry.targets()[0].0.clone();
+        let new_owner = Arc::new(AtomicBool::new(false));
+        let (new_tx, mut new_rx) = mpsc::channel(1);
+        let _replacement = registry.register("reused-session", "second".into(), new_tx, &new_owner);
+        assert!(registry.submit(&selected, request()).is_err());
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(old);
+        let selected_now = registry.targets()[0].0.clone();
+        registry
+            .submit(&selected_now, request())
+            .expect("new selection");
+        assert!(new_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn remainder_of_batch_cannot_enter_a_replacement_registration_after_a_receipt() {
+        let registry = Registry::new(Arc::new(FileTransferEngine::new()));
+        let old_owner = Arc::new(AtomicBool::new(false));
+        let new_owner = Arc::new(AtomicBool::new(false));
+        let (old_tx, mut old_rx) = mpsc::channel(2);
+        let _old = registry.register("room", "original".into(), old_tx, &old_owner);
+        let selected = registry.targets()[0].0.clone();
+        let (_control, cancelled) = watch::channel(false);
+        let files = [PathBuf::from("first"), PathBuf::from("remaining")];
+        let (new_tx, mut new_rx) = mpsc::channel(2);
+        let receiver = async {
+            let first = old_rx.recv().await.unwrap();
+            assert_eq!(first.path, files[0]);
+            assert!(old_rx.try_recv().is_err());
+            let replacement = registry.register("room", "replacement".into(), new_tx, &new_owner);
+            first.completion.send(Ok(())).unwrap();
+            replacement
+        };
+        let (result, _replacement) = tokio::join!(
+            send_batch(&registry, &selected, &files, cancelled),
+            receiver
+        );
+        let (verified, reason) = result.unwrap_err();
+        assert_eq!(verified, 1);
+        assert!(reason.contains("no longer available"));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(old_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_receipt_stops_the_batch_at_that_file() {
+        let registry = Registry::new(Arc::new(FileTransferEngine::new()));
+        let owner = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(2);
+        let _active = registry.register("room", "peer".into(), tx, &owner);
+        let selected = registry.targets()[0].0.clone();
+        let (_control, cancelled) = watch::channel(false);
+        let files = [PathBuf::from("a"), PathBuf::from("b")];
+        let (result, ()) =
+            tokio::join!(send_batch(&registry, &selected, &files, cancelled), async {
+                drop(rx.recv().await.unwrap().completion);
+            });
+        let (verified, reason) = result.unwrap_err();
+        assert_eq!(verified, 0);
+        assert!(reason.contains("without a completion receipt"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn exact_session_and_transfer_own_the_terminal_response() {
+        let source = SessionFiles::default();
+        let other = SessionFiles::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, mut rx) = mpsc::channel(1);
+        source.routes.lock().active.insert(id.clone(), tx);
+        let expected = FileResponseExpectation::Complete {
+            size: 7,
+            sha256: [1; 32],
+        };
+        let mut receipt = Message::new(Op::CompleteAck, id.clone());
+        receipt.received_bytes = Some(7);
+        receipt.file_sha256 = Some(vec![1; 32]);
+        assert!(!other.deliver(&receipt).unwrap());
+        assert!(source.deliver(&receipt).unwrap());
+        expected.validate(&id, &rx.try_recv().unwrap()).unwrap();
+        receipt.file_sha256 = Some(vec![2; 32]);
+        assert!(source.deliver(&receipt).unwrap());
+        assert!(expected.validate(&id, &rx.try_recv().unwrap()).is_err());
+        source.retire(&id);
+        assert!(source.deliver(&receipt).unwrap());
+        assert!(rx.try_recv().is_err());
+    }
 }

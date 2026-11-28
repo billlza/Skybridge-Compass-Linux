@@ -8,7 +8,6 @@ use gtk4::gdk::prelude::{PaintableExt, TextureExt};
 use gtk4::prelude::*;
 use gtk4::{self as gtk, glib};
 use libadwaita as adw;
-use libadwaita::prelude::*;
 
 use skybridge_ui::{
     AccountOverviewModel, NavItemModel, SettingsContentModel, SettingsRowModel, ShellVariant,
@@ -362,8 +361,9 @@ pub(crate) fn maybe_run_ui_capture(app: &adw::Application) -> bool {
 
     apply_capture_theme(capture_id);
 
-    let window = adw::ApplicationWindow::builder()
+    let window = gtk::ApplicationWindow::builder()
         .application(app)
+        .decorated(false)
         .title(format!("SkyBridge Capture {}", capture_id_raw))
         .default_width(CAPTURE_WIDTH)
         .default_height(CAPTURE_HEIGHT)
@@ -372,7 +372,8 @@ pub(crate) fn maybe_run_ui_capture(app: &adw::Application) -> bool {
     window.add_css_class("main-window");
 
     let capture_target = build_capture_scene(capture_id);
-    window.set_content(Some(&capture_target));
+    capture_target.set_size_request(CAPTURE_WIDTH, CAPTURE_HEIGHT);
+    window.set_child(Some(&capture_target));
     window.present();
     eprintln!("ui_capture: window presented for {}", capture_id_raw);
 
@@ -389,30 +390,6 @@ pub(crate) fn maybe_run_ui_capture(app: &adw::Application) -> bool {
 }
 
 fn build_capture_scene(capture: CaptureId) -> gtk::Widget {
-    if let Ok(mac_dir) = env::var("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR") {
-        let capture_raw = match capture {
-            CaptureId::LoginIdle => "UI-CAP-001",
-            CaptureId::LoginError => "UI-CAP-002",
-            CaptureId::DashboardDiscovering => "UI-CAP-003",
-            CaptureId::DashboardConnectedStreaming => "UI-CAP-004",
-            CaptureId::DevicesEmpty => "UI-CAP-005",
-            CaptureId::DevicesPopulated => "UI-CAP-006",
-            CaptureId::TransfersEmpty => "UI-CAP-007",
-            CaptureId::TransfersPopulated => "UI-CAP-008",
-            CaptureId::SettingsDefault => "UI-CAP-009",
-            CaptureId::SettingsSecurity => "UI-CAP-010",
-            CaptureId::IncomingTransferPrompt => "UI-CAP-011",
-            CaptureId::RemoteControlPrompt => "UI-CAP-012",
-            CaptureId::UsbPage => "UI-CAP-013",
-            CaptureId::RemotePage => "UI-CAP-014",
-            CaptureId::MonitorPage => "UI-CAP-015",
-        };
-        let img_path = std::path::PathBuf::from(mac_dir).join(format!("{}.png", capture_raw));
-        let pic = gtk::Picture::for_filename(&img_path);
-        pic.set_can_shrink(false);
-        return pic.upcast();
-    }
-
     if capture.is_login() {
         build_login_scene(capture).upcast()
     } else {
@@ -433,13 +410,12 @@ fn build_login_scene(capture: CaptureId) -> gtk::Box {
         ])
         .build();
 
-    let fixed = gtk::Fixed::new();
-    fixed.set_size_request(CAPTURE_WIDTH, CAPTURE_HEIGHT);
-
-    let header = build_logo_header("Select sign-in method");
-    header.set_width_request(430);
-    fixed.put(&header, 348.0, 138.0);
-
+    let stack = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    stack.set_halign(gtk::Align::Center);
+    stack.set_valign(gtk::Align::Center);
+    stack.append(&build_logo_header("Select sign-in method"));
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(16)
@@ -475,14 +451,15 @@ fn build_login_scene(capture: CaptureId) -> gtk::Box {
         let error = gtk::Label::builder()
             .label("Verification failed. Re-check your Nebula ID or one-time sign-in code.")
             .wrap(true)
+            .max_width_chars(42)
             .xalign(0.0)
             .css_classes(vec!["baseline-login-error".to_string()])
             .build();
         card.append(&error);
     }
 
-    fixed.put(&card, 360.0, 304.0);
-    root.append(&fixed);
+    stack.append(&card);
+    root.append(&stack);
     root
 }
 
@@ -536,7 +513,14 @@ fn build_shell_scene(capture: CaptureId) -> gtk::Overlay {
     shell_content.set_valign(gtk::Align::Fill);
     shell_scene.add_overlay(&shell_content);
 
-    shell_content.append(&build_sidebar(capture));
+    // SwiftUI's explicit sidebar frame does not expand to a label's natural width.
+    let side = gtk::Overlay::new();
+    side.set_width_request(metrics.sidebar_width);
+    side.set_hexpand(false);
+    side.set_vexpand(true);
+    side.set_overflow(gtk::Overflow::Hidden);
+    side.add_overlay(&build_sidebar(capture));
+    shell_content.append(&side);
 
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -553,11 +537,21 @@ fn build_shell_scene(capture: CaptureId) -> gtk::Overlay {
         .margin_end(metrics.page_gutter_x)
         .margin_bottom(metrics.page_bottom_gutter)
         .hexpand(true)
-        .vexpand(true)
+        .vexpand(false)
+        .valign(gtk::Align::Start)
         .css_classes(vec!["baseline-page-content".to_string()])
         .build();
     page_content.append(&build_page_content(capture));
-    content.append(&page_content);
+    let viewport = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::External)
+        .propagate_natural_height(false)
+        .propagate_natural_width(false)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&page_content)
+        .build();
+    content.append(&viewport);
 
     shell_content.append(&content);
     root.append(&shell_scene);
@@ -579,7 +573,7 @@ fn build_logo_header(subtitle: &str) -> gtk::Box {
         .spacing(12)
         .halign(gtk::Align::Center)
         .build();
-    header.append(&build_brand_badge(72));
+    header.append(&skybridge_ui::components::capture_brand_badge(72));
 
     let title = gtk::Label::builder()
         .label("SkyBridge Compass")
@@ -592,20 +586,6 @@ fn build_logo_header(subtitle: &str) -> gtk::Box {
     header.append(&title);
     header.append(&subtitle);
     header
-}
-
-fn build_brand_badge(size: i32) -> gtk::Box {
-    let badge = gtk::Box::builder()
-        .width_request(size)
-        .height_request(size)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .css_classes(vec!["baseline-brand-badge".to_string()])
-        .build();
-    let icon = utils::brand_logo_image(((size as f32) * 0.54).round() as i32);
-    icon.add_css_class("baseline-brand-badge-icon");
-    badge.append(&icon);
-    badge
 }
 
 fn build_segmented(title: &str, selected: bool) -> gtk::Box {
@@ -626,6 +606,7 @@ fn build_segmented(title: &str, selected: bool) -> gtk::Box {
         .build();
     let label = gtk::Label::builder()
         .label(title)
+        .hexpand(true)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .css_classes(vec!["baseline-segment-label".to_string()])
@@ -665,6 +646,7 @@ fn build_primary_button(title: &str) -> gtk::Box {
         .build();
     let label = gtk::Label::builder()
         .label(title)
+        .hexpand(true)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .css_classes(vec!["baseline-primary-button-label".to_string()])
@@ -818,6 +800,9 @@ fn build_dashboard_page(capture: CaptureId) -> gtk::Box {
     controls.append(
         &gtk::Label::builder()
             .label("Compatibility / More Devices")
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(8)
             .xalign(0.0)
             .hexpand(true)
             .css_classes(vec!["baseline-dashboard-controls-label".to_string()])
@@ -827,12 +812,25 @@ fn build_dashboard_page(capture: CaptureId) -> gtk::Box {
     controls.append(&build_control_pill("Manual Co…", 92));
     controls.append(&build_search_pill("Search", 112));
     discover_content.append(&controls);
-    for name in ["Lza的MacBook Pro", "iPhone 16 Pro", "Ubuntu Studio"] {
-        discover_content.append(&build_dashboard_device_row(name));
+    if matches!(
+        capture,
+        CaptureId::DashboardDiscovering | CaptureId::DashboardConnectedStreaming
+    ) {
+        for name in ["Lza的MacBook Pro", "iPhone 16 Pro", "Ubuntu Studio"] {
+            discover_content.append(&build_dashboard_device_row(name));
+        }
     }
     let discover_panel =
         build_glass_panel("Discover Devices", Some("Scanning…"), &discover_content);
+    dashboard.top_left_slot.set_spacing(16);
     dashboard.top_left_slot.append(&discover_panel);
+    let codes = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    codes.set_homogeneous(true);
+    codes.append(&build_compact_card("My Connection Code", "QW9P7Z"));
+    codes.append(&build_compact_card("Enter Connection Code", "AB12CD"));
+    dashboard
+        .top_left_slot
+        .append(&build_glass_panel("Cross-Network Connection", None, &codes));
 
     let remote_panel_content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -848,6 +846,8 @@ fn build_dashboard_page(capture: CaptureId) -> gtk::Box {
         .build();
     let placeholder_icon = utils::image_from_icon_name("system-search-symbolic");
     placeholder_icon.set_pixel_size(54);
+    placeholder_icon.set_vexpand(true);
+    placeholder_icon.set_valign(gtk::Align::Center);
     placeholder_icon.add_css_class("baseline-dashboard-placeholder-icon");
     placeholder.append(&placeholder_icon);
     remote_panel_content.append(&placeholder);
@@ -864,7 +864,7 @@ fn build_dashboard_page(capture: CaptureId) -> gtk::Box {
 fn build_devices_page(capture: CaptureId) -> gtk::Box {
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(11)
+        .spacing(12)
         .build();
     if capture == CaptureId::DevicesEmpty {
         content.append(&build_empty_placeholder(
@@ -898,11 +898,11 @@ fn build_devices_page(capture: CaptureId) -> gtk::Box {
 fn build_transfers_page(capture: CaptureId) -> gtk::Box {
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(11)
+        .spacing(12)
         .build();
     if capture == CaptureId::TransfersEmpty {
         content.append(&build_empty_placeholder(
-            "folder-download-symbolic",
+            "system-search-symbolic",
             "No Transfers",
             "Completed and in-progress jobs appear here",
         ));
@@ -1012,137 +1012,60 @@ fn build_remote_page() -> gtk::Box {
         .spacing(16)
         .build();
 
-    let sessions = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .build();
-    sessions.append(&build_compact_card(
-        "Primary Session",
-        "MacBook Pro",
-        Some("Mac JSON • 2560×1600 • 60 fps"),
-    ));
-    sessions.append(&build_compact_card(
-        "Transport",
-        "Mac JSON +\nWebRTC",
-        Some("Mirrors the Apple smart-code flow."),
-    ));
-    sessions.append(&build_compact_card(
-        "Latency",
-        "18 ms",
-        Some("Mirrors the Apple smart-code flow."),
-    ));
+    let sessions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    sessions.set_homogeneous(true);
+    for (title, headline) in [
+        ("Primary Session", "MacBook Pro"),
+        ("Transport", "WebRTC + verified input"),
+        ("Latency", "18 ms"),
+    ] {
+        sessions.append(&build_compact_card(title, headline));
+    }
     page.append(&build_glass_panel(
         "Trusted Active Sessions",
-        Some("1 active"),
+        None,
         &sessions,
     ));
-
-    let preview_content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(14)
-        .build();
-    let preview_header = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let preview_copy = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .hexpand(true)
-        .build();
-    preview_copy.append(
-        &gtk::Label::builder()
-            .label("MacBook Pro")
-            .xalign(0.0)
-            .css_classes(vec!["baseline-preview-header-title".to_string()])
-            .build(),
-    );
-    preview_copy.append(
-        &gtk::Label::builder()
-            .label("Streaming with verified input")
-            .xalign(0.0)
-            .css_classes(vec!["baseline-preview-header-subtitle".to_string()])
-            .build(),
-    );
-    preview_header.append(&preview_copy);
-    preview_header.append(&build_preview_badge("60 FPS"));
-    preview_header.append(&build_preview_badge("Secure"));
-    preview_content.append(&preview_header);
-
-    let preview = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .height_request(360)
-        .halign(gtk::Align::Fill)
-        .valign(gtk::Align::Fill)
-        .css_classes(vec!["baseline-preview-box".to_string()])
-        .build();
-    preview.append(
-        &gtk::Label::builder()
-            .label("Streaming with verified input")
-            .justify(gtk::Justification::Center)
-            .css_classes(vec!["baseline-preview-title".to_string()])
-            .build(),
-    );
-    preview.append(
-        &gtk::Label::builder()
-            .label("Cross-network relay stable • low-latency pointer sync")
-            .justify(gtk::Justification::Center)
-            .wrap(true)
-            .max_width_chars(48)
-            .css_classes(vec!["baseline-preview-body".to_string()])
-            .build(),
-    );
-    preview_content.append(&preview);
-    page.append(&build_glass_panel(
-        "Preview",
-        Some("Verified live"),
-        &preview_content,
-    ));
+    let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    preview.set_height_request(360);
+    preview.add_css_class("baseline-preview-box");
+    let message = gtk::Label::new(Some("Streaming with verified input"));
+    message.add_css_class("baseline-preview-title");
+    message.set_vexpand(true);
+    message.set_valign(gtk::Align::Center);
+    preview.append(&message);
+    page.append(&build_glass_panel("Preview", None, &preview));
     page
 }
 
 fn build_monitor_page() -> gtk::Box {
-    let page = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(0)
-        .build();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(16)
-        .build();
-
-    let chips = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .homogeneous(true)
-        .build();
-    chips.append(&build_metric_chip(
-        "CPU",
-        "42%",
-        "emblem-system-symbolic",
-        "baseline-metric-orange",
-    ));
-    chips.append(&build_metric_chip(
-        "Memory",
-        "68%",
-        "memory-symbolic",
-        "baseline-metric-blue",
-    ));
-    chips.append(&build_metric_chip(
-        "Bandwidth",
-        "128 Mb/s",
-        "network-workgroup-symbolic",
-        "baseline-metric-green",
-    ));
-    chips.append(&build_metric_chip(
-        "Thermal",
-        "57°C",
-        "weather-clear-symbolic",
-        "baseline-metric-pink",
-    ));
-    content.append(&chips);
-
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    let metrics = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    metrics.set_homogeneous(true);
+    for (title, value, symbol, color) in [
+        (
+            "CPU",
+            "42%",
+            "emblem-system-symbolic",
+            "baseline-metric-orange",
+        ),
+        ("Memory", "68%", "memory-symbolic", "baseline-metric-blue"),
+        (
+            "Bandwidth",
+            "128 Mb/s",
+            "network-workgroup-symbolic",
+            "baseline-metric-green",
+        ),
+        (
+            "Thermal",
+            "57°C",
+            "weather-clear-symbolic",
+            "baseline-metric-pink",
+        ),
+    ] {
+        metrics.append(&build_metric_card(title, value, symbol, color, false));
+    }
+    page.append(&metrics);
     let bars = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
@@ -1162,21 +1085,10 @@ fn build_monitor_page() -> gtk::Box {
         0.74,
         "baseline-metric-orange",
     ));
-    content.append(&bars);
-
-    let badges = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .build();
-    badges.append(&build_preview_badge("Overall health · Excellent"));
-    badges.append(&build_preview_badge("Load · 24%"));
-    badges.append(&build_preview_badge("Cooling · Nominal"));
-    content.append(&badges);
-
     page.append(&build_glass_panel(
         "Live Snapshot",
         Some("Active monitoring"),
-        &content,
+        &bars,
     ));
     page
 }
@@ -1213,6 +1125,9 @@ fn build_metric_card(
         .hexpand(true)
         .css_classes(vec!["baseline-metric-card".to_string()])
         .build();
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    column.set_halign(gtk::Align::Center);
+    column.set_vexpand(true);
     let icon_kind = match icon_name {
         "computer-symbolic" => CaptureIconKind::Display,
         "video-display-symbolic" => CaptureIconKind::Display,
@@ -1220,12 +1135,25 @@ fn build_metric_card(
         "emblem-ok-symbolic" => CaptureIconKind::CheckCircle,
         _ => CaptureIconKind::Gauge,
     };
-    let icon = build_capture_icon(icon_kind, 20, icon_color_for_class(accent_class));
+    let icon: gtk::Widget = if matches!(
+        icon_name,
+        "memory-symbolic"
+            | "network-workgroup-symbolic"
+            | "weather-clear-symbolic"
+            | "emblem-system-symbolic"
+    ) {
+        let image = utils::image_from_icon_name(icon_name);
+        image.set_pixel_size(20);
+        image.upcast()
+    } else {
+        build_capture_icon(icon_kind, 20, icon_color_for_class(accent_class)).upcast()
+    };
+    icon.set_halign(gtk::Align::Start);
     icon.add_css_class("baseline-metric-icon");
     icon.add_css_class(accent_class);
-    card.append(&icon);
-    card.append(&gtk::Box::builder().vexpand(true).build());
-    card.append(
+    column.append(&icon);
+    column.append(&gtk::Box::builder().vexpand(true).build());
+    column.append(
         &gtk::Label::builder()
             .label(title)
             .xalign(0.0)
@@ -1245,14 +1173,15 @@ fn build_metric_card(
             },
         ])
         .build();
-    card.append(&value_label);
+    column.append(&value_label);
+    card.append(&column);
     card
 }
 
 fn build_ambient_hero() -> gtk::Box {
     let hero = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(24)
+        .spacing(8)
         .height_request(164)
         .css_classes(vec!["baseline-ambient-hero".to_string()])
         .build();
@@ -1260,7 +1189,6 @@ fn build_ambient_hero() -> gtk::Box {
     let left = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(10)
-        .hexpand(true)
         .build();
     let location_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1276,6 +1204,7 @@ fn build_ambient_hero() -> gtk::Box {
             .css_classes(vec!["baseline-ambient-location".to_string()])
             .build(),
     );
+    left.set_valign(gtk::Align::Center);
     left.append(&location_row);
     left.append(
         &gtk::Label::builder()
@@ -1285,6 +1214,7 @@ fn build_ambient_hero() -> gtk::Box {
             .build(),
     );
     hero.append(&left);
+    hero.append(&gtk::Box::builder().hexpand(true).build());
 
     hero.append(
         &gtk::Label::builder()
@@ -1293,10 +1223,12 @@ fn build_ambient_hero() -> gtk::Box {
             .build(),
     );
 
+    hero.append(&gtk::Box::builder().hexpand(true).build());
     let metrics = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(24)
         .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
         .build();
     for (title, value) in [
         ("Humidity", "51%"),
@@ -1374,6 +1306,9 @@ fn build_control_pill(title: &str, width: i32) -> gtk::Box {
     pill.append(
         &gtk::Label::builder()
             .label(title)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .hexpand(true)
+            .halign(gtk::Align::Center)
             .css_classes(vec!["baseline-control-pill-label".to_string()])
             .build(),
     );
@@ -1441,7 +1376,7 @@ fn build_dashboard_device_row(title: &str) -> gtk::Box {
     row
 }
 
-fn build_compact_card(title: &str, headline: &str, note: Option<&str>) -> gtk::Box {
+fn build_compact_card(title: &str, headline: &str) -> gtk::Box {
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(10)
@@ -1451,6 +1386,7 @@ fn build_compact_card(title: &str, headline: &str, note: Option<&str>) -> gtk::B
     card.append(
         &gtk::Label::builder()
             .label(title)
+            .wrap(true)
             .xalign(0.0)
             .css_classes(vec!["baseline-compact-title".to_string()])
             .build(),
@@ -1463,16 +1399,14 @@ fn build_compact_card(title: &str, headline: &str, note: Option<&str>) -> gtk::B
             .css_classes(vec!["baseline-compact-headline".to_string()])
             .build(),
     );
-    if let Some(note) = note {
-        card.append(
-            &gtk::Label::builder()
-                .label(note)
-                .wrap(true)
-                .xalign(0.0)
-                .css_classes(vec!["baseline-compact-note".to_string()])
-                .build(),
-        );
-    }
+    card.append(
+        &gtk::Label::builder()
+            .label("Mirrors the Apple smart-code flow.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(vec!["baseline-compact-note".to_string()])
+            .build(),
+    );
     card
 }
 
@@ -1515,17 +1449,21 @@ fn build_empty_placeholder(icon_name: &str, title: &str, subtitle: &str) -> gtk:
         .valign(gtk::Align::Fill)
         .css_classes(vec!["baseline-empty-placeholder".to_string()])
         .build();
+    let stack = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    stack.set_vexpand(true);
+    stack.set_valign(gtk::Align::Center);
+    placeholder.append(&stack);
     let icon = utils::image_from_icon_name(icon_name);
-    icon.set_pixel_size(56);
+    icon.set_pixel_size(44);
     icon.add_css_class("baseline-empty-icon");
-    placeholder.append(&icon);
-    placeholder.append(
+    stack.append(&icon);
+    stack.append(
         &gtk::Label::builder()
             .label(title)
             .css_classes(vec!["baseline-empty-title".to_string()])
             .build(),
     );
-    placeholder.append(
+    stack.append(
         &gtk::Label::builder()
             .label(subtitle)
             .wrap(true)
@@ -1576,10 +1514,6 @@ fn build_transfer_row(title: &str, progress: f64, status: &str) -> gtk::Box {
     row
 }
 
-fn build_preview_badge(title: &str) -> gtk::Box {
-    build_preview_badge_with_class(title, "baseline-preview-badge")
-}
-
 fn build_preview_badge_with_class(title: &str, class_name: &str) -> gtk::Box {
     let badge = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1592,37 +1526,6 @@ fn build_preview_badge_with_class(title: &str, class_name: &str) -> gtk::Box {
             .build(),
     );
     badge
-}
-
-fn build_metric_chip(title: &str, value: &str, icon_name: &str, accent_class: &str) -> gtk::Box {
-    let chip = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .hexpand(true)
-        .css_classes(vec![
-            "baseline-metric-chip".to_string(),
-            accent_class.to_string(),
-        ])
-        .build();
-    let icon = utils::image_from_icon_name(icon_name);
-    icon.set_pixel_size(16);
-    icon.add_css_class("baseline-metric-chip-icon");
-    chip.append(&icon);
-    chip.append(
-        &gtk::Label::builder()
-            .label(title)
-            .xalign(0.0)
-            .css_classes(vec!["baseline-metric-chip-title".to_string()])
-            .build(),
-    );
-    chip.append(
-        &gtk::Label::builder()
-            .label(value)
-            .xalign(0.0)
-            .css_classes(vec!["baseline-metric-chip-value".to_string()])
-            .build(),
-    );
-    chip
 }
 
 fn build_monitor_bar(title: &str, value: f64, accent_class: &str) -> gtk::Box {
@@ -1682,6 +1585,7 @@ fn schedule_capture(
                         output_path.display(),
                         err
                     );
+                    std::process::exit(1);
                 }
                 app.quit();
             }
@@ -1704,17 +1608,18 @@ fn schedule_capture(
                     output_path.display(),
                     err
                 );
-                app.quit();
+                std::process::exit(2);
             }
         }
     });
 }
 
 fn capture_texture(widget: &gtk::Widget) -> Result<gdk::Texture, String> {
-    let width = CAPTURE_WIDTH;
-    let height = CAPTURE_HEIGHT;
-    if width <= 0 || height <= 0 {
-        return Err("widget not allocated yet".to_string());
+    let (width, height) = (widget.width(), widget.height());
+    if (width, height) != (CAPTURE_WIDTH, CAPTURE_HEIGHT) {
+        return Err(format!(
+            "capture surface is {width}×{height}, expected {CAPTURE_WIDTH}×{CAPTURE_HEIGHT} logical pixels"
+        ));
     }
 
     let native = widget

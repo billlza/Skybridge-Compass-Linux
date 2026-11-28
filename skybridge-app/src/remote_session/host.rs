@@ -1,5 +1,6 @@
 //! One Linux host worker owns capture, encoding, held input and optional system
 //! audio. Its release path runs before the capture/portal resources disappear.
+mod delivery;
 use super::*;
 use skybridge_core::remote::{
     CaptureConfig, CaptureRegion, CapturedFrame, DisplayServer, EncoderConfig, KeyEvent,
@@ -272,10 +273,63 @@ impl SessionRemote {
         Ok(())
     }
 }
+// Both peers may cap output resolution. Input coordinates remain relative to the full source display.
+fn frame_size(
+    source: (u32, u32),
+    requested: Option<(u32, u32)>,
+    local: Option<(u32, u32)>,
+) -> Result<(u32, u32), String> {
+    let (w, h) = source;
+    if !(2..=8192).contains(&w) || !(2..=8192).contains(&h) {
+        return Err("unsupported capture size".into());
+    }
+    let mut bounds = source;
+    for limit in [requested, local].into_iter().flatten() {
+        bounds.0 = bounds.0.min(limit.0);
+        bounds.1 = bounds.1.min(limit.1);
+    }
+    let size = if bounds.0 * h <= bounds.1 * w {
+        (bounds.0, bounds.0 * h / w)
+    } else {
+        (bounds.1 * w / h, bounds.1)
+    };
+    let even = (size.0 & !1, size.1 & !1);
+    if even.0 == 0 || even.1 == 0 {
+        return Err("video bounds cannot represent the selected screen".into());
+    }
+    Ok(even)
+}
+
+fn scale_frame(mut frame: CapturedFrame, size: (u32, u32)) -> Result<CapturedFrame, String> {
+    use image::{
+        RgbImage, RgbaImage,
+        imageops::{FilterType, resize},
+    };
+    let (w, h) = (frame.width, frame.height);
+    if (w, h) == size {
+        return Ok(frame);
+    }
+    let channels = frame.format.bytes_per_pixel();
+    if w as usize * h as usize * channels != frame.data.len() {
+        return Err("incomplete source frame".into());
+    }
+    let pixels = std::mem::take(&mut frame.data);
+    frame.data = if channels == 4 {
+        let image = RgbaImage::from_raw(w, h, pixels).ok_or("invalid four-channel source frame")?;
+        resize(&image, size.0, size.1, FilterType::Triangle).into_raw()
+    } else {
+        let image = RgbImage::from_raw(w, h, pixels).ok_or("invalid three-channel source frame")?;
+        resize(&image, size.0, size.1, FilterType::Triangle).into_raw()
+    };
+    (frame.width, frame.height) = size;
+    Ok(frame)
+}
+
 struct Resources {
     capturer: ScreenCapturer,
     frames: mpsc::Receiver<CapturedFrame>,
     encoder: UnifiedEncoder,
+    encoded_size: (u32, u32),
     input: Option<UnifiedInputHandler>,
     keys: BTreeSet<HidKey>,
     buttons: BTreeSet<u8>,
@@ -573,7 +627,21 @@ async fn prepare(
         screen.width,
         screen.height,
     );
+    let requested = match (config.width, config.height) {
+        (None, None) => None,
+        (Some(w), Some(h)) if (2..=8192).contains(&w) && (2..=8192).contains(&h) => {
+            Some((w as u32, h as u32))
+        }
+        _ => return Err("invalid requested video dimensions".into()),
+    };
+    let encoded_size = frame_size(
+        (screen.width, screen.height),
+        requested,
+        settings.remote_desktop.resolution.size(),
+    )?;
     let capture_config = CaptureConfig {
+        hardware_accel: settings.developer.media_hardware_acceleration,
+        capture_cursor: settings.remote_desktop.show_cursor,
         target_fps: settings
             .remote_desktop
             .framerate
@@ -588,6 +656,9 @@ async fn prepare(
         }),
         ..Default::default()
     };
+    let bitrate = settings
+        .remote_desktop
+        .video_bitrate_bps(config.video_compression_level)?;
     let frames = match capturer.start(&capture_config).await {
         Ok(frames) => frames,
         Err(error) => {
@@ -598,12 +669,29 @@ async fn prepare(
         }
     };
     let encoder_config = EncoderConfig {
+        codec: skybridge_core::remote::VideoCodec::H264,
+        preset: settings.remote_desktop.preset,
+        quality: settings.remote_desktop.quality,
+        hardware: if config.enable_hardware_acceleration {
+            settings.local_media_encoder()
+        } else {
+            skybridge_core::remote::HardwareEncoder::Software
+        },
         framerate: capture_config.target_fps,
         keyframe_interval: config.key_frame_interval as u32,
-        bitrate: settings
-            .remote_desktop
-            .bitrate_mbps
-            .saturating_mul(1_000_000),
+        bitrate,
+        max_bitrate: if settings.remote_desktop.bandwidth_limit_mbps == 0 {
+            EncoderConfig::default().max_bitrate
+        } else {
+            settings.remote_desktop.bandwidth_limit_mbps * 1_000_000
+        },
+        rate_control: if settings.remote_desktop.bandwidth_limit_mbps != 0
+            || settings.remote_desktop.adaptive_bitrate
+        {
+            skybridge_core::remote::RateControl::Vbr
+        } else {
+            EncoderConfig::default().rate_control
+        },
         ..Default::default()
     };
     let encoder = match UnifiedEncoder::new(encoder_config) {
@@ -619,6 +707,7 @@ async fn prepare(
         capturer,
         frames,
         encoder,
+        encoded_size,
         input: None,
         keys: BTreeSet::new(),
         buttons: BTreeSet::new(),
@@ -633,7 +722,7 @@ async fn prepare(
             .ok_or("capture ended before the first frame")?;
         resources
             .encoder
-            .initialize(first.width, first.height)
+            .initialize(encoded_size.0, encoded_size.1)
             .await
             .map_err(|e| e.to_string())?;
         if input_allowed {
@@ -700,6 +789,9 @@ async fn host_loop(
     if let Some((audio, _)) = resources.audio.as_ref() {
         audio.activate().map_err(|e| e.to_string())?;
     }
+    let mut sequence = first.frame_number;
+    let mut pacing = delivery::FrameDelivery::new(std::time::Instant::now());
+    let mut video_policy = state.runtime_settings.require_current()?.remote_desktop;
     let mut pending = Some(first);
     let mut policy = tokio::time::interval(Duration::from_millis(100));
     policy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -714,9 +806,10 @@ async fn host_loop(
                 let settings = state.runtime_settings.require_current()?;
                 if !settings.remote_desktop.allow_screen_sharing || (resources.input.is_some() && !settings.remote_desktop.allow_control)
                     || (config.clipboard_sync_enabled && !clipboard_allowed(&settings)) { return Err("host permission was revoked".into()); }
+                video_policy = settings.remote_desktop;
                 #[cfg(feature="audio")]
                 if let Some((audio,transcript)) = resources.audio.as_ref() {
-                    if !settings.remote_desktop.audio_redirection || !handle.media_binding_is_current(transcript).await { return Err("host audio authority was revoked or replaced".into()); }
+                    if !video_policy.audio_redirection || !handle.media_binding_is_current(transcript).await { return Err("host audio authority was revoked or replaced".into()); }
                     if let skybridge_core::media::AudioRuntimeState::Failed(reason) = audio.state() { return Err(reason); }
                 }
             }
@@ -730,12 +823,70 @@ async fn host_loop(
             frame = async { match pending.take() { Some(frame) => Some(frame), None => resources.frames.recv().await } } => {
                 let frame = frame.ok_or("capture frame stream ended unexpectedly")?;
                 if (frame.width,frame.height) != (resources.geometry.2,resources.geometry.3) { return Err("capture geometry changed; a new stream transaction is required".into()); }
+                // Drop a not-yet-encoded capture while the budget is occupied. The H.264
+                // reference chain and on-wire sequence remain contiguous.
+                let at = std::time::Instant::now();
+                if (video_policy.bandwidth_limit_mbps != 0 || video_policy.adaptive_bandwidth) && at < pacing.next_frame { continue; }
+                let ceiling = video_policy.video_bitrate_bps(config.video_compression_level)?;
+                let encoder = resources.encoder.config();
+                let bitrate = pacing.bitrate(at, encoder.bitrate, ceiling, video_policy.adaptive_bitrate);
+                let max_bitrate = if video_policy.bandwidth_limit_mbps > 0 {video_policy.bandwidth_limit_mbps*1_000_000} else {EncoderConfig::default().max_bitrate};
+                let rate_control = if video_policy.adaptive_bitrate || video_policy.bandwidth_limit_mbps > 0 {skybridge_core::remote::RateControl::Vbr} else {EncoderConfig::default().rate_control};
+                if bitrate != encoder.bitrate || max_bitrate != encoder.max_bitrate || rate_control != encoder.rate_control {
+                    let adjusted = EncoderConfig {bitrate, max_bitrate, rate_control, ..encoder.clone()};
+                    resources.encoder.update_config(&adjusted).map_err(|e|e.to_string())?;
+                }
+                let frame = scale_frame(frame, resources.encoded_size)?;
                 let encoded = resources.encoder.encode(&frame).await.map_err(|e| e.to_string())?;
                 if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) { return Ok(()); }
                 let payload = ScreenDataWire { width: encoded.width as i32, height: encoded.height as i32, image_data: encoded.data,
-                    timestamp: now()?, format: Some("h264".into()), is_sync_frame: Some(encoded.is_keyframe), sequence_number: Some(frame.frame_number) };
-                send(handle, RemoteMessageTypeWire::ScreenData, &payload).await?;
+                    timestamp: now()?, format: Some("h264".into()), is_sync_frame: Some(encoded.is_keyframe), sequence_number: Some(sequence) };
+                let sent_at = std::time::Instant::now();
+                let bytes = send_counted(handle, RemoteMessageTypeWire::ScreenData, &payload).await?;
+                pacing.delivered(sent_at,std::time::Instant::now(),bytes,video_policy.bandwidth_limit_mbps,video_policy.adaptive_bandwidth,resources.encoder.config().framerate);
+                sequence = sequence.checked_add(1).ok_or("screen sequence exhausted")?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod video_size_tests {
+    use super::*;
+
+    #[test]
+    fn output_caps_preserve_the_monitor_aspect_ratio_and_never_upscale() {
+        assert_eq!(
+            frame_size((3840, 2160), Some((1920, 1080)), Some((2560, 1440))).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            frame_size((1080, 1920), Some((1920, 1080)), None).unwrap(),
+            (606, 1080)
+        );
+        assert_eq!(
+            frame_size((1280, 720), Some((5120, 2880)), None).unwrap(),
+            (1280, 720)
+        );
+        assert!(frame_size((0, 1920), None, None).is_err());
+    }
+    #[test]
+    fn video_scaling_preserves_native_channel_order_and_frame_identity() {
+        use skybridge_core::remote::PixelFormat;
+        let f = CapturedFrame {
+            width: 4,
+            height: 4,
+            data: [2, 3, 4, 255].repeat(16),
+            format: PixelFormat::Bgra8888,
+            timestamp: 23,
+            frame_number: 9,
+            capture_latency_us: 10,
+        };
+        let out = scale_frame(f.clone(), (2, 2)).unwrap();
+        assert_eq!(out.data, [2, 3, 4, 255].repeat(4));
+        assert_eq!((out.frame_number, out.timestamp), (9, 23));
+        let mut incomplete = f;
+        incomplete.data.pop();
+        assert!(scale_frame(incomplete, (2, 2)).is_err());
     }
 }

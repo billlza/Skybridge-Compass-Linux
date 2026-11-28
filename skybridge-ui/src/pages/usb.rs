@@ -8,6 +8,12 @@ use crate::utils;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsbFunctionClasses {
+    pub adb: bool,
+    pub mass_storage: bool,
+}
+
 /// Kernel-reported inventory; attachment does not establish pairing or certification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsbDeviceSummary {
@@ -17,6 +23,7 @@ pub struct UsbDeviceSummary {
     pub product_id: u16,
     pub port: String,
     pub speed_mbps: Option<f64>,
+    pub functions: Option<UsbFunctionClasses>,
 }
 
 pub struct UsbContentModel<'a> {
@@ -80,6 +87,12 @@ pub fn default_usb_fixture_rows() -> [UsbRowModel<'static>; 3] {
 
 pub struct UsbPage {
     pub widget: gtk::Box,
+    pub header: gtk::Box,
+    pub refresh: gtk::Button,
+    last_scan: gtk::Label,
+    adb_count: gtk::Label,
+    storage_count: gtk::Label,
+    total_count: gtk::Label,
     top_status_label: gtk::Label,
     panel_summary: gtk::Label,
     device_list: gtk::Box,
@@ -114,16 +127,93 @@ impl UsbPage {
                 devices: &[],
             },
         );
-        content_parts.widget.set_margin_start(20);
-        content_parts.widget.set_margin_end(20);
-        content_parts.widget.set_margin_top(20);
-        content_parts.widget.set_margin_bottom(24);
-        content_parts.widget.set_valign(gtk::Align::Start);
-        scrolled.set_child(Some(&content_parts.widget));
+        let surface = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        surface.add_css_class("usb-management-content");
+        surface.set_valign(gtk::Align::Start);
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let title = gtk::Label::builder()
+            .label(utils::text("USB Management"))
+            .xalign(0.)
+            .hexpand(true)
+            .build();
+        title.add_css_class("title-2");
+        let title_column = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        title_column.set_hexpand(true);
+        title_column.append(&title);
+        let last_scan = gtk::Label::builder().xalign(0.).build();
+        last_scan.add_css_class("caption");
+        title_column.append(&last_scan);
+        let refresh = gtk::Button::new();
+        let caption = utils::localized_text("刷新", "Refresh", "更新");
+        let label = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        label.append(&utils::image_from_icon_name("view-refresh-symbolic"));
+        label.append(&gtk::Label::new(Some(caption)));
+        refresh.set_child(Some(&label));
+        refresh.add_css_class("settings-small-button");
+        refresh.update_property(&[gtk::accessible::Property::Label(caption)]);
+        refresh.set_tooltip_text(Some(utils::localized_text(
+            "刷新 USB 设备",
+            "Refresh USB devices",
+            "USB デバイスを更新",
+        )));
+        title_row.append(&title_column);
+        title_row.append(&refresh);
+        surface.append(&title_row);
+        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        cards.set_homogeneous(true);
+        let card = |caption: &str, icon: &str| {
+            let item = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            item.add_css_class("usb-stat-card");
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            let image = gtk::Image::from_icon_name(icon);
+            crate::theme::set_icon_size(&image, 17);
+            let value = gtk::Label::builder()
+                .label("—")
+                .hexpand(true)
+                .xalign(1.)
+                .build();
+            value.add_css_class("heading");
+            top.append(&image);
+            top.append(&value);
+            item.append(&top);
+            item.append(&gtk::Label::builder().label(caption).xalign(0.).build());
+            cards.append(&item);
+            value
+        };
+        let certification = card(
+            utils::localized_text("MFi 认证", "MFi certified", "MFi 認証"),
+            "security-high-symbolic",
+        );
+        certification.set_tooltip_text(Some(utils::localized_text(
+            "Linux USB 清单未提供认证信息",
+            "Certification is not exposed by the Linux USB inventory",
+            "Linux の USB 情報では認証の有無を確認できません",
+        )));
+        let adb_count = card(
+            utils::localized_text("Android 调试接口", "Android debugging", "Android デバッグ"),
+            "phone-symbolic",
+        );
+        let storage_count = card(
+            utils::localized_text("存储设备", "Storage devices", "ストレージ"),
+            "drive-harddisk-symbolic",
+        );
+        let total_count = card(
+            utils::localized_text("设备总数", "Attached devices", "デバイス総数"),
+            "drive-removable-media-symbolic",
+        );
+        surface.append(&cards);
+        surface.append(&content_parts.widget);
+        scrolled.set_child(Some(&surface));
         root.append(&scrolled);
 
         Self {
             widget: root,
+            header: header.header,
+            refresh,
+            last_scan,
+            adb_count,
+            storage_count,
+            total_count,
             top_status_label,
             panel_summary: content_parts.panel_summary,
             device_list: content_parts.device_list,
@@ -144,7 +234,7 @@ impl UsbPage {
             .build();
 
         let icon = gtk::Image::from_icon_name("drive-removable-media-symbolic");
-        icon.set_pixel_size(32);
+        crate::theme::set_icon_size(&icon, 32);
         icon.add_css_class("dim-label");
 
         let title_box = gtk::Box::builder()
@@ -218,6 +308,9 @@ impl UsbPage {
     }
 
     pub fn set_unavailable(&self) {
+        for value in [&self.adb_count, &self.storage_count, &self.total_count] {
+            value.set_text("—");
+        }
         while let Some(child) = self.device_list.first_child() {
             self.device_list.remove(&child);
         }
@@ -229,11 +322,39 @@ impl UsbPage {
             .set_text(utils::text("USB inventory unavailable"));
     }
 
+    /// Record completion of a real sysfs read even when the inventory is unchanged.
+    pub fn scan_completed(&self) {
+        let stamp = gtk::glib::DateTime::now_local().and_then(|date| date.format("%H:%M:%S"));
+        match stamp {
+            Ok(time) => self.last_scan.set_text(&format!(
+                "{}  {}",
+                utils::localized_text("上次扫描", "Last scanned", "最終スキャン"),
+                time
+            )),
+            Err(_) => self.last_scan.set_text(utils::localized_text(
+                "扫描时间不可用",
+                "Scan time unavailable",
+                "スキャン時刻を取得できません",
+            )),
+        }
+    }
+
     pub fn set_last_scan(&self, text: &str) {
         self.top_status_label.set_text(text);
     }
 
     pub fn update_devices(&self, devices: &[UsbDeviceSummary]) {
+        let count = |matches: fn(UsbFunctionClasses) -> bool| {
+            devices
+                .iter()
+                .try_fold(0usize, |total, device| {
+                    Some(total + usize::from(matches(device.functions?)))
+                })
+                .map_or_else(|| "—".to_owned(), |n| n.to_string())
+        };
+        self.adb_count.set_text(&count(|v| v.adb));
+        self.storage_count.set_text(&count(|v| v.mass_storage));
+        self.total_count.set_text(&devices.len().to_string());
         while let Some(child) = self.device_list.first_child() {
             self.device_list.remove(&child);
         }

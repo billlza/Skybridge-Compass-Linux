@@ -97,18 +97,18 @@ fn shell_metrics(variant: ShellVariant, sidebar_width: i32) -> ShellMetrics {
             footer_avatar: crate::theme::px(36),
             brand_copy_width: (sidebar_width - crate::theme::px(96)).max(crate::theme::px(160)),
             nav_label_width: (sidebar_width - crate::theme::px(96)).max(crate::theme::px(160)),
-            nav_wrap: true,
+            nav_wrap: false,
         },
         ShellVariant::Capture => ShellMetrics {
             header_spacing: 12,
             header_height: layout.topbar_height,
             action_spacing: 10,
             nav_gap: 8,
-            nav_margin_top: 16,
+            nav_margin_top: 18,
             nav_margin_bottom: 8,
             footer_spacing: 10,
             footer_avatar: 34,
-            brand_copy_width: (sidebar_width - 120).max(124),
+            brand_copy_width: (sidebar_width - 86).max(124),
             nav_label_width: (sidebar_width - 116).max(128),
             nav_wrap: true,
         },
@@ -194,6 +194,20 @@ pub fn build_shell_header_with_variant(
     status_text: &str,
     status_class: &str,
 ) -> ShellHeader {
+    shell_header(variant, title, status_text, status_class, true)
+}
+
+pub fn dashboard_shell_header(status_text: &str, status_class: &str) -> ShellHeader {
+    shell_header(ShellVariant::Runtime, "", status_text, status_class, false)
+}
+
+fn shell_header(
+    variant: ShellVariant,
+    title: &str,
+    status_text: &str,
+    status_class: &str,
+    show_heading: bool,
+) -> ShellHeader {
     let metrics = shell_metrics(variant, shell_layout_metrics(variant).sidebar_width);
     let header = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -224,20 +238,12 @@ pub fn build_shell_header_with_variant(
         ShellVariant::Runtime => {
             let app_icon = utils::brand_logo_image(24);
             app_icon.add_css_class("page-brand-icon");
-            header.append(&app_icon);
+            if show_heading {
+                header.append(&app_icon);
+            }
         }
         ShellVariant::Capture => {
-            let badge = gtk::Box::builder()
-                .width_request(22)
-                .height_request(22)
-                .halign(gtk::Align::Center)
-                .valign(gtk::Align::Center)
-                .css_classes(vec!["baseline-brand-badge".to_string()])
-                .build();
-            let app_icon = utils::brand_logo_image(12);
-            app_icon.add_css_class("baseline-brand-badge-icon");
-            badge.append(&app_icon);
-            header.append(&badge);
+            header.append(&capture_brand_badge(22));
         }
     }
 
@@ -249,7 +255,9 @@ pub fn build_shell_header_with_variant(
             ShellVariant::Capture => "baseline-topbar-title".to_string(),
         }])
         .build();
-    header.append(&title_label);
+    if show_heading {
+        header.append(&title_label);
+    }
 
     let spacer = gtk::Box::builder().hexpand(true).build();
     header.append(&spacer);
@@ -288,15 +296,34 @@ pub fn build_shell_header_with_variant(
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "page-status".to_string(),
-            ShellVariant::Capture => "baseline-status-chip-label".to_string(),
+            ShellVariant::Capture => "baseline-topbar-status".to_string(),
         }])
         .build();
+    if matches!(variant, ShellVariant::Capture) {
+        status_capsule.add_css_class("baseline-plain-status");
+    }
     status_capsule.append(&status_dot);
     status_capsule.append(&status_label);
     actions_box.append(&status_capsule);
 
-    let theme_button = build_theme_button(variant);
-    actions_box.append(&theme_button);
+    if matches!(variant, ShellVariant::Capture) {
+        // The deterministic Mac scene supplies a 120 FPS measurement and a notification icon.
+        // Live measurements and notifications come from the dashboard controller.
+        let fps = gtk::Label::new(Some("120 FPS"));
+        fps.add_css_class("baseline-status-chip");
+        fps.add_css_class("baseline-status-chip-label");
+        actions_box.append(&fps);
+        actions_box.append(&build_icon_button(
+            variant,
+            "bell-symbolic",
+            "Notifications",
+        ));
+        actions_box.append(&build_icon_button(
+            variant,
+            "network-wireless-signal-excellent-symbolic",
+            "Connection status",
+        ));
+    }
 
     header.append(&actions_box);
 
@@ -320,13 +347,9 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         .orientation(gtk::Orientation::Vertical)
         .width_request(model.width_request)
         .build();
-    widget.set_size_request(model.width_request, -1);
     if matches!(variant, ShellVariant::Runtime) {
-        crate::theme::register_scaled_size(
-            &widget,
-            Some(crate::theme::unscale(model.width_request)),
-            None,
-        );
+        widget.set_width_request(-1);
+        widget.add_css_class("sidebar-expanded");
     }
     widget.set_halign(gtk::Align::Start);
     widget.set_hexpand(false);
@@ -341,13 +364,10 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
             ShellVariant::Capture => "baseline-sidebar".to_string(),
         }])
         .build();
-    surface.set_size_request(model.width_request, -1);
     if matches!(variant, ShellVariant::Runtime) {
-        crate::theme::register_scaled_size(
-            &surface,
-            Some(crate::theme::unscale(model.width_request)),
-            None,
-        );
+        surface.set_width_request(-1);
+        surface.add_css_class("sidebar-expanded");
+        surface.set_overflow(gtk::Overflow::Hidden);
     }
     surface.set_halign(gtk::Align::Start);
     surface.set_hexpand(false);
@@ -366,6 +386,10 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         .margin_top(inner_inset)
         .margin_bottom(inner_inset)
         .build();
+    if matches!(variant, ShellVariant::Runtime) {
+        content.set_width_request(-1);
+        content.set_halign(gtk::Align::Fill);
+    }
     surface.append(&content);
 
     let header = gtk::Box::builder()
@@ -400,17 +424,7 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
             header_row.append(&app_icon);
         }
         ShellVariant::Capture => {
-            let badge = gtk::Box::builder()
-                .width_request(38)
-                .height_request(38)
-                .halign(gtk::Align::Center)
-                .valign(gtk::Align::Center)
-                .css_classes(vec!["baseline-brand-badge".to_string()])
-                .build();
-            let app_icon = utils::brand_logo_image(21);
-            app_icon.add_css_class("baseline-brand-badge-icon");
-            badge.append(&app_icon);
-            header_row.append(&badge);
+            header_row.append(&capture_brand_badge(38));
         }
     }
 
@@ -473,6 +487,17 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
     if matches!(variant, ShellVariant::Runtime) {
         app_subtitle.add_css_class("dim-label");
         device_info.add_css_class("dim-label");
+    } else {
+        // Keep both lines of the reference host name, including its processor.
+        // Constrain the brand column to the space left by badge, gap and insets.
+        header_text.set_width_request(-1);
+        header_text.set_hexpand(true);
+        app_title.set_max_width_chars(-1);
+        app_subtitle.set_max_width_chars(26);
+        device_info.set_wrap(true);
+        device_info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        device_info.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        device_info.set_max_width_chars(24);
     }
 
     header_text.append(&app_title);
@@ -550,8 +575,10 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         .build();
     avatar_button.add_css_class("flat");
     avatar_button.add_css_class("sidebar-avatar-button");
-    avatar_button.set_action_name(Some("app.navigate"));
-    avatar_button.set_action_target_value(Some(&"settings".to_variant()));
+    if matches!(variant, ShellVariant::Runtime) {
+        avatar_button.set_action_name(Some("app.navigate"));
+        avatar_button.set_action_target_value(Some(&"settings".to_variant()));
+    }
     footer.append(&avatar_button);
 
     let user_info = gtk::Box::builder()
@@ -599,6 +626,112 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
     footer.append(&settings_button);
     content.append(&footer);
 
+    if matches!(variant, ShellVariant::Runtime) {
+        footer.set_orientation(gtk::Orientation::Vertical);
+        footer.set_spacing(3);
+        footer.remove(&user_info);
+        avatar_button.set_child(gtk::Widget::NONE);
+        let profile = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        avatar.set_halign(gtk::Align::Center);
+        profile.append(&avatar);
+        user_info.set_hexpand(true);
+        profile.append(&user_info);
+        let chevron = gtk::Image::from_icon_name("go-next-symbolic");
+        chevron.add_css_class("dim-label");
+        profile.append(&chevron);
+        avatar_button.set_child(Some(&profile));
+        avatar_button.add_css_class("sidebar-account");
+        settings_button.set_halign(gtk::Align::End);
+        settings_button.add_css_class("sidebar-quick-actions");
+        nav_box.set_width_request(-1);
+        nav_box.set_halign(gtk::Align::Fill);
+        header.set_width_request(-1);
+        footer.set_width_request(-1);
+        let toggle = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .has_frame(false)
+            .halign(gtk::Align::End)
+            .build();
+        toggle.set_tooltip_text(Some(utils::localized_text(
+            "收起侧栏",
+            "Collapse sidebar",
+            "サイドバーを折りたたむ",
+        )));
+        toggle.add_css_class("sidebar-toggle");
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        title_row.add_css_class("sidebar-titlebar");
+        let window_controls = gtk::WindowControls::new(gtk::PackType::Start);
+        // GTK follows the desktop decoration layout and updates this group when it changes.
+        title_row.append(&window_controls);
+        let title_spacer = gtk::Box::builder().hexpand(true).build();
+        window_controls.set_halign(gtk::Align::Start);
+        title_row.append(&title_spacer);
+        title_row.append(&toggle);
+        let handle = gtk::WindowHandle::new();
+        handle.set_child(Some(&title_row));
+        content.prepend(&handle);
+        let labels: Vec<_> = nav_buttons
+            .values()
+            .filter_map(|button| {
+                button.set_width_request(-1);
+                button.child().and_then(|row| row.last_child())
+            })
+            .collect();
+        // Weak widget references keep the shell releasable when its window closes.
+        let root = widget.downgrade();
+        let material = surface.downgrade();
+        let settings = settings_button.downgrade();
+        toggle.connect_toggled(move |toggle| {
+            let compact = toggle.is_active();
+            for container in [root.upgrade(), material.upgrade()].into_iter().flatten() {
+                if compact {
+                    container.remove_css_class("sidebar-expanded");
+                    container.add_css_class("sidebar-compact");
+                } else {
+                    container.remove_css_class("sidebar-compact");
+                    container.add_css_class("sidebar-expanded");
+                }
+            }
+            // A desktop may put all three native controls on the left. Give
+            // them their own row at the compact width instead of hiding them.
+            title_row.set_orientation(if compact {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            title_spacer.set_visible(!compact);
+            toggle.set_halign(if compact {
+                gtk::Align::Center
+            } else {
+                gtk::Align::End
+            });
+            header_text.set_visible(!compact);
+            user_info.set_visible(!compact);
+            // Keep the avatar and settings reachable at both sidebar widths.
+            chevron.set_visible(!compact);
+            avatar_button.set_halign(if compact {
+                gtk::Align::Center
+            } else {
+                gtk::Align::Fill
+            });
+            if let Some(settings) = settings.upgrade() {
+                settings.set_halign(if compact {
+                    gtk::Align::Center
+                } else {
+                    gtk::Align::End
+                });
+            }
+            for label in &labels {
+                label.set_visible(!compact);
+            }
+            toggle.set_tooltip_text(Some(if compact {
+                utils::localized_text("展开侧栏", "Expand sidebar", "サイドバーを展開")
+            } else {
+                utils::localized_text("收起侧栏", "Collapse sidebar", "サイドバーを折りたたむ")
+            }));
+        });
+    }
+
     SidebarParts {
         avatar_picture,
         avatar_monogram: avatar_label,
@@ -608,24 +741,6 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         nav_buttons,
         settings_button,
         variant,
-    }
-}
-
-fn build_theme_button(variant: ShellVariant) -> gtk::Button {
-    if matches!(variant, ShellVariant::Capture) {
-        build_icon_button(
-            ShellVariant::Capture,
-            "network-wireless-signal-excellent-symbolic",
-            "Connection status",
-        )
-    } else {
-        let button = build_icon_button(
-            ShellVariant::Runtime,
-            "applications-graphics-symbolic",
-            "Cycle appearance mode",
-        );
-        button.set_action_name(Some("app.cycle-appearance"));
-        button
     }
 }
 
@@ -666,9 +781,28 @@ fn build_nav_item(
 
     let icon: gtk::Widget = match variant {
         ShellVariant::Runtime => {
-            let image = utils::image_from_icon_name(item.icon_name);
-            image.set_pixel_size(24);
+            // Use the same outlined shapes as the desktop reference in light and dark appearances.
+            let kind = capture_icon_kind(item.icon_name);
+            let accent = match item.id {
+                "dashboard" => (0.05, 0.52, 0.98),
+                "devices" => (0.16, 0.77, 0.35),
+                "usb" => (0.37, 0.33, 0.85),
+                "transfers" | "monitoring" => (0.95, 0.56, 0.12),
+                "remote" => (0.12, 0.69, 0.85),
+                _ => (0.54, 0.56, 0.59),
+            };
+            let image = gtk::DrawingArea::new();
+            image.set_halign(gtk::Align::Center);
+            image.set_valign(gtk::Align::Center);
+            image.set_can_target(false);
             image.add_css_class("nav-icon");
+            image.set_draw_func(move |area, cr, width, height| {
+                let selected = area
+                    .ancestor(gtk::Button::static_type())
+                    .is_some_and(|b| b.has_css_class("selected"));
+                let (r, g, b) = if selected { (1., 1., 1.) } else { accent };
+                draw_capture_icon(cr, kind, f64::from(width), f64::from(height), (r, g, b, 1.));
+            });
             image.upcast()
         }
         ShellVariant::Capture => {
@@ -687,13 +821,19 @@ fn build_nav_item(
         .label(item.label)
         .xalign(0.0)
         .hexpand(true)
-        .width_request(label_width)
+        .width_request(if matches!(variant, ShellVariant::Capture) {
+            -1
+        } else {
+            label_width
+        })
         .max_width_chars(if matches!(variant, ShellVariant::Capture) {
             18
         } else {
             28
         })
         .wrap(wrap)
+        .lines(2)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(vec![match variant {
             ShellVariant::Runtime => "nav-label".to_string(),
             ShellVariant::Capture => "baseline-nav-label".to_string(),
@@ -724,17 +864,28 @@ fn build_nav_item(
         ShellVariant::Runtime => label_width + 52,
         // GTK width_request measures the content box. Capture rows already add 14px x-padding
         // in CSS, so we subtract that padding from the requested visual width.
-        ShellVariant::Capture => label_width + 24,
+        ShellVariant::Capture => -1,
     };
 
-    gtk::Button::builder()
+    let button = gtk::Button::builder()
+        .tooltip_text(item.label)
         .child(&content)
         .width_request(button_width)
         .halign(gtk::Align::Fill)
         .hexpand(true)
         .css_classes(classes)
         .has_frame(false)
-        .build()
+        .build();
+    if matches!(variant, ShellVariant::Runtime) {
+        button.update_property(&[gtk::accessible::Property::Label(item.label)]);
+        let icon = icon.downgrade();
+        button.connect_css_classes_notify(move |_| {
+            if let Some(icon) = icon.upgrade() {
+                icon.queue_draw();
+            }
+        });
+    }
+    button
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -770,6 +921,29 @@ fn capture_icon_kind(icon_name: &str) -> CaptureIconKind {
         "wifi" | "network-wireless-signal-excellent-symbolic" => CaptureIconKind::Wifi,
         _ => CaptureIconKind::Gear,
     }
+}
+
+/// Draw the settings glyph at the same logical size in the heading and category list.
+pub fn settings_gear(size: i32, accent: bool) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::new();
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    crate::theme::register_scaled_size(&icon, Some(size), Some(size));
+    icon.set_draw_func(move |_, cr, width, height| {
+        let color = if accent {
+            (0.08, 0.51, 0.95, 1.)
+        } else {
+            (0.62, 0.65, 0.69, 1.)
+        };
+        draw_capture_icon(
+            cr,
+            CaptureIconKind::Gear,
+            f64::from(width),
+            f64::from(height),
+            color,
+        );
+    });
+    icon
 }
 
 fn build_capture_icon(
@@ -896,21 +1070,35 @@ fn draw_capture_icon(
             let _ = cr.fill();
         }
         CaptureIconKind::Gear => {
+            cr.set_line_width((size * 0.075).max(1.));
+            for tooth in 0..8 {
+                for (position, radius) in [
+                    (-0.5, 0.31),
+                    (-0.31, 0.31),
+                    (-0.21, 0.42),
+                    (0.21, 0.42),
+                    (0.31, 0.31),
+                ] {
+                    let angle = (f64::from(tooth) + position) * std::f64::consts::TAU / 8.;
+                    let (y, x) = angle.sin_cos();
+                    let (x, y) = (size * (0.5 + x * radius), size * (0.5 + y * radius));
+                    if tooth == 0 && position == -0.5 {
+                        cr.move_to(x, y);
+                    } else {
+                        cr.line_to(x, y);
+                    }
+                }
+            }
+            cr.close_path();
+            let _ = cr.stroke();
             cr.arc(
                 size * 0.5,
                 size * 0.5,
-                size * 0.18,
-                0.0,
+                size * 0.14,
+                0.,
                 std::f64::consts::TAU,
             );
             let _ = cr.stroke();
-            for i in 0..8 {
-                let angle = (i as f64) * std::f64::consts::TAU / 8.0;
-                let (sin, cos) = angle.sin_cos();
-                cr.move_to(size * (0.5 + cos * 0.28), size * (0.5 + sin * 0.28));
-                cr.line_to(size * (0.5 + cos * 0.4), size * (0.5 + sin * 0.4));
-                let _ = cr.stroke();
-            }
         }
         CaptureIconKind::Bell => {
             cr.move_to(size * 0.28, size * 0.68);
@@ -977,4 +1165,160 @@ fn draw_round_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
         3.0 * std::f64::consts::FRAC_PI_2,
     );
     cr.close_path();
+}
+
+/// Keep the native title buttons at their desktop-selected edges. Fullscreen
+/// is a separate window action from the window manager's maximize operation.
+pub fn desktop_titlebar<W: IsA<gtk::ApplicationWindow>>(
+    window: &W,
+    page_headers: &impl IsA<gtk::Widget>,
+) -> gtk::WindowHandle {
+    let window = window.upcast_ref::<gtk::ApplicationWindow>();
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    page_headers.set_hexpand(true);
+    bar.append(page_headers);
+    let full = gtk::Button::builder()
+        .has_frame(false)
+        .valign(gtk::Align::Center)
+        .action_name("win.toggle-fullscreen")
+        .build();
+    full.add_css_class("window-fullscreen-control");
+    let sync = |button: &gtk::Button, fullscreen: bool| {
+        let (icon, title) = if fullscreen {
+            (
+                "view-restore-symbolic",
+                utils::localized_text("退出全屏", "Leave fullscreen", "全画面表示を終了"),
+            )
+        } else {
+            (
+                "view-fullscreen-symbolic",
+                utils::localized_text("进入全屏", "Enter fullscreen", "全画面表示"),
+            )
+        };
+        button.set_icon_name(icon);
+        button.set_tooltip_text(Some(title));
+        button.update_property(&[gtk::accessible::Property::Label(title)]);
+    };
+    sync(&full, window.is_fullscreen());
+    let button = full.downgrade();
+    window.connect_fullscreened_notify(move |w| {
+        if let Some(button) = button.upgrade() {
+            sync(&button, w.is_fullscreen())
+        }
+    });
+    let action = gtk::gio::SimpleAction::new("toggle-fullscreen", None);
+    let weak = window.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(w) = weak.upgrade() {
+            if w.is_fullscreen() {
+                w.unfullscreen()
+            } else {
+                w.fullscreen()
+            }
+        }
+    });
+    window.add_action(&action);
+    if let Some(app) = window.application() {
+        app.set_accels_for_action("win.toggle-fullscreen", &["F11"]);
+    }
+    bar.append(&full);
+    bar.append(&gtk::WindowControls::new(gtk::PackType::End));
+    let handle = gtk::WindowHandle::new();
+    handle.set_child(Some(&bar));
+    handle
+}
+
+/// The archived scenes use a blue Asia-Pacific globe. The live product uses
+/// the application icon; both retain their own intrinsic size at every scale.
+pub fn capture_brand_badge(size: i32) -> gtk::DrawingArea {
+    use gtk::cairo::LinearGradient;
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.set_draw_func(move |_, cr, w, h| {
+        let side = f64::from(w.min(h));
+        cr.translate((f64::from(w) - side) / 2., (f64::from(h) - side) / 2.);
+        cr.scale(side, side);
+        draw_round_rect(cr, 0.01, 0.01, 0.98, 0.98, 0.28);
+        let material = LinearGradient::new(0., 0., 1., 1.);
+        material.add_color_stop_rgba(0., 1., 1., 1., 0.94);
+        material.add_color_stop_rgba(1., 0.02, 0.43, 1., 0.26);
+        if cr.set_source(&material).is_err() {
+            return;
+        }
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.03, 0.43, 1., 0.35);
+        cr.set_line_width(1. / side);
+        let _ = cr.stroke();
+        cr.translate(0.29, 0.29);
+        cr.scale(0.42, 0.42);
+        cr.arc(0.5, 0.5, 0.49, 0., std::f64::consts::TAU);
+        let water = LinearGradient::new(0., 0., 1., 1.);
+        water.add_color_stop_rgb(0., 0.58, 0.43, 0.30);
+        water.add_color_stop_rgb(0.52, 0.15, 0.48, 0.95);
+        water.add_color_stop_rgb(1., 0.09, 0.68, 0.68);
+        if cr.set_source(&water).is_err() {
+            return;
+        }
+        let _ = cr.fill_preserve();
+        cr.clip();
+        cr.set_source_rgba(0.90, 0.96, 1., 0.97);
+        // East Asia, the island arc, and Australia in the globe's local space.
+        for land in [
+            &[
+                (0.09, 0.16),
+                (0.36, 0.03),
+                (0.60, 0.06),
+                (0.58, 0.16),
+                (0.70, 0.18),
+                (0.65, 0.29),
+                (0.54, 0.29),
+                (0.53, 0.40),
+                (0.45, 0.52),
+                (0.37, 0.49),
+                (0.36, 0.59),
+                (0.29, 0.50),
+                (0.28, 0.39),
+                (0.21, 0.42),
+                (0.16, 0.35),
+                (0.08, 0.33),
+            ][..],
+            &[
+                (0.72, 0.28),
+                (0.75, 0.25),
+                (0.73, 0.35),
+                (0.65, 0.42),
+                (0.66, 0.36),
+            ][..],
+            &[
+                (0.38, 0.58),
+                (0.51, 0.63),
+                (0.57, 0.59),
+                (0.62, 0.63),
+                (0.58, 0.68),
+                (0.44, 0.67),
+            ][..],
+            &[
+                (0.57, 0.74),
+                (0.69, 0.69),
+                (0.74, 0.73),
+                (0.81, 0.70),
+                (0.87, 0.80),
+                (0.82, 0.89),
+                (0.72, 0.90),
+                (0.65, 0.86),
+                (0.54, 0.86),
+            ][..],
+        ] {
+            cr.move_to(land[0].0, land[0].1);
+            for &(x, y) in &land[1..] {
+                cr.line_to(x, y);
+            }
+            cr.close_path();
+            let _ = cr.fill();
+        }
+    });
+    area
 }

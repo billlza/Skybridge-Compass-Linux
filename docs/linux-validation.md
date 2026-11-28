@@ -156,6 +156,21 @@ pixels, software H.264 encoding and decoding, actual GTK search/settings signals
 the user-facing graceful Quit action. It does not substitute a UI fixture for
 normal app startup.
 
+On a Durham host with Xvfb and xkbcomp in a private dependency prefix, point
+`SKYBRIDGE_XVFB`, `SKYBRIDGE_XKBCOMP` and `SKYBRIDGE_DISPLAY_PROOT` at the
+three installed executables. From the checkout root, use the following entry point.
+
+```sh
+PATH="$PWD/scripts/private-x11:$PATH" SKYBRIDGE_RUNTIME_PROFILE=release bash scripts/native-runtime-check.sh
+```
+
+The adapter maps xkbcomp for the X server. The product runs directly on the host.
+The gate first launches the release executable with empty configuration, data and
+cache directories and its own session bus and keyring. It checks the first window,
+both window sizes and normal exit. A second clean profile runs the credential,
+media and GUI probes. Both invocations must pass on their first attempt. The
+release log retains the first failure and process exit status.
+
 NCC validation uses Slurm CPU nodes and a user-owned dependency prefix; no NCC
 system packages are installed. SSH X11 forwarding to XQuartz was also observed
 working from a Slurm allocation. Forwarding a window does not establish Wayland
@@ -201,3 +216,71 @@ does not execute Apple's application lifecycle. Reproduce it with
 The remaining live file receipts, clipboard effects, keyboard effects, bilateral
 media sessions, revocation and final-head CI results still require qualification.
 Implementation presence is not a claim that those acceptance checks passed.
+
+## Desktop screenshot independence
+
+The capture executable draws GTK widgets for each state. Only the comparator
+receives the directory of Mac reference images. Before comparing the full
+manifest, `scripts/test_ui_capture_independence.py` renders the same GTK window
+twice and injects a colored reference in the second process. Both native outputs
+must contain the same nontrivial interface. Earlier reports made by showing the
+reference in a GTK Picture are invalid as evidence of visual parity. Retain
+genuine failed comparisons alongside the normal-window observations.
+
+## Desktop appearance and live weather
+
+Test the installed native program on a Linux desktop through its regular launcher.
+Capture the dashboard with the sidebar expanded and collapsed. Visit all seven pages,
+the account and quick-action menus, the notifications list and the theme picker.
+Exercise a theme, the glass and animation preferences, and a restart. In Settings,
+turn real-time weather off, then enable it from the dashboard. Record the city,
+source, observation time, refresh result and units. A visibility-derived air-quality
+estimate must retain its estimate label. Location permission denial and missing
+desktop portal service must be observable without inventing a local measurement.
+
+The native `live_provider_codes_match_the_mac_at_rest_and_in_motion` test passes
+provider codes through the dashboard render parameters and the Linux renderer. It
+compares both the initial frame and an animated frame of clear, cloud, rain, snow,
+fog, haze and thunder to the 14 Mac reference PNGs. Its error budget is an RGB
+mean absolute difference of 2/255 for each frame. Record the weather actually
+observed on the desktop separately from these repeatable scene tests.
+
+The Linux transfer view accepts a local selection or drop before a connection
+exists. Opening a folder scopes the subsequent file picker. Nothing is submitted
+until the user selects an authenticated recipient and presses Send. The batch
+retains that registration and advances only on the preceding file’s verified
+receipt. A failed file retains the unsent selection and its original registration.
+Exercise the chooser and history tab on the regular window. The two batch
+regressions also cover a reused signaling ID and a missing receipt.
+
+## Next beta qualification with a Linux endpoint
+
+Use the supported beta candidate on Linux and its signed partner on macOS. Record
+the actual installed executables and the Q-Periapt runtime, the authenticated peer
+fingerprints, and the first result for each action. Issue a WebRTC code on each
+endpoint. For a fresh pairing reject unequal six-digit numbers and verify that
+neither trust store changed. Then accept matching numbers on both endpoints,
+remember the devices and cold-restart both. Each issuer must reconnect to the
+original fingerprint with zero repeat prompts. Transfer a file in both directions
+for each issuer. Match its transfer ID, original peer, source bytes and SHA-256,
+recipient readback, and verified sender receipt. Retain both endpoint records.
+A campus P2P result additionally requires an actually routable peer-to-peer LAN.
+Record a network isolation or untested case independently of WebRTC results.
+
+For each candidate, exercise “Disconnect device” on Linux and explicit disconnect
+on macOS in separate authenticated sessions. Read the status on both endpoints
+immediately and again after the 23-second router teardown deadline. The departing
+peer must disappear from the file picker, the local endpoint must report an ended
+or idle session, and the other endpoint must report an orderly departure. Also
+quit Linux normally while connected and check its process exit code and the Mac
+connection status. A Mac operator snapshot exposes both `readiness` and
+`connection_status`. Check both and `failure_class`, since readiness can return to
+idle while the window still reports a failure. Submitting an expired Linux
+selection must leave the current authenticated peer connected. Record deliberate
+unannounced transport loss separately and preserve the failure indication.
+
+On a validation profile with multiple admitted suites, compare automatic WebRTC
+selection with a single eligible PQC suite in Advanced settings. Record the
+negotiated suite for each issuer and restore the original selection. The
+selection is an additional restriction on the identity and the locally admitted
+runtime. A portable preferences document must preserve it and the local grants.

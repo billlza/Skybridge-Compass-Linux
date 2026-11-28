@@ -10,6 +10,8 @@ mod engine;
 mod inbound;
 mod incoming;
 mod keys;
+mod local_policy;
+pub use local_policy::{FileScanLevel, LocalFilePolicy, SleepLease};
 #[cfg(unix)]
 mod outgoing;
 mod server;
