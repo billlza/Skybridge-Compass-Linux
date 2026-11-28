@@ -6,13 +6,13 @@
 use super::credential_entry;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use keyring::Entry;
 use rand::RngExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use time::{SignedDuration, UtcDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Duration as TokioDuration;
@@ -21,7 +21,7 @@ use tracing::{debug, info};
 use super::session::{PERSISTED_SESSION_SCHEMA_VERSION, PersistedSession};
 use super::{AuthSession, NebulaId, NebulaIdGenerator, SessionToken, UserProfile};
 
-const SESSION_REFRESH_WINDOW: Duration = Duration::minutes(5);
+const SESSION_REFRESH_WINDOW: SignedDuration = SignedDuration::minutes(5);
 const MAX_AUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Authentication errors
@@ -379,8 +379,10 @@ struct UserResponse {
     email: Option<String>,
     phone: Option<String>,
     avatar_url: Option<String>,
-    created_at: DateTime<Utc>,
-    last_login: Option<DateTime<Utc>>,
+    #[serde(with = "crate::timestamp")]
+    created_at: UtcDateTime,
+    #[serde(default, with = "crate::timestamp::option")]
+    last_login: Option<UtcDateTime>,
 }
 
 /// Supabase auth response (token)
@@ -400,8 +402,10 @@ struct SupabaseUser {
     email: Option<String>,
     phone: Option<String>,
     user_metadata: Option<SupabaseUserMetadata>,
-    created_at: Option<DateTime<Utc>>,
-    last_sign_in_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    created_at: Option<UtcDateTime>,
+    #[serde(default, with = "crate::timestamp::option")]
+    last_sign_in_at: Option<UtcDateTime>,
 }
 
 /// Supabase user metadata (custom fields)
@@ -1105,9 +1109,20 @@ impl AuthenticationService {
         Ok(session)
     }
 
-    fn decode_timestamp(timestamp: i64, field: &str) -> Result<DateTime<Utc>, AuthError> {
-        DateTime::from_timestamp(timestamp, 0).ok_or_else(|| AuthError::PersistedSessionRejected {
-            reason: format!("persisted {field} timestamp is out of range"),
+    fn token_expiration(seconds: i64) -> Result<UtcDateTime, AuthError> {
+        UtcDateTime::now()
+            .checked_add(SignedDuration::seconds(seconds))
+            .filter(|instant| crate::timestamp::in_range(*instant))
+            .ok_or_else(|| {
+                AuthError::InvalidServerResponse("token lifetime is out of range".into())
+            })
+    }
+
+    fn decode_timestamp(timestamp: i64, field: &str) -> Result<UtcDateTime, AuthError> {
+        crate::timestamp::from_unix_seconds(timestamp).ok_or_else(|| {
+            AuthError::PersistedSessionRejected {
+                reason: format!("persisted {field} timestamp is out of range"),
+            }
         })
     }
 
@@ -1588,7 +1603,7 @@ impl AuthenticationService {
         fallback_email: Option<&str>,
     ) -> Result<AuthSession, AuthError> {
         let session_id = self.id_generator.generate_session_id()?;
-        let expires_at = Utc::now() + Duration::seconds(auth_response.expires_in);
+        let expires_at = Self::token_expiration(auth_response.expires_in)?;
         let token_type = Self::normalize_token_type(auth_response.token_type.as_deref());
         let token = SessionToken::new(
             auth_response.access_token,
@@ -1693,7 +1708,7 @@ impl AuthenticationService {
         let auth_response: AuthResponse = serde_json::from_slice(&response.body)?;
 
         let session_id = self.id_generator.generate_session_id()?;
-        let expires_at = Utc::now() + Duration::seconds(auth_response.expires_in);
+        let expires_at = Self::token_expiration(auth_response.expires_in)?;
 
         let user_profile = UserProfile {
             user_id: auth_response.user_id,
@@ -1771,7 +1786,7 @@ mod tests {
         response
     }
 
-    fn test_session(expires_at: DateTime<Utc>) -> AuthSession {
+    fn test_session(expires_at: UtcDateTime) -> AuthSession {
         AuthSession::new(
             NebulaId::parse("NEBULA-2026-000000000001").unwrap(),
             UserProfile {
@@ -1781,8 +1796,8 @@ mod tests {
                 email: Some("linux@example.com".to_string()),
                 phone: Some("+441234567890".to_string()),
                 avatar_url: Some("https://cdn.example.com/avatar.png".to_string()),
-                created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-                last_login: DateTime::from_timestamp(1_700_000_100, 0),
+                created_at: UtcDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+                last_login: Some(UtcDateTime::from_unix_timestamp(1_700_000_100).unwrap()),
             },
             SessionToken::new(
                 "access-token".to_string(),
@@ -2102,7 +2117,7 @@ mod tests {
 
     #[test]
     fn persisted_session_round_trip_preserves_authority_and_profile() {
-        let original = test_session(Utc::now() + Duration::hours(1));
+        let original = test_session(UtcDateTime::now() + SignedDuration::hours(1));
         let persisted = PersistedSession::from_session(&original, AUTHORITY.to_string());
         let encoded = serde_json::to_string(&persisted).unwrap();
         let restored = AuthenticationService::decode_persisted_session(&encoded, AUTHORITY)
@@ -2124,7 +2139,7 @@ mod tests {
 
     #[test]
     fn legacy_session_without_authority_is_explicitly_rejected() {
-        let original = test_session(Utc::now() + Duration::hours(1));
+        let original = test_session(UtcDateTime::now() + SignedDuration::hours(1));
         let persisted = PersistedSession::from_session(&original, AUTHORITY.to_string());
         let mut value = serde_json::to_value(persisted).unwrap();
         let object = value.as_object_mut().unwrap();
@@ -2143,7 +2158,7 @@ mod tests {
 
     #[test]
     fn persisted_session_from_another_authority_is_rejected() {
-        let original = test_session(Utc::now() + Duration::hours(1));
+        let original = test_session(UtcDateTime::now() + SignedDuration::hours(1));
         let persisted = PersistedSession::from_session(
             &original,
             "https://other-project.supabase.co".to_string(),
@@ -2166,7 +2181,7 @@ mod tests {
             Err(AuthError::PersistedSessionRejected { .. })
         ));
 
-        let original = test_session(Utc::now() + Duration::hours(1));
+        let original = test_session(UtcDateTime::now() + SignedDuration::hours(1));
         let mut persisted = PersistedSession::from_session(&original, AUTHORITY.to_string());
         persisted.created_at = None;
         let encoded = serde_json::to_string(&persisted).unwrap();
@@ -2187,10 +2202,20 @@ mod tests {
     }
 
     #[test]
+    fn unrepresentable_token_lifetimes_are_rejected_by_the_authority_response_parser() {
+        for limit in [i64::MIN, i64::MAX] {
+            assert!(matches!(
+                AuthenticationService::token_expiration(limit),
+                Err(AuthError::InvalidServerResponse(_))
+            ));
+        }
+    }
+
+    #[test]
     fn startup_refresh_window_includes_expired_and_near_expiry_tokens() {
-        let expired = test_session(Utc::now() - Duration::seconds(1));
-        let near_expiry = test_session(Utc::now() + Duration::minutes(1));
-        let fresh = test_session(Utc::now() + Duration::hours(1));
+        let expired = test_session(UtcDateTime::now() - SignedDuration::seconds(1));
+        let near_expiry = test_session(UtcDateTime::now() + SignedDuration::minutes(1));
+        let fresh = test_session(UtcDateTime::now() + SignedDuration::hours(1));
 
         assert!(expired.token.expires_within(SESSION_REFRESH_WINDOW));
         assert!(near_expiry.token.expires_within(SESSION_REFRESH_WINDOW));

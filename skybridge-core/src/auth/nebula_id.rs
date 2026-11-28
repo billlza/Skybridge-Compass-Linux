@@ -12,11 +12,11 @@
 //! [Timestamp: 41 bits | Datacenter: 5 bits | Worker: 5 bits | Sequence: 12 bits]
 //! ```
 
-use chrono::{Datelike, Local};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 /// Epoch start: 2025-01-01 00:00:00 UTC
 const EPOCH_MILLIS: u64 = 1735689600000;
@@ -44,6 +44,10 @@ pub enum NebulaIdError {
     /// The host clock is earlier than the Unix epoch and cannot produce a valid ID timestamp.
     #[error("System clock is earlier than the Unix epoch")]
     SystemClockBeforeUnixEpoch,
+
+    /// The host could not resolve its local calendar offset.
+    #[error("Unable to read the local calendar offset")]
+    LocalCalendarUnavailable,
 
     /// Clock moved backwards
     #[error("Clock moved backwards: last={last}, current={current}")]
@@ -360,7 +364,9 @@ impl NebulaIdGenerator {
             | state.sequence;
 
         // Match macOS/iOS behavior: year component comes from the local calendar.
-        let year = Local::now().year() as u16;
+        let year = OffsetDateTime::now_local()
+            .map_err(|_| NebulaIdError::LocalCalendarUnavailable)?
+            .year() as u16;
 
         Ok(NebulaId::new(raw, year))
     }

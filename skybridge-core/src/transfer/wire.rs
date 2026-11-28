@@ -7,8 +7,8 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use time::{UtcDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::inbound::{decode_sha256_hex, validate_transfer_id};
@@ -97,10 +97,8 @@ impl FileTransferMetadataWire {
     }
 
     /// Parses the sender timestamp as UTC, returning `None` when it is not RFC 3339.
-    pub fn parsed_timestamp(&self) -> Option<DateTime<Utc>> {
-        DateTime::parse_from_rfc3339(&self.timestamp)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
+    pub fn parsed_timestamp(&self) -> Option<UtcDateTime> {
+        UtcDateTime::parse(&self.timestamp, &Rfc3339).ok()
     }
 }
 
@@ -122,7 +120,7 @@ pub struct FileChunkPacketWire {
     /// Whether `data` is AEAD-encrypted.
     pub is_encrypted: bool,
     /// Sender timestamp encoded in the binary chunk header.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcDateTime,
     /// Twelve-byte AEAD nonce when the chunk is encrypted.
     pub aead_nonce: Option<Vec<u8>>,
     /// Sixteen-byte AEAD authentication tag when the chunk is encrypted.
@@ -385,8 +383,8 @@ where
             flags |= 0x02;
         }
         header.push(flags);
-        let ts = packet.timestamp.timestamp() as f64
-            + (packet.timestamp.timestamp_subsec_nanos() as f64 / 1_000_000_000.0);
+        let ts = packet.timestamp.unix_timestamp() as f64
+            + (packet.timestamp.nanosecond() as f64 / 1_000_000_000.0);
         header.extend_from_slice(&ts.to_le_bytes());
 
         self.stream.write_all(&header).await?;
@@ -687,7 +685,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<T> {
 }
 
 fn now_iso8601() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::timestamp::format_seconds(UtcDateTime::now())
 }
 
 fn map_serde_err(err: impl std::fmt::Display) -> std::io::Error {
@@ -756,7 +754,7 @@ fn read_f64(buf: &[u8], offset: &mut usize) -> [u8; 8] {
     read_u64(buf, offset)
 }
 
-fn parse_wire_timestamp(value: f64) -> std::io::Result<DateTime<Utc>> {
+fn parse_wire_timestamp(value: f64) -> std::io::Result<UtcDateTime> {
     if !value.is_finite() || value < 0.0 || value > i64::MAX as f64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -765,12 +763,14 @@ fn parse_wire_timestamp(value: f64) -> std::io::Result<DateTime<Utc>> {
     }
     let seconds = value.trunc() as i64;
     let nanos = (value.fract() * 1_000_000_000.0).round() as u32;
-    DateTime::<Utc>::from_timestamp(seconds, nanos).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "chunk timestamp is outside the supported range",
-        )
-    })
+    crate::timestamp::from_unix_seconds(seconds)
+        .and_then(|instant| instant.replace_nanosecond(nanos).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunk timestamp is outside the supported range",
+            )
+        })
 }
 
 #[cfg(test)]
@@ -818,7 +818,7 @@ mod tests {
             checksum: "private-chunk-checksum".to_string(),
             is_compressed: false,
             is_encrypted: true,
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
             aead_nonce: Some(b"private-nonce".to_vec()),
             aead_tag: Some(b"private-auth-tag".to_vec()),
         };
@@ -935,7 +935,7 @@ mod tests {
             data,
             is_compressed: false,
             is_encrypted: true,
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
             aead_nonce: Some(vec![0; 11]),
             aead_tag: Some(vec![0; 16]),
         };
@@ -958,7 +958,7 @@ mod tests {
             data: data.clone(),
             is_compressed: false,
             is_encrypted: false,
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
             aead_nonce: None,
             aead_tag: None,
         };

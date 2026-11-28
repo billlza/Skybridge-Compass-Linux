@@ -1,10 +1,10 @@
 //! File Transfer Types
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use time::UtcDateTime;
 
 /// Transfer direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,9 +100,11 @@ pub struct TransferManifest {
     /// Compression strategy used
     pub compression: CompressionStrategy,
     /// Created timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: UtcDateTime,
     /// Last updated timestamp
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub updated_at: UtcDateTime,
     /// File BLAKE3 hash (computed after all chunks verified)
     pub file_hash: Option<String>,
 }
@@ -142,7 +144,7 @@ impl TransferManifest {
             );
         }
 
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         Self {
             transfer_id,
             metadata,
@@ -248,7 +250,7 @@ impl TransferManifest {
             chunk.compressed = compressed;
             chunk.compressed_size = compressed_size;
         }
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
     }
 
     /// Get next pending chunk index
@@ -361,9 +363,11 @@ pub struct FileMetadata {
     /// SHA-256 hash
     pub hash: Option<String>,
     /// Creation time
-    pub created: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub created: Option<UtcDateTime>,
     /// Modification time
-    pub modified: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub modified: Option<UtcDateTime>,
     /// Is directory
     pub is_directory: bool,
     /// Relative path (for directory transfers)
@@ -468,9 +472,9 @@ pub struct FileTransfer {
     /// Progress
     pub progress: TransferProgress,
     /// Started at
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<UtcDateTime>,
     /// Completed at
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<UtcDateTime>,
     /// Error message if failed
     pub error: Option<String>,
 }

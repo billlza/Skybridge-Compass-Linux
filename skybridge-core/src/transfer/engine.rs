@@ -4,11 +4,11 @@
 //! adaptive compression (LZ4/Zstd), and parallel chunk processing.
 
 use blake3::Hasher;
-use chrono::Utc;
 use parking_lot::RwLock as SyncRwLock;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use time::UtcDateTime;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::RwLock;
@@ -367,7 +367,7 @@ impl FileTransferEngine {
         let mut transfer = FileTransfer::new_send(id.clone(), path, metadata, remote_device_id);
         transfer.progress.total_bytes = transfer.metadata.size;
         transfer.state = TransferState::InProgress;
-        transfer.started_at = Some(Utc::now());
+        transfer.started_at = Some(UtcDateTime::now());
         transfers.insert(id, transfer);
         Ok(())
     }
@@ -395,7 +395,7 @@ impl FileTransferEngine {
         transfer.progress.bytes_transferred = bytes;
         if complete {
             transfer.state = TransferState::Completed;
-            transfer.completed_at = Some(Utc::now());
+            transfer.completed_at = Some(UtcDateTime::now());
         }
         Ok(())
     }
@@ -488,7 +488,7 @@ impl FileTransferEngine {
         }
 
         transfer.state = TransferState::InProgress;
-        transfer.started_at = Some(Utc::now());
+        transfer.started_at = Some(UtcDateTime::now());
         transfer.progress.total_bytes = transfer.metadata.size;
 
         info!("Started transfer: {}", id);
@@ -697,7 +697,7 @@ impl FileTransferEngine {
         // Check if complete
         if bytes_transferred >= transfer.metadata.size {
             transfer.state = TransferState::Completed;
-            transfer.completed_at = Some(Utc::now());
+            transfer.completed_at = Some(UtcDateTime::now());
 
             // Cleanup manifest
             if config.resume_enabled {
@@ -738,7 +738,7 @@ impl FileTransferEngine {
         // Check if complete
         if bytes_transferred >= transfer.metadata.size {
             transfer.state = TransferState::Completed;
-            transfer.completed_at = Some(Utc::now());
+            transfer.completed_at = Some(UtcDateTime::now());
 
             // Cleanup manifest
             if config.resume_enabled {
@@ -761,7 +761,7 @@ impl FileTransferEngine {
 
         transfer.state = TransferState::Failed;
         transfer.error = Some(error);
-        transfer.completed_at = Some(Utc::now());
+        transfer.completed_at = Some(UtcDateTime::now());
         drop(transfers);
 
         // Keep manifest for potential retry
@@ -835,15 +835,15 @@ impl FileTransferEngine {
         &self,
         max_age: std::time::Duration,
     ) -> Result<(), std::io::Error> {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let to_remove: Vec<_> = {
             let transfers = self.transfers.read().await;
             transfers
                 .iter()
                 .filter_map(|(id, transfer)| {
                     if let Some(completed_at) = transfer.completed_at {
-                        let age = now.signed_duration_since(completed_at);
-                        if age.num_seconds() >= max_age.as_secs() as i64 {
+                        let age = now - completed_at;
+                        if age >= max_age {
                             return Some(id.clone());
                         }
                     }
@@ -1076,7 +1076,7 @@ impl FileTransferEngine {
                 checksum,
                 is_compressed: false,
                 is_encrypted,
-                timestamp: Utc::now(),
+                timestamp: UtcDateTime::now(),
                 aead_nonce: nonce,
                 aead_tag: tag,
             };
@@ -1529,7 +1529,7 @@ mod tests {
                 "peer".into(),
             );
             transfer.state = crate::transfer::TransferState::Completed;
-            transfer.completed_at = Some(chrono::DateTime::from_timestamp(index, 0).unwrap());
+            transfer.completed_at = Some(UtcDateTime::from_unix_timestamp(index).unwrap());
             jobs.insert(transfer.id.clone(), transfer);
         }
         let active = jobs.get_mut("job-000").unwrap();

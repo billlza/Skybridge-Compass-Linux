@@ -78,7 +78,7 @@ impl Reply {
                 .into());
             }
         };
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = time::Timestamp::now().as_milliseconds();
         for d in &result {
             for text in [&d.name, &d.model] {
                 if text.trim().is_empty() || text.len() > 256 || text.chars().any(char::is_control)
@@ -384,14 +384,32 @@ pub(super) fn install(
             }
             match res {
                 Ok(Ok(devices)) => {
+                    let synced_at =
+                        match glib::DateTime::now_local().and_then(|t| t.format("%H:%M")) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                status.set_text(&format!("Cannot display local sync time: {e}"));
+                                return;
+                            }
+                        };
                     status.set_text(&format!(
                         "{} · {} · {} · {}",
                         name,
-                        chrono::Local::now().format("%H:%M"),
+                        synced_at,
                         devices.len(),
                         tr("台设备", "devices", "台")
                     ));
                     for d in devices {
+                        let last_seen =
+                            match glib::DateTime::from_unix_local(d.last_seen_ms.div_euclid(1000))
+                                .and_then(|t| t.format("%Y-%m-%d %H:%M"))
+                            {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    status.set_text(&format!("Cannot display device time: {e}"));
+                                    return;
+                                }
+                            };
                         let text = format!(
                             "{}  ·  {}  ·  {}  ·  {}",
                             d.name,
@@ -401,12 +419,7 @@ pub(super) fn install(
                             } else {
                                 tr("离线", "Offline", "オフライン")
                             },
-                            chrono::DateTime::from_timestamp_millis(d.last_seen_ms)
-                                .expect(
-                                    "checked iCloud timestamp is within the supported date range"
-                                )
-                                .with_timezone(&chrono::Local)
-                                .format("%Y-%m-%d %H:%M")
+                            last_seen
                         );
                         let row = gtk::Label::new(Some(&text));
                         row.set_xalign(0.0);

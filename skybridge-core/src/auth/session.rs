@@ -2,9 +2,9 @@
 //!
 //! Session management compatible with macOS/Android implementations.
 
-use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use time::{SignedDuration, UtcDateTime};
 
 use super::NebulaId;
 
@@ -24,7 +24,7 @@ pub struct SessionToken {
     /// Token type (usually "Bearer")
     pub token_type: String,
     /// Expiration time
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcDateTime,
 }
 
 impl SessionToken {
@@ -33,7 +33,7 @@ impl SessionToken {
         access_token: String,
         refresh_token: Option<String>,
         token_type: String,
-        expires_at: DateTime<Utc>,
+        expires_at: UtcDateTime,
     ) -> Self {
         Self {
             access_token: SecretString::from(access_token),
@@ -55,12 +55,12 @@ impl SessionToken {
 
     /// Check if the token is expired
     pub fn is_expired(&self) -> bool {
-        Utc::now() >= self.expires_at
+        UtcDateTime::now() >= self.expires_at
     }
 
     /// Check if the token will expire within the given duration
-    pub fn expires_within(&self, duration: chrono::Duration) -> bool {
-        Utc::now() + duration >= self.expires_at
+    pub fn expires_within(&self, duration: SignedDuration) -> bool {
+        self.expires_at - UtcDateTime::now() <= duration
     }
 
     /// Get authorization header value
@@ -99,9 +99,11 @@ pub struct UserProfile {
     /// Avatar URL
     pub avatar_url: Option<String>,
     /// Account creation date
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: UtcDateTime,
     /// Last login date
-    pub last_login: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub last_login: Option<UtcDateTime>,
 }
 
 /// Authenticated session
@@ -233,14 +235,14 @@ impl PersistedSession {
             access_token: session.token.access_token().to_string(),
             refresh_token: session.token.refresh_token().map(String::from),
             token_type: session.token.token_type.clone(),
-            expires_at: session.token.expires_at.timestamp(),
+            expires_at: session.token.expires_at.unix_timestamp(),
             device_id: session.device_id.as_ref().map(|id| id.formatted.clone()),
             display_name: session.user.display_name.clone(),
             email: session.user.email.clone(),
             phone: session.user.phone.clone(),
             avatar_url: session.user.avatar_url.clone(),
-            created_at: Some(session.user.created_at.timestamp()),
-            last_login: session.user.last_login.map(|value| value.timestamp()),
+            created_at: Some(session.user.created_at.unix_timestamp()),
+            last_login: session.user.last_login.map(|value| value.unix_timestamp()),
         }
     }
 }

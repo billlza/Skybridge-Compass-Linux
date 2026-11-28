@@ -111,7 +111,9 @@ impl StatusReporter {
     fn append(&self, line: impl AsRef<str>) -> Result<()> {
         let rendered = format!(
             "[{}] {}\n",
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            time::UtcDateTime::now()
+                .replace_nanosecond(0)?
+                .format(&time::format_description::well_known::Rfc3339)?,
             line.as_ref()
         );
         info!("{}", line.as_ref());

@@ -9246,7 +9246,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 }));
             };
             let (code, qr_invite) = if raw_code.starts_with("skybridge:") {
-                match skybridge_core::webrtc::QrInvitation::parse(&raw_code, chrono::Utc::now().timestamp_millis()) {
+                match skybridge_core::webrtc::QrInvitation::parse(&raw_code, time::Timestamp::now().as_milliseconds()) {
                     Ok(invitation) => {
                         let room=invitation.session_id().to_owned();
                         if let Some(page)=scan_feedback.upgrade(){page.start_scan(&room);}
@@ -10576,10 +10576,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 let result = auth.refresh_token().await;
                 let (session, message) = match result {
                     Ok(session) => {
-                        let when = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                        let when =
+                            glib::DateTime::now_local().and_then(|t| t.format("%Y-%m-%d %H:%M:%S"));
                         (
                             Some(Box::new(session.clone())),
-                            format!("Last synced: {}", when),
+                            match when {
+                                Ok(time) => format!("Last synced: {time}"),
+                                Err(e) => format!("Account synced; local time unavailable ({e})"),
+                            },
                         )
                     }
                     Err(err) => (None, format!("Sync failed: {}", auth_error_message(err))),
@@ -13871,14 +13875,14 @@ mod webrtc_security_tests {
             email: Some("private@example.test".into()),
             phone: Some("private-phone".into()),
             avatar_url: None,
-            created_at: chrono::Utc::now(),
+            created_at: time::UtcDateTime::now(),
             last_login: None,
         };
         let token = SessionToken::new(
             "test-only-access-token".into(),
             None,
             "Bearer".into(),
-            chrono::Utc::now() + chrono::Duration::hours(1),
+            time::UtcDateTime::now() + time::SignedDuration::hours(1),
         );
         let session = AuthSession::new(NebulaId::new(43, 2026), profile.clone(), token.clone());
         let snapshot = LocalSignalingAuthentication::from_session(Some(&session)).unwrap();

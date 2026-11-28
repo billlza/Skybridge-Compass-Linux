@@ -15,14 +15,14 @@ fn session(claims: serde_json::Value) -> AuthSession {
             email: None,
             phone: None,
             avatar_url: None,
-            created_at: chrono::Utc::now(),
+            created_at: time::UtcDateTime::now(),
             last_login: None,
         },
         SessionToken::new(
             format!("e30.{payload}.fixture-signature"),
             None,
             "bearer".into(),
-            chrono::Utc::now() + chrono::Duration::hours(1),
+            time::UtcDateTime::now() + time::SignedDuration::hours(1),
         ),
     )
 }

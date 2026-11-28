@@ -146,7 +146,7 @@ impl SignalingControlClient {
         binding: &ProtocolIdentityBinding,
         identity: &LocalIdentity,
     ) -> Result<LookupLease, SignalingControlError> {
-        qr.validate(chrono::Utc::now().timestamp_millis())?;
+        qr.validate(time::Timestamp::now().as_milliseconds())?;
         let origin = canonical_origin_for_url(&self.base_url);
         if validate_current_path_origin(&qr.origin)? != origin {
             return Err(SignalingControlError::IdentityBindingMismatch);
@@ -194,7 +194,7 @@ impl SignalingControlClient {
             initiator_device_name: Some(qr.name.clone()),
         };
         validate_lookup_lease(&lease)?;
-        qr.validate(chrono::Utc::now().timestamp_millis())?;
+        qr.validate(time::Timestamp::now().as_milliseconds())?;
         qr.check_binding(&lease, &origin)?;
         Ok(lease)
     }
@@ -245,7 +245,7 @@ impl SignalingControlClient {
         {
             return Err(SignalingControlError::IdentityBindingMismatch);
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = time::Timestamp::now().as_milliseconds();
         let invite = QrInvitation {
             version: 8,
             session: r.session_id.clone(),

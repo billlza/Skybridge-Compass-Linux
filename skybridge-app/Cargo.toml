@@ -34,7 +34,7 @@ hostname.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jpeg-decoder.workspace = true
-chrono.workspace = true
+time.workspace = true
 reqwest.workspace = true
 sysinfo = { version = "0.40.3", default-features = false, features = ["system", "network", "component"] }
 ksni = "0.3.7"
