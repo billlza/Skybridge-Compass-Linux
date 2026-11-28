@@ -6198,6 +6198,20 @@ fn spawn_transfer_server(
     ManagedServerTask { shutdown_tx, task }
 }
 
+fn tray_visibility_after_change(
+    changed: Result<(), tokio::sync::watch::error::RecvError>,
+    visibility: &mut tokio::sync::watch::Receiver<bool>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<bool>, &'static str> {
+    // Settings can observe shutdown and drop its sender after select polled the stop branch.
+    if service_shutdown_requested(shutdown) {
+        return Ok(None);
+    }
+    changed
+        .map(|()| Some(*visibility.borrow_and_update()))
+        .map_err(|_| "visibility owner closed unexpectedly")
+}
+
 async fn run_tray_service_owner(
     tray_template: tray::CompassTray,
     availability: tray::TrayAvailability,
@@ -6260,16 +6274,14 @@ async fn run_tray_service_owner(
             biased;
             _ = wait_for_service_shutdown(&mut shutdown) => break,
             changed = desired_visibility.changed() => {
-                if changed.is_err() {
-                    report_runtime_service_failure(
-                        &mut failures,
-                        &dashboard_tx,
-                        "system tray",
-                        "visibility owner closed unexpectedly",
-                    );
-                    break;
+                match tray_visibility_after_change(changed, &mut desired_visibility, &shutdown) {
+                    Ok(Some(visible)) => desired = visible,
+                    Ok(None) => break,
+                    Err(error) => {
+                        report_runtime_service_failure(&mut failures, &dashboard_tx, "system tray", error);
+                        break;
+                    }
                 }
-                desired = *desired_visibility.borrow_and_update();
                 retry.clear();
                 match apply_visibility(
                     &tray_template,
@@ -15139,6 +15151,43 @@ mod webrtc_security_tests {
 
         retry.clear();
         assert!(retry.can_attempt(&"first"));
+    }
+
+    #[tokio::test]
+    async fn tray_owner_close_after_pending_shutdown_poll_is_a_normal_exit() {
+        let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+        let (owner, mut visibility) = tokio::sync::watch::channel(true);
+        {
+            let wait = wait_for_service_shutdown(&mut shutdown);
+            tokio::pin!(wait);
+            assert!(futures::poll!(wait.as_mut()).is_pending());
+        }
+        stop.send_replace(true);
+        drop(owner);
+        let change = visibility.changed().await;
+        assert!(change.is_err());
+        assert_eq!(
+            tray_visibility_after_change(change, &mut visibility, &shutdown),
+            Ok(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn tray_owner_loss_without_shutdown_remains_a_service_failure() {
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (owner, mut visibility) = tokio::sync::watch::channel(false);
+        owner.send_replace(true);
+        let change = visibility.changed().await;
+        assert_eq!(
+            tray_visibility_after_change(change, &mut visibility, &shutdown),
+            Ok(Some(true))
+        );
+        drop(owner);
+        let change = visibility.changed().await;
+        assert_eq!(
+            tray_visibility_after_change(change, &mut visibility, &shutdown),
+            Err("visibility owner closed unexpectedly")
+        );
     }
 
     #[test]
