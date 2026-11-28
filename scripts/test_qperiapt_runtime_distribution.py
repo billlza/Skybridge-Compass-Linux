@@ -304,6 +304,13 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         self.run_installer(prefix=rejected, archive=alias, error="non-symlink file")
         self.assertFalse(rejected.exists())
 
+    def test_reinstall_preserves_an_existing_private_runtime_directory(self) -> None:
+        self.run_installer()
+        self.library().parent.chmod(0o700)
+        before = self.snapshot(self.prefix)
+        self.run_installer()
+        self.assertEqual(self.snapshot(self.prefix), before)
+
     def test_same_library_new_revision_and_repeat_preserve_existing_files(self) -> None:
         self.prepare_installer("abi2-platforms-v0.2.0-fixture-preview")
         self.run_installer()
@@ -449,6 +456,7 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
                 prefix = self.root / f"unsafe-{variant}"
                 library = self.library(prefix)
                 library.parent.mkdir(parents=True)
+                library.parent.chmod(0o700)
                 outside = self.root / f"outside-{variant}"
                 outside.write_bytes(self.library_bytes)
                 outside.chmod(0o444)

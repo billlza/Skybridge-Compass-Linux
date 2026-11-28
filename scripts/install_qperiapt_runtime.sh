@@ -115,7 +115,14 @@ done
 
 library_directory="${install_prefix}/lib/skybridge-compass/qperiapt"
 installed_library="${library_directory}/libq_periapt_ffi.so.2"
-install -d -m 0755 "$library_directory"
+if [[ -e $library_directory || -L $library_directory ]]; then
+  if [[ ! -d $library_directory || -L $library_directory ]]; then
+    echo "The runtime directory must be a real directory: $library_directory" >&2
+    exit 1
+  fi
+else
+  install -d -m 0755 "$library_directory"
+fi
 if [[ -e "$installed_library" || -L "$installed_library" ]]; then
   if [[ ! -f "$installed_library" || -L "$installed_library" ]]; then
     printf 'Refusing to replace a non-regular runtime path: %s\n' "$installed_library" >&2
