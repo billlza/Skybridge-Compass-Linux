@@ -1,3 +1,5 @@
+mod export;
+
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -370,6 +372,7 @@ pub(crate) fn maybe_run_ui_capture(app: &adw::Application) -> bool {
         .resizable(false)
         .build();
     window.add_css_class("main-window");
+    window.add_css_class("archive-preview");
 
     let capture_target = build_capture_scene(capture_id);
     capture_target.set_size_request(CAPTURE_WIDTH, CAPTURE_HEIGHT);
@@ -694,7 +697,7 @@ fn build_sidebar(capture: CaptureId) -> gtk::Box {
             },
             NavItemModel {
                 id: "monitoring",
-                icon_name: "face-smile-symbolic",
+                icon_name: "utilities-system-monitor-symbolic",
                 label: "System Monitor",
                 selected: capture.selected_page() == "Monitor",
             },
@@ -929,6 +932,8 @@ fn build_transfers_page(capture: CaptureId) -> gtk::Box {
 }
 
 fn build_settings_page(capture: CaptureId) -> gtk::Box {
+    // This archived scene describes three trusted peers under a strict PQC policy.
+    // The live settings page reads the current account and transport policies.
     let preferences_rows = [
         SettingsRowModel {
             title: "Appearance",
@@ -944,7 +949,7 @@ fn build_settings_page(capture: CaptureId) -> gtk::Box {
         },
         SettingsRowModel {
             title: "Clipboard policy",
-            value: "Disabled (not implemented)",
+            value: "Trusted peers only",
             accessory_icon_name: None,
             accessory_tooltip: None,
         },
@@ -952,13 +957,13 @@ fn build_settings_page(capture: CaptureId) -> gtk::Box {
     let security_rows = [
         SettingsRowModel {
             title: "Post-quantum policy",
-            value: "PQC preferred; classic allowed when session authority permits",
+            value: "Require PQC",
             accessory_icon_name: None,
             accessory_tooltip: None,
         },
         SettingsRowModel {
             title: "Trusted KEM cache",
-            value: "Authority-bound approved peers",
+            value: "3 peers",
             accessory_icon_name: None,
             accessory_tooltip: None,
         },
@@ -1454,7 +1459,7 @@ fn build_empty_placeholder(icon_name: &str, title: &str, subtitle: &str) -> gtk:
     stack.set_valign(gtk::Align::Center);
     placeholder.append(&stack);
     let icon = utils::image_from_icon_name(icon_name);
-    icon.set_pixel_size(44);
+    icon.set_pixel_size(56);
     icon.add_css_class("baseline-empty-icon");
     stack.append(&icon);
     stack.append(
@@ -1572,18 +1577,20 @@ fn schedule_capture(
     glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
         let _guard = &hold_guard;
         match capture_texture(&widget) {
-            Ok(texture) => {
+            Ok((backing, texture)) => {
                 eprintln!("ui_capture: render_texture ok -> {}", output_path.display());
-                if let Err(err) = texture.save_to_png(&output_path) {
-                    tracing::error!(
-                        "Failed to save capture to {}: {}",
-                        output_path.display(),
-                        err
-                    );
+                let backing_dir = output_path.with_file_name("backing-2x");
+                let write = || -> Result<(), Box<dyn std::error::Error>> {
+                    std::fs::create_dir_all(&backing_dir)?;
+                    let filename = output_path.file_name().ok_or("missing capture file name")?;
+                    backing.save_to_png(backing_dir.join(filename))?;
+                    texture.save_to_png(&output_path)?;
+                    Ok(())
+                };
+                if let Err(err) = write() {
                     eprintln!(
-                        "ui_capture: save_to_png failed for {}: {}",
-                        output_path.display(),
-                        err
+                        "Could not save GTK capture {}: {err}",
+                        output_path.display()
                     );
                     std::process::exit(1);
                 }
@@ -1614,7 +1621,7 @@ fn schedule_capture(
     });
 }
 
-fn capture_texture(widget: &gtk::Widget) -> Result<gdk::Texture, String> {
+fn capture_texture(widget: &gtk::Widget) -> Result<(gdk::Texture, gdk::Texture), String> {
     let (width, height) = (widget.width(), widget.height());
     if (width, height) != (CAPTURE_WIDTH, CAPTURE_HEIGHT) {
         return Err(format!(
@@ -1630,12 +1637,23 @@ fn capture_texture(widget: &gtk::Widget) -> Result<gdk::Texture, String> {
         .ok_or_else(|| "native renderer is unavailable".to_string())?;
 
     let snapshot = gtk::Snapshot::new();
+    // The archived Mac export is a 1200×800 logical scene with a 2400×1600
+    // backing surface. Keep both genuine GTK outputs for inspection.
+    const BACKING_SCALE: f32 = 2.0;
+    snapshot.scale(BACKING_SCALE, BACKING_SCALE);
     let paintable = gtk::WidgetPaintable::new(Some(widget));
     paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
     let node = snapshot
         .to_node()
         .ok_or_else(|| "snapshot produced no render node".to_string())?;
 
-    let viewport = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
-    Ok(renderer.render_texture(&node, Some(&viewport)))
+    let backing_bounds = gtk::graphene::Rect::new(
+        0.0,
+        0.0,
+        width as f32 * BACKING_SCALE,
+        height as f32 * BACKING_SCALE,
+    );
+    let backing = renderer.render_texture(&node, Some(&backing_bounds));
+    let logical = export::logical_texture(&backing, width, height)?;
+    Ok((backing, logical))
 }

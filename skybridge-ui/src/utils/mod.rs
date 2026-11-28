@@ -467,12 +467,12 @@ fn font_family_chain() -> String {
 fn font_family_css() -> String {
     let chain = font_family_chain();
     format!(
-        ".main-window,\n\
-         .main-window label,\n\
-         .main-window button,\n\
-         .main-window entry,\n\
-         .main-window text,\n\
-         .main-window box {{\n    font-family: {chain};\n}}\n"
+        ".main-window:not(.archive-preview),\n\
+         .main-window:not(.archive-preview) label,\n\
+         .main-window:not(.archive-preview) button,\n\
+         .main-window:not(.archive-preview) entry,\n\
+         .main-window:not(.archive-preview) text,\n\
+         .main-window:not(.archive-preview) box {{\n    font-family: {chain};\n}}\n"
     )
 }
 

@@ -10,10 +10,15 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageChops
 
+from ui_capture_profile import capture_environment
 
-def capture(binary: Path, output: Path, reference: Path | None) -> Image.Image:
+
+def capture(
+    binary: Path, output: Path, reference: Path | None, profile: dict[str, str],
+    *, desktop_font: str | None = None,
+) -> Image.Image:
     env = {
-        **os.environ,
+        **profile,
         "GSK_RENDERER": "cairo",
         "GSETTINGS_BACKEND": "memory",
         "SKYBRIDGE_UI_CAPTURE_ID": "UI-CAP-001",
@@ -24,10 +29,14 @@ def capture(binary: Path, output: Path, reference: Path | None) -> Image.Image:
         "LC_ALL": "C.UTF-8",
     }
     env.pop("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR", None)
+    if desktop_font is not None:
+        env["SKYBRIDGE_UI_FONT_FAMILY"] = desktop_font
     if reference is not None:
         env["SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR"] = str(reference)
     subprocess.run([binary], env=env, check=True, timeout=45)
-    with Image.open(output) as image:
+    with Image.open(output.parent / "backing-2x" / output.name) as backing, Image.open(output) as image:
+        if image.size != (1200, 800) or backing.size != (2400, 1600):
+            raise AssertionError(f"Unexpected logical/backing dimensions: {image.size}, {backing.size}")
         return image.convert("RGBA")
 
 
@@ -35,11 +44,15 @@ def main() -> None:
     binary = Path(sys.argv[1]).resolve(strict=True)
     with TemporaryDirectory(prefix="skybridge-ui-independence-") as tmp:
         root = Path(tmp)
-        genuine = capture(binary, root / "first.png", None)
+        desktop = root / "existing-desktop"
+        desktop.mkdir(mode=0o700)
+        profile = capture_environment(root, {**os.environ, "XDG_DATA_HOME": str(desktop),
+                                             "SKYBRIDGE_SETTINGS_PATH": str(desktop / "settings.json")})
+        genuine = capture(binary, root / "first.png", None, profile)
         reference = root / "comparison-input"
         reference.mkdir()
         Image.new("RGB", genuine.size, "#f000ad").save(reference / "UI-CAP-001.png")
-        with_reference = capture(binary, root / "second.png", reference)
+        with_reference = capture(binary, root / "second.png", reference, profile)
         if len(genuine.resize((60, 40)).getcolors(2400)) < 12:
             raise AssertionError("GTK capture did not contain a populated window")
         if genuine.size != with_reference.size:
@@ -48,6 +61,11 @@ def main() -> None:
         # changes behind an unchanged alpha channel on some Pillow versions.
         if any(channel.getbbox() for channel in ImageChops.difference(genuine, with_reference).split()):
             raise AssertionError("External reference image changed the GTK capture")
+        alternate_font = capture(binary, root / "desktop-font.png", None, profile, desktop_font="monospace")
+        if any(channel.getbbox() for channel in ImageChops.difference(genuine, alternate_font).split()):
+            raise AssertionError("A live desktop font override changed the archived GTK fixture")
+        if any(desktop.iterdir()):
+            raise AssertionError("Fixture wrote to the caller's settings or identity directory")
         print("GTK capture independence passed")
 
 

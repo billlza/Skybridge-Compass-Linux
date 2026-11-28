@@ -26,6 +26,16 @@ For each page, verify:
 - Interactive states (hover/pressed/disabled)
 - Status colors and icon alignment
 
+The 15 archived scenes have fixed sample data. The normal desktop uses the
+current account and services. Compare its windows separately against the current
+Mac product, including the visible controls at equivalent logical sizes.
+
+The archived PNGs have 1200×800 samples and record a 2400×1600 original backing
+surface. GTK saves its own two-pixels-per-point render in `backing-2x/` beside
+the logical PNGs. The exporter aligns the outer pixel centers when resolving the
+backing surface, independently of the Mac images. Only the comparator reads the
+expected pixels.
+
 ## Diff gate recommendation
 
 - Default threshold: pixel mismatch ratio `<= 0.5%` per screenshot
@@ -74,7 +84,7 @@ The Ubuntu build now exposes a fixture-based capture mode for every matrix row, 
 Generate the full Ubuntu screenshot set and diff it in one command:
 
 ```bash
-python3 scripts/capture_ui_baseline.py --allow-missing
+python3 scripts/capture_ui_baseline.py --ubuntu-dir /tmp/skybridge-ui/screens --out-dir /tmp/skybridge-ui/comparison
 ```
 
 Useful flags:

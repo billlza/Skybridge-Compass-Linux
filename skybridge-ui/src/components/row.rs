@@ -689,6 +689,7 @@ pub fn build_account_summary_row_with_variant(
             "suggested-action"
         }]),
         ShellVariant::Capture => {
+            action_button.set_valign(gtk::Align::Center);
             action_button.set_css_classes(&[model.capture_action_class, "baseline-account-action"])
         }
     }

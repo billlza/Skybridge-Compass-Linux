@@ -1243,8 +1243,21 @@ pub fn capture_brand_badge(size: i32) -> gtk::DrawingArea {
         cr.scale(side, side);
         draw_round_rect(cr, 0.01, 0.01, 0.98, 0.98, 0.28);
         let material = LinearGradient::new(0., 0., 1., 1.);
-        material.add_color_stop_rgba(0., 1., 1., 1., 0.94);
-        material.add_color_stop_rgba(1., 0.02, 0.43, 1., 0.26);
+        // Interpolate premultiplied stops: the translucent blue end contributes
+        // much less color than the almost opaque white end of the glass.
+        for step in 0..=8 {
+            let t = f64::from(step) / 8.;
+            let white = (1. - t) * 0.94;
+            let blue = t * 0.26;
+            let alpha = white + blue;
+            material.add_color_stop_rgba(
+                t,
+                (white + 0.02 * blue) / alpha,
+                (white + 0.43 * blue) / alpha,
+                1.,
+                alpha,
+            );
+        }
         if cr.set_source(&material).is_err() {
             return;
         }

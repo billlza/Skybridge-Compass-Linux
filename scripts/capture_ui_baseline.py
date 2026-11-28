@@ -11,6 +11,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ui_capture_profile import capture_environment
 
 
 def parse_args() -> argparse.Namespace:
@@ -166,36 +169,37 @@ def main() -> int:
         print(f"Binary not found: {binary}", file=sys.stderr)
         return 3
 
-    base_env = os.environ.copy()
-    base_env.setdefault("NO_AT_BRIDGE", "1")
-    base_env.setdefault("GSETTINGS_BACKEND", "memory")
-    base_env.setdefault("RUST_LOG", "error")
-    base_env["SKYBRIDGE_UI_CAPTURE_REFERENCE_MODE"] = "render"
-    # Expected pixels are input to the comparator only.
-    base_env.pop("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR", None)
+    with TemporaryDirectory(prefix="skybridge-gtk-profile-") as profile:
+        base_env = capture_environment(Path(profile), dict(os.environ))
+        base_env.setdefault("NO_AT_BRIDGE", "1")
+        base_env.setdefault("GSETTINGS_BACKEND", "memory")
+        base_env.setdefault("RUST_LOG", "error")
+        base_env["SKYBRIDGE_UI_CAPTURE_REFERENCE_MODE"] = "render"
+        # Expected pixels are input to the comparator only.
+        base_env.pop("SKYBRIDGE_UI_CAPTURE_REFERENCE_DIR", None)
 
-    for capture in manifest:
-        capture_id = str(capture["id"])
-        theme = str(capture.get("theme", "Light")).lower()
-        locale = str(capture.get("locale", "en-US"))
-        output_path = args.ubuntu_dir / f"{capture_id}.png"
-        if output_path.exists():
-            output_path.unlink()
-        env = base_env.copy()
-        env["SKYBRIDGE_UI_CAPTURE_ID"] = capture_id
-        env["SKYBRIDGE_UI_CAPTURE_OUT"] = str(output_path)
-        env["SKYBRIDGE_UI_CAPTURE_THEME"] = theme
-        env["LANG"] = normalize_locale(locale)
-        env["LC_ALL"] = normalize_locale(locale)
-        run(
-            capture_command(binary),
-            cwd=repo_root,
-            env=env,
-            timeout=args.timeout,
-        )
-        if not output_path.exists():
-            print(f"Capture missing: {output_path}", file=sys.stderr)
-            return 4
+        for capture in manifest:
+            capture_id = str(capture["id"])
+            theme = str(capture.get("theme", "Light")).lower()
+            locale = str(capture.get("locale", "en-US"))
+            output_path = args.ubuntu_dir / f"{capture_id}.png"
+            if output_path.exists():
+                output_path.unlink()
+            env = base_env.copy()
+            env["SKYBRIDGE_UI_CAPTURE_ID"] = capture_id
+            env["SKYBRIDGE_UI_CAPTURE_OUT"] = str(output_path)
+            env["SKYBRIDGE_UI_CAPTURE_THEME"] = theme
+            env["LANG"] = normalize_locale(locale)
+            env["LC_ALL"] = normalize_locale(locale)
+            run(
+                capture_command(binary),
+                cwd=repo_root,
+                env=env,
+                timeout=args.timeout,
+            )
+            if not output_path.exists():
+                print(f"Capture missing: {output_path}", file=sys.stderr)
+                return 4
 
     if args.skip_compare:
         return 0
