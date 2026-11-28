@@ -801,7 +801,18 @@ fn build_nav_item(
                     .ancestor(gtk::Button::static_type())
                     .is_some_and(|b| b.has_css_class("selected"));
                 let (r, g, b) = if selected { (1., 1., 1.) } else { accent };
-                draw_capture_icon(cr, kind, f64::from(width), f64::from(height), (r, g, b, 1.));
+                // The gear uses its whole view box. Keep its optical size within
+                // the same footprint as the other navigation symbols.
+                let slot = f64::from(width.min(height));
+                let side = match kind {
+                    CaptureIconKind::Gear => slot * 0.75,
+                    _ => slot,
+                };
+                cr.translate(
+                    (f64::from(width) - side) / 2.,
+                    (f64::from(height) - side) / 2.,
+                );
+                draw_capture_icon(cr, kind, side, side, (r, g, b, 1.));
             });
             image.upcast()
         }
@@ -999,25 +1010,27 @@ fn draw_capture_icon(
             let _ = cr.stroke();
         }
         CaptureIconKind::Usb => {
-            cr.move_to(size * 0.5, size * 0.18);
-            cr.line_to(size * 0.5, size * 0.76);
-            cr.move_to(size * 0.5, size * 0.34);
-            cr.line_to(size * 0.32, size * 0.5);
-            cr.move_to(size * 0.5, size * 0.5);
-            cr.line_to(size * 0.68, size * 0.36);
-            let _ = cr.stroke();
-            cr.arc(
-                size * 0.32,
-                size * 0.5,
-                size * 0.05,
-                0.0,
-                std::f64::consts::TAU,
+            draw_round_rect(
+                cr,
+                size * 0.42,
+                size * 0.12,
+                size * 0.16,
+                size * 0.12,
+                size * 0.025,
             );
             let _ = cr.fill();
-            cr.rectangle(size * 0.64, size * 0.3, size * 0.08, size * 0.08);
+            draw_round_rect(
+                cr,
+                size * 0.36,
+                size * 0.28,
+                size * 0.28,
+                size * 0.37,
+                size * 0.055,
+            );
             let _ = cr.fill();
-            cr.move_to(size * 0.42, size * 0.76);
-            cr.line_to(size * 0.58, size * 0.76);
+            cr.set_line_width((size * 0.055).max(1.));
+            cr.move_to(size * 0.5, size * 0.63);
+            cr.line_to(size * 0.5, size * 0.85);
             let _ = cr.stroke();
         }
         CaptureIconKind::Folder => {
@@ -1049,21 +1062,28 @@ fn draw_capture_icon(
             let _ = cr.stroke();
         }
         CaptureIconKind::Gauge => {
+            cr.set_line_width((size * 0.0625).max(1.));
             cr.arc(
                 size * 0.5,
-                size * 0.56,
-                size * 0.24,
-                std::f64::consts::PI,
+                size * 0.5,
+                size * 0.30,
+                0.,
                 std::f64::consts::TAU,
             );
             let _ = cr.stroke();
-            cr.move_to(size * 0.5, size * 0.56);
-            cr.line_to(size * 0.67, size * 0.42);
+            cr.set_line_width((size * 0.045).max(0.8));
+            for degrees in [170.0_f64, 220., 270., 320.] {
+                let (y, x) = degrees.to_radians().sin_cos();
+                cr.move_to(size * (0.5 + 0.19 * x), size * (0.5 + 0.19 * y));
+                cr.line_to(size * (0.5 + 0.15 * x), size * (0.5 + 0.15 * y));
+            }
+            cr.move_to(size * 0.5, size * 0.54);
+            cr.line_to(size * 0.65, size * 0.40);
             let _ = cr.stroke();
             cr.arc(
                 size * 0.5,
-                size * 0.56,
-                size * 0.03,
+                size * 0.54,
+                size * 0.04,
                 0.0,
                 std::f64::consts::TAU,
             );
@@ -1334,4 +1354,38 @@ pub fn capture_brand_badge(size: i32) -> gtk::DrawingArea {
         }
     });
     area
+}
+
+#[cfg(test)]
+mod navigation_symbols_tests {
+    use super::*;
+    use gtk4::cairo::{Format, ImageSurface};
+
+    #[test]
+    fn cable_and_dial_keep_their_shapes_across_navigation_sizes() {
+        for side in [16, 28, 44] {
+            for (symbol, landmarks) in [
+                (
+                    "cable.connector",
+                    &[(0.5, 0.16), (0.5, 0.45), (0.5, 0.84)][..],
+                ),
+                ("speedometer", &[(0.5, 0.20), (0.5, 0.80), (0.8, 0.50)][..]),
+            ] {
+                let mut mask = ImageSurface::create(Format::A8, side, side).unwrap();
+                let cr = Context::new(&mask).unwrap();
+                let size = f64::from(side);
+                draw_capture_icon(&cr, capture_icon_kind(symbol), size, size, (1., 1., 1., 1.));
+                drop(cr);
+                let stride = mask.stride() as usize;
+                let data = mask.data().unwrap();
+                for &(x, y) in landmarks {
+                    let coverage = data[(size * y) as usize * stride + (size * x) as usize];
+                    assert!(
+                        coverage > 40,
+                        "{symbol} at {side}px lost its contour at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
 }
