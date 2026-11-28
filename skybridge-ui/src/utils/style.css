@@ -1675,13 +1675,6 @@ preferencesgroup {
     border-radius: 999px;
 }
 
-/* The archived account overview places its identity row directly on the panel. */
-.baseline-capture-root .baseline-account-summary-row {
-    padding: 0;
-    background: transparent;
-    box-shadow: none;
-}
-
 .baseline-capture-root .baseline-row-card {
     min-height: 38px;
 }
@@ -1750,9 +1743,9 @@ preferencesgroup {
     font-weight: 700;
 }
 
-.baseline-compact-headline {
+.baseline-capture-root .baseline-compact-headline {
     color: rgba(27, 120, 255, 0.96);
-    font-family: monospace;
+    font-family: "Liberation Mono", monospace;
     font-size: 18px;
     font-weight: 700;
 }
@@ -1769,13 +1762,18 @@ preferencesgroup {
 .baseline-monitor-progress trough {
     background-color: rgba(255, 255, 255, 0.08);
     border-radius: 999px;
-    min-height: 12px;
+    min-height: 8px;
 }
 
 .baseline-transfer-progress progress,
 .baseline-monitor-progress progress {
     background-color: rgba(36, 121, 255, 0.85);
     border-radius: 999px;
+    min-height: 8px;
+}
+
+.baseline-monitor-progress trough,
+.baseline-monitor-progress progress {
     min-height: 12px;
 }
 
@@ -2274,3 +2272,10 @@ preferencesgroup {
     background: alpha(@window_bg_color,.48);
 }
 .main-window .settings-detail-material .permission-row { padding-top: 1px; padding-bottom: 1px; }
+
+/* SwiftUI centers the fixed preview inside a narrower dashboard grid column. */
+.baseline-capture-root .baseline-remote-preview-panel {
+    margin-left: -9px;
+    margin-right: -9px;
+}
+.baseline-monitor-metrics .baseline-metric-card { min-height: 102px; }

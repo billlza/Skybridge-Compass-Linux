@@ -585,7 +585,7 @@ pub fn build_sidebar(variant: ShellVariant, model: &SidebarModel<'_>) -> Sidebar
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
         .width_request((model.width_request - 168).max(80))
-        .hexpand(false)
+        .hexpand(matches!(variant, ShellVariant::Capture))
         .valign(gtk::Align::Center)
         .build();
 

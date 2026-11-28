@@ -172,6 +172,10 @@ enum CaptureIconKind {
     Gauge,
     CheckCircle,
     Location,
+    Processor,
+    Memory,
+    Network,
+    Temperature,
 }
 
 fn build_capture_icon(
@@ -196,7 +200,12 @@ fn draw_capture_icon(
     color: (f64, f64, f64, f64),
 ) {
     let size = width.min(height);
-    let stroke = (size * 0.09).max(1.35);
+    cr.translate((width - size) / 2.0, (height - size) / 2.0);
+    let stroke = if size >= 44.0 {
+        size * 0.055
+    } else {
+        (size * 0.09).max(1.35)
+    };
     cr.set_source_rgba(color.0, color.1, color.2, color.3);
     cr.set_line_width(stroke);
     cr.set_line_cap(LineCap::Round);
@@ -205,15 +214,15 @@ fn draw_capture_icon(
     match kind {
         CaptureIconKind::Search => {
             cr.arc(
-                size * 0.44,
-                size * 0.44,
-                size * 0.23,
-                0.0,
+                size * 0.39,
+                size * 0.39,
+                size * 0.30,
+                0.,
                 std::f64::consts::TAU,
             );
             let _ = cr.stroke();
-            cr.move_to(size * 0.58, size * 0.58);
-            cr.line_to(size * 0.82, size * 0.82);
+            cr.move_to(size * 0.61, size * 0.61);
+            cr.line_to(size * 0.94, size * 0.94);
             let _ = cr.stroke();
         }
         CaptureIconKind::Folder => {
@@ -269,14 +278,114 @@ fn draw_capture_icon(
             cr.arc(
                 size * 0.5,
                 size * 0.5,
-                size * 0.28,
-                0.0,
+                size * 0.46,
+                0.,
                 std::f64::consts::TAU,
             );
+            let _ = cr.fill();
+            cr.set_operator(gtk::cairo::Operator::Clear);
+            cr.move_to(size * 0.27, size * 0.50);
+            cr.line_to(size * 0.43, size * 0.66);
+            cr.line_to(size * 0.73, size * 0.34);
             let _ = cr.stroke();
-            cr.move_to(size * 0.34, size * 0.5);
-            cr.line_to(size * 0.46, size * 0.62);
-            cr.line_to(size * 0.68, size * 0.38);
+            cr.set_operator(gtk::cairo::Operator::Over);
+        }
+        CaptureIconKind::Processor => {
+            draw_round_rect(
+                cr,
+                size * 0.17,
+                size * 0.17,
+                size * 0.66,
+                size * 0.66,
+                size * 0.10,
+            );
+            draw_round_rect(
+                cr,
+                size * 0.33,
+                size * 0.33,
+                size * 0.34,
+                size * 0.34,
+                size * 0.04,
+            );
+            for pin in [0.30, 0.50, 0.70] {
+                for (x, y, dx, dy) in [
+                    (0.05, pin, 0.12, 0.),
+                    (0.83, pin, 0.12, 0.),
+                    (pin, 0.05, 0., 0.12),
+                    (pin, 0.83, 0., 0.12),
+                ] {
+                    cr.move_to(x * size, y * size);
+                    cr.rel_line_to(dx * size, dy * size);
+                }
+            }
+            let _ = cr.stroke();
+        }
+        CaptureIconKind::Memory => {
+            draw_round_rect(
+                cr,
+                size * 0.07,
+                size * 0.19,
+                size * 0.86,
+                size * 0.57,
+                size * 0.09,
+            );
+            for pin in [0.23, 0.42, 0.61, 0.80] {
+                cr.move_to(pin * size, size * 0.77);
+                cr.rel_line_to(0., size * 0.10);
+            }
+            let _ = cr.stroke();
+        }
+        CaptureIconKind::Network => {
+            cr.arc(
+                size * 0.5,
+                size * 0.5,
+                size * 0.43,
+                0.,
+                std::f64::consts::TAU,
+            );
+            cr.move_to(size * 0.07, size * 0.5);
+            cr.line_to(size * 0.93, size * 0.5);
+            cr.move_to(size * 0.5, size * 0.07);
+            cr.curve_to(
+                size * 0.20,
+                size * 0.32,
+                size * 0.20,
+                size * 0.67,
+                size * 0.5,
+                size * 0.93,
+            );
+            cr.curve_to(
+                size * 0.80,
+                size * 0.67,
+                size * 0.80,
+                size * 0.32,
+                size * 0.5,
+                size * 0.07,
+            );
+            let _ = cr.stroke();
+        }
+        CaptureIconKind::Temperature => {
+            cr.move_to(size * 0.39, size * 0.64);
+            cr.line_to(size * 0.39, size * 0.18);
+            cr.arc(
+                size * 0.5,
+                size * 0.18,
+                size * 0.11,
+                std::f64::consts::PI,
+                std::f64::consts::TAU,
+            );
+            cr.line_to(size * 0.61, size * 0.64);
+            cr.arc(
+                size * 0.5,
+                size * 0.78,
+                size * 0.18,
+                -0.9,
+                std::f64::consts::PI + 0.9,
+            );
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.move_to(size * 0.5, size * 0.45);
+            cr.line_to(size * 0.5, size * 0.78);
             let _ = cr.stroke();
         }
         CaptureIconKind::Location => {
@@ -847,14 +956,17 @@ fn build_dashboard_page(capture: CaptureId) -> gtk::Box {
         .valign(gtk::Align::Fill)
         .css_classes(vec!["baseline-dashboard-placeholder".to_string()])
         .build();
-    let placeholder_icon = utils::image_from_icon_name("system-search-symbolic");
-    placeholder_icon.set_pixel_size(54);
+    let placeholder_icon = build_capture_icon(CaptureIconKind::Search, 54, (1., 1., 1., 0.55));
+    placeholder_icon.set_halign(gtk::Align::Center);
     placeholder_icon.set_vexpand(true);
     placeholder_icon.set_valign(gtk::Align::Center);
     placeholder_icon.add_css_class("baseline-dashboard-placeholder-icon");
     placeholder.append(&placeholder_icon);
     remote_panel_content.append(&placeholder);
     let remote_panel = build_glass_panel("Remote Sessions", None, &remote_panel_content);
+    remote_panel.add_css_class("baseline-remote-preview-panel");
+    dashboard.top_right_slot.set_valign(gtk::Align::Start);
+    dashboard.top_right_slot.set_vexpand(false);
     dashboard.top_right_slot.append(&remote_panel);
 
     dashboard.bottom_left_slot.set_visible(false);
@@ -871,7 +983,6 @@ fn build_devices_page(capture: CaptureId) -> gtk::Box {
         .build();
     if capture == CaptureId::DevicesEmpty {
         content.append(&build_empty_placeholder(
-            "system-search-symbolic",
             "No Devices Found",
             "Check your network connection",
         ));
@@ -905,7 +1016,6 @@ fn build_transfers_page(capture: CaptureId) -> gtk::Box {
         .build();
     if capture == CaptureId::TransfersEmpty {
         content.append(&build_empty_placeholder(
-            "system-search-symbolic",
             "No Transfers",
             "Completed and in-progress jobs appear here",
         ));
@@ -1045,7 +1155,8 @@ fn build_remote_page() -> gtk::Box {
 
 fn build_monitor_page() -> gtk::Box {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    let metrics = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let metrics = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    metrics.add_css_class("baseline-monitor-metrics");
     metrics.set_homogeneous(true);
     for (title, value, symbol, color) in [
         (
@@ -1138,21 +1249,13 @@ fn build_metric_card(
         "video-display-symbolic" => CaptureIconKind::Display,
         "folder-symbolic" => CaptureIconKind::Folder,
         "emblem-ok-symbolic" => CaptureIconKind::CheckCircle,
+        "emblem-system-symbolic" => CaptureIconKind::Processor,
+        "memory-symbolic" => CaptureIconKind::Memory,
+        "network-workgroup-symbolic" => CaptureIconKind::Network,
+        "weather-clear-symbolic" => CaptureIconKind::Temperature,
         _ => CaptureIconKind::Gauge,
     };
-    let icon: gtk::Widget = if matches!(
-        icon_name,
-        "memory-symbolic"
-            | "network-workgroup-symbolic"
-            | "weather-clear-symbolic"
-            | "emblem-system-symbolic"
-    ) {
-        let image = utils::image_from_icon_name(icon_name);
-        image.set_pixel_size(20);
-        image.upcast()
-    } else {
-        build_capture_icon(icon_kind, 20, icon_color_for_class(accent_class)).upcast()
-    };
+    let icon = build_capture_icon(icon_kind, 20, icon_color_for_class(accent_class));
     icon.set_halign(gtk::Align::Start);
     icon.add_css_class("baseline-metric-icon");
     icon.add_css_class(accent_class);
@@ -1445,7 +1548,7 @@ fn build_row_card(title: &str, subtitle: &str, badge: &str, badge_class: &str) -
     row
 }
 
-fn build_empty_placeholder(icon_name: &str, title: &str, subtitle: &str) -> gtk::Box {
+fn build_empty_placeholder(title: &str, subtitle: &str) -> gtk::Box {
     let placeholder = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
@@ -1458,8 +1561,9 @@ fn build_empty_placeholder(icon_name: &str, title: &str, subtitle: &str) -> gtk:
     stack.set_vexpand(true);
     stack.set_valign(gtk::Align::Center);
     placeholder.append(&stack);
-    let icon = utils::image_from_icon_name(icon_name);
-    icon.set_pixel_size(56);
+    let icon = build_capture_icon(CaptureIconKind::Search, 56, (1., 1., 1., 0.42));
+    icon.set_height_request(66);
+    icon.set_halign(gtk::Align::Center);
     icon.add_css_class("baseline-empty-icon");
     stack.append(&icon);
     stack.append(

@@ -605,9 +605,7 @@ pub fn build_account_summary_row_with_variant(
         ShellVariant::Runtime => {
             root.set_css_classes(&["settings-summary-row", "row-card", "account-summary-row"])
         }
-        ShellVariant::Capture => {
-            root.set_css_classes(&["baseline-settings-row", "baseline-account-summary-row"])
-        }
+        ShellVariant::Capture => root.add_css_class("baseline-account-summary-row"),
     }
 
     let avatar_box = gtk::Box::builder()
