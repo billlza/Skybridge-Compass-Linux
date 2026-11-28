@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 #[cfg(not(test))]
 use directories::ProjectDirs;
@@ -270,8 +270,7 @@ impl TrustStore {
             path: self.path.clone(),
             reason: "trust store path has no parent directory",
         })?;
-        fs::create_dir_all(parent)?;
-        Self::validate_parent_directory(parent)?;
+        Self::ensure_parent_directory(parent)?;
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) => Self::validate_store_file(&self.path, &metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -895,8 +894,7 @@ impl TrustStore {
             path: path.clone(),
             reason: "trust store path has no parent directory",
         })?;
-        fs::create_dir_all(parent)?;
-        Self::validate_parent_directory(parent)?;
+        Self::ensure_parent_directory(parent)?;
 
         Self::with_store_lock(&path, || {
             let data = Self::read_data_unlocked(&path)?;
@@ -973,8 +971,7 @@ impl TrustStore {
             path: path.to_path_buf(),
             reason: "trust store path has no parent directory",
         })?;
-        fs::create_dir_all(parent)?;
-        Self::validate_parent_directory(parent)?;
+        Self::ensure_parent_directory(parent)?;
         let _lock = acquire_exclusive_persistence_lock(path, &TRUST_STORE_PROCESS_LOCK)?;
         operation()
     }
@@ -996,7 +993,14 @@ impl TrustStore {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    fn validate_parent_directory(path: &Path) -> Result<(), TrustError> {
+    fn ensure_parent_directory(path: &Path) -> Result<(), TrustError> {
+        // This root is shared with the identity store, which requires 0700 even
+        // when the first operation on a new profile is just a trust lookup.
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path)?;
         let metadata = fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(TrustError::UnsafePath {
