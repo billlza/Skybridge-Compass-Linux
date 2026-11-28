@@ -86,10 +86,22 @@ jobs:
           xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
             /usr/bin/python3 scripts/test_ui_capture_independence.py target/release/skybridge-compass
       - name: Compare all rendered desktop fixtures with their Mac references
+        id: visual_comparison
         run: |
           xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
             /usr/bin/python3 scripts/capture_ui_baseline.py --skip-build --profile release \
               --ubuntu-dir "$RUNNER_TEMP/linux-ui/screens" --out-dir "$RUNNER_TEMP/linux-ui/comparison"
+      - name: Retain the candidate and diagnostics from a failed visual comparison
+        if: ${{ failure() && steps.visual_comparison.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SkyBridge-visual-diagnostics-${{ runner.arch }}
+          path: |
+            ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
+            ${{ runner.temp }}/linux-ui/comparison
+            ${{ runner.temp }}/linux-ui/screens
+          if-no-files-found: error
+          compression-level: 0
       - name: Upload the tested Linux product
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
