@@ -32,7 +32,7 @@ if (($# == 3)); then runtime_args+=(--archive "$3"); fi
 "$project/scripts/install_qperiapt_runtime.sh" "${runtime_args[@]}"
 
 schemas="$bundle/share/glib-2.0/schemas"
-schema_source=${GSETTINGS_SCHEMA_DIR:-/usr/share/glib-2.0/schemas}
+schema_source=${SKYBRIDGE_SCHEMA_SOURCE_DIR:-/usr/share/glib-2.0/schemas}
 install -d -m 0755 "$schemas"
 for schema in org.gtk.gtk4.Settings.{ColorChooser,Debug,EmojiChooser,FileChooser} org.gnome.crypto.{cache,pgp}; do
   install -m 0644 "$schema_source/$schema.gschema.xml" "$schemas/"

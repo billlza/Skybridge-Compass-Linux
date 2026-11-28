@@ -11,7 +11,7 @@ uses the 2024 edition and resolver 3. Registry direct dependencies were checked
 against crates.io stable releases on 2026-11-12. The validation container pins the
 official Rust 1.99.1 bookworm multi-platform index by digest. The Q-Periapt ABI2
 0.2.0 runtime is pinned by archive and shared-library SHA-256 on both architectures.
-Build the native release binary, then run `scripts/package_linux.sh target/release/skybridge-compass dist` to assemble the same relocatable archive used by CI. An offline builder can supply the official architecture-specific Q-Periapt archive as a third argument. The archive and library must match the same pinned digests.
+Build the native release binary, then run `scripts/package_linux.sh target/release/skybridge-compass dist` to assemble the same relocatable archive used by CI. An offline builder can supply the official architecture-specific Q-Periapt archive as a third argument. The archive and library must match the same pinned digests. Builds with a user-owned sysroot can set `SKYBRIDGE_SCHEMA_SOURCE_DIR` to its GLib schema XML directory.
 
 The released `ksni` 0.3.7 still uses zbus 5, whose separate type crates are retired
 (RUSTSEC-2026-0370, 0371, 0372). `vendor/ksni` retains the reviewed upstream
