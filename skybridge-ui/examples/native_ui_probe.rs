@@ -35,6 +35,58 @@ fn settle() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+fn resolved_family(label: &gtk::Label) -> Result<String, Box<dyn std::error::Error>> {
+    let run = label
+        .layout()
+        .iter()
+        .run_readonly()
+        .ok_or("missing shaped text")?;
+    Ok(run
+        .item()
+        .analysis()
+        .font()
+        .describe()
+        .family()
+        .ok_or("missing font family")?
+        .to_string())
+}
+
+fn check_desktop_font() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = gtk::Settings::default().ok_or("missing GTK settings")?;
+    let original = settings.gtk_font_name();
+    let app = gtk::Window::new();
+    app.add_css_class("main-window");
+    let native = gtk::Window::new();
+    let left = gtk::Label::new(Some("SkyBridge Compass"));
+    let right = gtk::Label::new(Some("SkyBridge Compass"));
+    app.set_child(Some(&left));
+    native.set_child(Some(&right));
+    app.present();
+    native.present();
+    let mut families = Vec::new();
+    for font in ["serif 11", "monospace 11"] {
+        // This GtkSettings property belongs to the private probe process.
+        settings.set_gtk_font_name(Some(font));
+        settle();
+        let family = resolved_family(&left)?;
+        assert_eq!(
+            family,
+            resolved_family(&right)?,
+            "SkyBridge must follow GTK's actual shaped face"
+        );
+        families.push(family);
+    }
+    assert_ne!(
+        families[0], families[1],
+        "changing the desktop font must reach the existing window"
+    );
+    settings.set_gtk_font_name(original.as_deref());
+    app.close();
+    native.close();
+    println!("Native text matched GTK for both live desktop font settings: {families:?}");
+    Ok(())
+}
+
 /// Exercise the actual X11 surface and the normal GTK pages. A size request on an unshown
 /// widget would miss the GtkBox minimum-size failure seen when expanding the real desktop.
 fn check_responsive_pages(
@@ -46,6 +98,7 @@ fn check_responsive_pages(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     skybridge_ui::utils::init_css()?;
+    check_desktop_font()?;
     let window = gtk::Window::builder()
         .title("SkyBridge native resize regression")
         .default_width(1280)

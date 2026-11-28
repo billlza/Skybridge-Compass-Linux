@@ -33,9 +33,11 @@ Rule:
 
 ### Typography
 
-- Prefer mac-like text sources when available:
-  - runtime: `SF Pro Text`, `.SF NS Text`, `.SF NS`, `Helvetica Neue`, then platform fallbacks
-  - capture: keep the baseline capture stack stable and minimal
+- The normal Linux window follows its GTK desktop font and responds to a font change
+  while the window is open. Preserve the Mac hierarchy, line breaks, and proportional
+  control geometry across the available typefaces. Code values retain their monospace role.
+- The 15 archived fixtures use their own fixed family and sample data. Validate the
+  current signed Mac and normal Linux main windows separately at equivalent logical sizes.
 - Title and value text must not rely on arbitrary intermediate Linux font weights alone.
 - Capture typography should prefer:
   - semantic classes per role

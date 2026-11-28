@@ -69,7 +69,7 @@ if [[ $1 == --session ]]; then
     "$CARGO_TARGET_DIR/$profile/examples/credential_store_probe"
     "$CARGO_TARGET_DIR/$profile/examples/desktop_runtime_probe"
     # GTK can otherwise log a rejected widget insertion while the probe exits successfully.
-    G_DEBUG="fatal-criticals${G_DEBUG:+:$G_DEBUG}" "$CARGO_TARGET_DIR/$profile/examples/native_ui_probe"
+    env -u SKYBRIDGE_UI_FONT_FAMILY G_DEBUG="fatal-criticals${G_DEBUG:+:$G_DEBUG}" "$CARGO_TARGET_DIR/$profile/examples/native_ui_probe"
 fi
 
 # Launch the normal application, observe its actual X11 window, and request the

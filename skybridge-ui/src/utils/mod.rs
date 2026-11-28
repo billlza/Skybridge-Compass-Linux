@@ -400,19 +400,6 @@ fn configure_font_rendering() {
 /// sheet itself is never edited at runtime.
 pub const STYLE_CSS: &str = include_str!("style.css");
 
-/// Font families preferred ahead of the desktop font, in order.
-///
-/// These are the macOS text faces. When none of them is installed the chain
-/// falls through to the user's own desktop font rather than to an arbitrary
-/// generic family, so the app never overrides a deliberate font choice.
-const PREFERRED_FONT_FAMILIES: &[&str] = &[
-    "SF Pro Text",
-    ".SF NS Text",
-    ".SF NS",
-    "Helvetica Neue",
-    "Inter",
-];
-
 /// Extracts the family name from a Pango font description such as
 /// `"Ubuntu Sans 11"` or `"Noto Sans Bold Italic 10"`.
 ///
@@ -428,52 +415,20 @@ fn font_family_from_description(description: &str) -> Option<String> {
     (!family.is_empty()).then_some(family)
 }
 
-/// Builds the runtime font-family chain.
-///
-/// `SKYBRIDGE_UI_FONT_FAMILY` replaces the chain outright, which is the escape
-/// hatch for a user who wants one specific face and nothing else.
-fn font_family_chain() -> String {
-    if let Ok(override_chain) = env::var("SKYBRIDGE_UI_FONT_FAMILY") {
-        let override_chain = override_chain.trim();
-        if !override_chain.is_empty() {
-            return override_chain.to_string();
-        }
+/// A deliberate override still applies to all runtime controls. With the system setting,
+/// only the window declares the family, so code values can retain their monospaced face.
+fn font_family_css(desktop: Option<&str>, explicit: Option<&str>) -> String {
+    const WINDOW: &str = ".main-window:not(.archive-preview)";
+    if let Some(chain) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!(
+            "{WINDOW}, {WINDOW} label, {WINDOW} button, {WINDOW} entry, {WINDOW} text, {WINDOW} box {{ font-family: {chain}; }}"
+        );
     }
-
-    let mut families: Vec<String> = PREFERRED_FONT_FAMILIES
-        .iter()
-        .map(|family| format!("\"{family}\""))
-        .collect();
-
-    if let Some(settings) = gtk4::Settings::default()
-        && let Some(description) = settings.gtk_font_name()
-        && let Some(family) = font_family_from_description(&description)
-    {
-        let quoted = format!("\"{family}\"");
-        if !families.contains(&quoted) {
-            families.push(quoted);
-        }
-    }
-
-    families.push("\"Cantarell\"".to_string());
-    families.push("sans-serif".to_string());
-    families.join(", ")
-}
-
-/// Stylesheet fragment applying the runtime font chain to the runtime shell.
-///
-/// Capture fixtures keep their own fixed chain so the screenshot parity gate is
-/// unaffected by whatever font the host happens to have installed.
-fn font_family_css() -> String {
-    let chain = font_family_chain();
-    format!(
-        ".main-window:not(.archive-preview),\n\
-         .main-window:not(.archive-preview) label,\n\
-         .main-window:not(.archive-preview) button,\n\
-         .main-window:not(.archive-preview) entry,\n\
-         .main-window:not(.archive-preview) text,\n\
-         .main-window:not(.archive-preview) box {{\n    font-family: {chain};\n}}\n"
-    )
+    let Some(family) = desktop.and_then(font_family_from_description) else {
+        return String::new(); // GTK inherits the desktop family directly.
+    };
+    let family = family.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{WINDOW} {{ font-family: \"{family}\", sans-serif; }}")
 }
 
 /// Initializes CSS styling for the active display.
@@ -496,7 +451,21 @@ pub fn init_css() -> Result<(), &'static str> {
     crate::theme::reload_scaled_css(STYLE_CSS)?;
 
     let font_provider = gtk4::CssProvider::new();
-    font_provider.load_from_string(&font_family_css());
+    let explicit = env::var("SKYBRIDGE_UI_FONT_FAMILY").ok();
+    if let Some(settings) = gtk4::Settings::default() {
+        let apply = {
+            let provider = font_provider.clone();
+            move |settings: &gtk4::Settings| {
+                let desktop = settings.gtk_font_name();
+                provider
+                    .load_from_string(&font_family_css(desktop.as_deref(), explicit.as_deref()));
+            }
+        };
+        apply(&settings);
+        settings.connect_gtk_font_name_notify(apply);
+    } else {
+        font_provider.load_from_string(&font_family_css(None, explicit.as_deref()));
+    }
     gtk4::style_context_add_provider_for_display(
         &display,
         &font_provider,
@@ -508,7 +477,18 @@ pub fn init_css() -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::font_family_from_description;
+    use super::{font_family_css, font_family_from_description};
+
+    #[test]
+    fn desktop_font_is_inherited_and_the_explicit_override_stays_scoped() {
+        let desktop = font_family_css(Some("Cantarell 11"), None);
+        assert!(desktop.contains("font-family: \"Cantarell\", sans-serif"));
+        assert!(!desktop.contains(" label"));
+        assert!(font_family_css(None, None).is_empty());
+        let manual = font_family_css(Some("Cantarell 11"), Some("monospace"));
+        assert!(manual.contains("font-family: monospace"));
+        assert!(manual.contains(":not(.archive-preview) label"));
+    }
 
     #[test]
     fn a_point_size_is_stripped_from_the_family() {

@@ -20,16 +20,6 @@
 @define-color shell-text-primary @window_fg_color;
 @define-color shell-text-secondary @sb-text-secondary;
 
-/* Prefer Apple-like text metrics when available, then fall back predictably. */
-.main-window,
-.main-window label,
-.main-window button,
-.main-window entry,
-.main-window text,
-.main-window box {
-    font-family: "SF Pro Text", ".SF NS Text", ".SF NS", "Helvetica Neue", "Segoe UI", "Inter", "Liberation Sans", "Cantarell", sans-serif;
-}
-
 .baseline-capture-root,
 .baseline-capture-root * {
     font-family: "Liberation Sans", "Helvetica Neue", sans-serif;
