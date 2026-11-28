@@ -54,7 +54,7 @@ pub const QPERIAPT_SHARED_SECRET_SIZE: usize = Q_PERIAPT_SECRET_LEN;
 /// Maximum application-context length accepted by the published ABI.
 pub const QPERIAPT_MAX_CONTEXT_SIZE: usize = Q_PERIAPT_MAX_APPLICATION_CONTEXT_BYTES;
 
-const EXPECTED_RUNTIME_VERSION: &str = "0.1.5";
+const EXPECTED_RUNTIME_VERSION: &str = "0.2.0";
 const EXPECTED_FIXED_SUITE_ID: &[u8] = b"ML-KEM-768+X25519";
 const POLICY_SIGNATURE_SIZE: usize = 3_309;
 const POLICY_VERIFICATION_KEY_SIZE: usize = 1_952;
@@ -305,7 +305,7 @@ fn sha256_open_file(file: &mut File) -> Result<[u8; 32], String> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn expected_library_sha256() -> Result<[u8; 32], String> {
-    hex::decode("ec055a355b1b30d09fd819b90d691a3549c9780f300a2bdb01d438b67a5667ee")
+    hex::decode("94caeef8b679992bf7933dc7400e28660db0c07822c36faba86868779e13c32e")
         .map_err(|error| format!("invalid compiled Q-Periapt digest: {error}"))?
         .try_into()
         .map_err(|_| "compiled Q-Periapt digest length is not 32".to_string())
@@ -313,7 +313,7 @@ fn expected_library_sha256() -> Result<[u8; 32], String> {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn expected_library_sha256() -> Result<[u8; 32], String> {
-    hex::decode("0274e5d698f1ce557a4fa3adb9640f2c0187614c0e407faa96ba18a9be191847")
+    hex::decode("234a25bfca17d66fc108124dd23f62c189213408b08ff0a040d8a78e680e13e6")
         .map_err(|error| format!("invalid compiled Q-Periapt digest: {error}"))?
         .try_into()
         .map_err(|_| "compiled Q-Periapt digest length is not 32".to_string())
@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn runtime_version_accepts_the_published_release() {
-        validate_runtime_version("0.1.5").expect("published Q-Periapt 0.1.5 runtime");
+        validate_runtime_version("0.2.0").expect("published Q-Periapt 0.2.0 runtime");
     }
 
     #[test]
@@ -1049,17 +1049,18 @@ mod tests {
         for version in [
             "0.1.3",
             "0.1.4",
-            "0.1.5-alpha.1",
-            "0.1.5+local",
+            "0.1.5",
+            "0.2.0-alpha.1",
+            "0.2.0+local",
             "",
-            "0.1.5\n",
+            "0.2.0\n",
         ] {
             let error = validate_runtime_version(version)
                 .expect_err("only the exact published runtime is admitted");
             assert!(matches!(
                 error,
                 QPeriaptRuntimeError::RuntimeContract(reason)
-                    if reason == format!("expected runtime 0.1.5, got {version}")
+                    if reason == format!("expected runtime 0.2.0, got {version}")
             ));
         }
     }

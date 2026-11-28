@@ -60,8 +60,8 @@ class QPeriaptRuntimeDistributionTests(unittest.TestCase):
             r'^readonly release_tag="([^"]+)"$', self.installer
         )
         self.assertEqual(installed_version, version)
-        self.assertEqual(version, "0.1.5")
-        self.assertEqual(release_tag, "abi2-platforms-v0.1.5-r4")
+        self.assertEqual(version, "0.2.0")
+        self.assertEqual(release_tag, "abi2-platforms-v0.2.0")
         self.assertIn(f"Q-Periapt C ABI2 `{version}` library", self.contract)
         documented_release = self.single_value(
             r"^The verified public release is `([^`]+)`", self.contract
@@ -134,7 +134,7 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
             raise RuntimeError(f"No installer fixture target for {architecture}")
         self.target = targets[architecture]
         self.library_bytes = b"Local installer fixture; this is not an ELF library.\n"
-        self.distribution = self.root / f"q-periapt-c-abi2-0.1.5-{self.target}"
+        self.distribution = self.root / f"q-periapt-c-abi2-0.2.0-{self.target}"
         (self.distribution / "lib").mkdir(parents=True)
         (self.distribution / "lib/libq_periapt_ffi.so.2").write_bytes(
             self.library_bytes
@@ -180,7 +180,7 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
 
     def prepare_installer(
         self,
-        release_tag: str = "abi2-platforms-v0.1.5-r4",
+        release_tag: str = "abi2-platforms-v0.2.0",
         *,
         archive_digest: str | None = None,
         library_digest: str | None = None,
@@ -243,7 +243,7 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
             prefix or self.prefix
         ) / "lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"
 
-    def license_directory(self, revision: str = "0.1.5-r4") -> Path:
+    def license_directory(self, revision: str = "0.2.0") -> Path:
         return self.prefix / f"share/licenses/skybridge-compass/qperiapt-{revision}"
 
     def snapshot(self, root: Path) -> dict[str, FileSnapshot]:
@@ -281,13 +281,13 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         self.assertEqual(self.library().read_bytes(), self.library_bytes)
         self.assertEqual(stat.S_IMODE(self.library().stat().st_mode), 0o444)
         self.assert_exact_metadata()
-        self.assertIn("Release: abi2-platforms-v0.1.5-r4", completed.stdout)
+        self.assertIn("Release: abi2-platforms-v0.2.0", completed.stdout)
         self.assertIn(f"Metadata: {self.license_directory()}", completed.stdout)
 
     def test_same_library_new_revision_and_repeat_preserve_existing_files(self) -> None:
-        self.prepare_installer("abi2-platforms-v0.1.5")
+        self.prepare_installer("abi2-platforms-v0.2.0-fixture-preview")
         self.run_installer()
-        old_metadata = self.snapshot(self.license_directory("0.1.5"))
+        old_metadata = self.snapshot(self.license_directory("0.2.0-fixture-preview"))
         old_library = self.snapshot(self.library())
         (self.distribution / "README.md").write_bytes(b"new fixture revision\n")
         self.metadata["README.md"] = b"new fixture revision\n"
@@ -297,7 +297,7 @@ class QPeriaptRuntimeInstallerTests(unittest.TestCase):
         new_metadata = self.snapshot(self.license_directory())
         self.run_installer()
         self.assertEqual(self.snapshot(self.library()), old_library)
-        self.assertEqual(self.snapshot(self.license_directory("0.1.5")), old_metadata)
+        self.assertEqual(self.snapshot(self.license_directory("0.2.0-fixture-preview")), old_metadata)
         self.assertEqual(self.snapshot(self.license_directory()), new_metadata)
 
     def test_existing_metadata_corruption_is_rejected_without_repair(self) -> None:

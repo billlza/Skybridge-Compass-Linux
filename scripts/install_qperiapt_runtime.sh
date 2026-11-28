@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly release_version="0.1.5"
-readonly release_tag="abi2-platforms-v0.1.5-r4"
+readonly release_version="0.2.0"
+readonly release_tag="abi2-platforms-v0.2.0"
 readonly release_base_url="https://github.com/billlza/q-periapt/releases/download/${release_tag}"
 
 usage() {
@@ -52,13 +52,13 @@ fi
 case "$(uname -m)" in
   x86_64 | amd64)
     target="x86_64-unknown-linux-gnu"
-    archive_sha256="ba49aec9acaa49df8b5730c8b5806260e26f1483ef215d64df8d4b5a76afcc99"
-    library_sha256="0274e5d698f1ce557a4fa3adb9640f2c0187614c0e407faa96ba18a9be191847"
+    archive_sha256="6fecb40b4f3390be5759c4f026865b25db19587102ef1a1c72cea5be4da8edb6"
+    library_sha256="234a25bfca17d66fc108124dd23f62c189213408b08ff0a040d8a78e680e13e6"
     ;;
   aarch64 | arm64)
     target="aarch64-unknown-linux-gnu"
-    archive_sha256="b081e490a516f2d428fc0ede37a32782444d298b60d26e12a699b54bb9e50cd9"
-    library_sha256="ec055a355b1b30d09fd819b90d691a3549c9780f300a2bdb01d438b67a5667ee"
+    archive_sha256="a89484c0c1007657111845b91a10dcef569ad7675f7043ad135c6e7a1a410381"
+    library_sha256="94caeef8b679992bf7933dc7400e28660db0c07822c36faba86868779e13c32e"
     ;;
   *)
     printf 'Q-Periapt ABI2 has no admitted Linux binary for architecture %s.\n' "$(uname -m)" >&2

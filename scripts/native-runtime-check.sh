@@ -94,7 +94,7 @@ exercise_desktop() {
     fi
     app_pid=
 }
-binary="$CARGO_TARGET_DIR/$profile/skybridge-compass"
+binary=${SKYBRIDGE_RUNTIME_APP:-"$CARGO_TARGET_DIR/$profile/skybridge-compass"}
 if [[ $1 == --policy-session ]]; then
     exercise_desktop env SB_ENABLE_QPERIAPT=1 "$binary"
     identity="$XDG_DATA_HOME/compass/p2p_identity.json"

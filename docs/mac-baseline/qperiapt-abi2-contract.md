@@ -17,7 +17,7 @@ The implementation is aligned to these mature Apple contracts:
 - application-context-bound KEM calls only. Context-free calls fail explicitly.
 
 The Ubuntu implementation keeps native code behind the existing crypto-provider
-boundary. It loads the selected Q-Periapt C ABI2 `0.1.5` library rather than
+boundary. It loads the selected Q-Periapt C ABI2 `0.2.0` library rather than
 copying the Q-Periapt Rust implementation into this repository. The ABI version,
 runtime version, suite identifier, symbol set, fixed sizes, signed policy,
 verification-key pin, policy digest, policy decision, and native KEM round trip
@@ -25,16 +25,15 @@ must all pass before suite `0x0012` can be advertised or selected.
 
 ## Linux runtime admission
 
-The verified public release is `abi2-platforms-v0.1.5-r4`, retaining product
-version `0.1.5` and C ABI2. Public readback is complete. The ARM64 Ubuntu
-installation and native admission/KEM probe passed on 2026-09-09; x86-64 package
-inspection is separate from runtime execution. The two supported Linux
-architectures have independent binary pins:
+The verified public release is `abi2-platforms-v0.2.0`. Both Linux archives
+identify SDK 0.2.0, C ABI major 2 and the 51-export contract. The installer
+checks the architecture-specific archive and library digests. The application
+also verifies the opened library before resolving its ABI functions.
 
 | Architecture | Archive SHA-256 | Library SHA-256 |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `ba49aec9acaa49df8b5730c8b5806260e26f1483ef215d64df8d4b5a76afcc99` | `0274e5d698f1ce557a4fa3adb9640f2c0187614c0e407faa96ba18a9be191847` |
-| `aarch64-unknown-linux-gnu` | `b081e490a516f2d428fc0ede37a32782444d298b60d26e12a699b54bb9e50cd9` | `ec055a355b1b30d09fd819b90d691a3549c9780f300a2bdb01d438b67a5667ee` |
+| `x86_64-unknown-linux-gnu` | `6fecb40b4f3390be5759c4f026865b25db19587102ef1a1c72cea5be4da8edb6` | `234a25bfca17d66fc108124dd23f62c189213408b08ff0a040d8a78e680e13e6` |
+| `aarch64-unknown-linux-gnu` | `a89484c0c1007657111845b91a10dcef569ad7675f7043ad135c6e7a1a410381` | `94caeef8b679992bf7933dc7400e28660db0c07822c36faba86868779e13c32e` |
 
 The strictly verified package manifests identify ELF64 x86-64 and AArch64
 libraries with SONAME `libq_periapt_ffi.so.2`. Both reference at most glibc 2.34,
@@ -45,7 +44,7 @@ a non-executable stack, and no RPATH/RUNPATH, text relocations, or debug section
 The product keeps its Ubuntu 24.04 baseline (glibc 2.39); portable package
 verification does not replace the target-host admission and KEM probe below.
 
-After the exact public R4 assets pass readback, install into a staging or product
+Install the verified 0.2.0 distribution into a new staging or product
 prefix:
 
 ```sh
