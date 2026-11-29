@@ -581,6 +581,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .ok_or("missing permissions category")?;
     security_tab.set_active(true);
+    let permission_rows: Vec<_> = descendants(settings_page.widget.upcast_ref())
+        .into_iter()
+        .filter(|widget| widget.has_css_class("permission-row"))
+        .collect();
+    assert_eq!(permission_rows.len(), 5);
+    for row in permission_rows {
+        let slot = row
+            .first_child()
+            .and_then(|widget| widget.downcast::<gtk::CenterBox>().ok())
+            .ok_or("missing permission symbol slot")?;
+        let symbol = slot.center_widget().ok_or("missing permission symbol")?;
+        assert_eq!(slot.width_request(), skybridge_ui::theme::px(20));
+        assert_eq!(symbol.width_request(), skybridge_ui::theme::px(16));
+        let column = row
+            .last_child()
+            .and_then(|widget| widget.downcast::<gtk::Box>().ok())
+            .ok_or("missing permission status column")?;
+        assert_eq!(column.orientation(), gtk::Orientation::Vertical);
+        let status = column.first_child().ok_or("missing permission status")?;
+        assert!(status.has_css_class("permission-value"));
+        assert_eq!(status.halign(), gtk::Align::End);
+    }
     let prefs = skybridge_ui::InterfacePreferences::from_appearance(&applied.borrow().appearance);
     settings_page.apply_change(SettingsChange::Interface(prefs))?;
     settings_page.reload_editor(&applied.borrow())?;

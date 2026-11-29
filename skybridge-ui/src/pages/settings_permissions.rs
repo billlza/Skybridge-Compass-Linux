@@ -29,6 +29,16 @@ impl Availability {
     fn usable(self) -> bool {
         matches!(self, Self::Available | Self::Enabled)
     }
+    fn show(self, label: &gtk::Label) {
+        let emphasis = match self {
+            Self::Available | Self::Enabled => "success",
+            Self::Ask => "warning",
+            Self::Denied => "error",
+            Self::Disabled | Self::NotProvided | Self::Unknown => "dim-label",
+        };
+        label.set_css_classes(&["permission-value", emphasis]);
+        label.set_text(self.label());
+    }
     fn from_permission(value: Option<&str>) -> Self {
         match value {
             Some("yes") => Self::Available,
@@ -449,14 +459,17 @@ pub(super) fn build(page: &gtk::Box) {
             "",
         ),
     ] {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.add_css_class("permission-row");
         let icon = symbol.map_or_else(
-            || crate::components::settings_gear(18, true),
-            |item| settings_symbols::icon(item, 18),
+            || crate::components::settings_gear(16, true),
+            |item| settings_symbols::icon(item, 16),
         );
         icon.add_css_class("permission-icon");
-        row.append(&icon);
+        let slot = gtk::CenterBox::new();
+        slot.set_center_widget(Some(&icon));
+        crate::theme::register_scaled_size(&slot, Some(20), None);
+        row.append(&slot);
         let copy = gtk::Box::new(gtk::Orientation::Vertical, 2);
         copy.set_hexpand(true);
         let label = gtk::Label::builder().label(title).xalign(0.).build();
@@ -470,16 +483,21 @@ pub(super) fn build(page: &gtk::Box) {
         label.add_css_class("permission-caption");
         copy.append(&label);
         row.append(&copy);
+        let trailing = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        trailing.set_valign(gtk::Align::Center);
         let value = gtk::Label::new(None);
+        value.set_halign(gtk::Align::End);
         value.add_css_class("permission-value");
-        row.append(&value);
+        trailing.append(&value);
         values.push(value);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        actions.set_halign(gtk::Align::End);
         if panel_id == "gnome-location-panel.desktop" {
             let request = gtk::Button::with_label(tr("请求授权", "Request access", "許可を求める"));
             request.add_css_class("settings-small-button");
             request.set_valign(gtk::Align::Center);
             request.set_action_name(Some("app.request-city-access"));
-            row.append(&request);
+            actions.append(&request);
         }
         if let Some(target) = installed
             .iter()
@@ -497,8 +515,12 @@ pub(super) fn build(page: &gtk::Box) {
                     label.set_text(&error.to_string());
                 }
             });
-            row.append(&open);
+            actions.append(&open);
         }
+        if actions.first_child().is_some() {
+            trailing.append(&actions);
+        }
+        row.append(&trailing);
         detail.append(&row);
     }
     let help = preference_section(
@@ -559,7 +581,7 @@ pub(super) fn build(page: &gtk::Box) {
                         tr("项可用", "available", "項目が利用可能")
                     ));
                     for (label, state) in labels.iter().zip(states) {
-                        label.set_text(state.label());
+                        state.show(label);
                     }
                 }
                 Err(_) => {
@@ -569,7 +591,7 @@ pub(super) fn build(page: &gtk::Box) {
                         "状態確認がタイムアウトしました",
                     ));
                     for label in labels {
-                        label.set_text(Availability::Unknown.label());
+                        Availability::Unknown.show(&label);
                     }
                 }
             }

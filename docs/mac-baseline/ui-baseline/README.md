@@ -30,6 +30,17 @@ The 15 archived scenes have fixed sample data. The normal desktop uses the
 current account and services. Compare its windows separately against the current
 Mac product, including the visible controls at equivalent logical sizes.
 
+The archived inputs predate the current settings window. The March 12 Mac
+fixture at `6576e954a5bb7b9c42a367ba43f086d383e5f495` reproduces 12 of the
+15 logical PNGs exactly. Its Security, Remote and Monitor scenes (010, 014
+and 015) differ. For example, that source includes an Account panel in
+Security, while the archived PNG shows only Preferences and Security. The
+current signed desktop has an interactive Permissions category with a
+permission summary, details and help. Use the archived inputs for their
+named scenarios and compare the ordinary desktop with a signed Mac main
+window at the same logical scale. A failed pixel count identifies neither
+a missing control nor the cause of the difference on its own.
+
 The archived PNGs have 1200×800 samples and record a 2400×1600 original backing
 surface. GTK saves its own two-pixels-per-point render in `backing-2x/` beside
 the logical PNGs. The exporter aligns the outer pixel centers when resolving the
