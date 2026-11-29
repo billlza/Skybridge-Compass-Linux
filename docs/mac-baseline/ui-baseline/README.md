@@ -42,6 +42,16 @@ named scenarios and compare the ordinary desktop with a signed Mac main
 window at the same logical scale. A failed pixel count identifies neither
 a missing control nor the cause of the difference on its own.
 
+The original March 9 producer revision is unknown. The reconstructed SwiftUI
+scenes omit the later Account group in Security, use three compact session
+cards and a centered preview in Remote, and put the four metric cards above
+the snapshot panel in Monitor. To check all 15 on a Mac with Pillow, run
+`python3 scripts/check_historical_mac_fixtures.py --mac-checkout /path/to/SkyBridge --out /tmp/skybridge-mac-control`.
+The command reads the pinned source from Git, applies the documented scene
+changes in a temporary directory, renders at native backing resolution, and
+invokes the existing comparator. The Linux renderer does not consume those
+outputs.
+
 The historical `reports/latest` result needs a provenance check. All 15
 retained `screenshots/ubuntu` images decode to the same visible RGB pixels as
 their Mac counterparts. In imported revision `c209105`, the default capture

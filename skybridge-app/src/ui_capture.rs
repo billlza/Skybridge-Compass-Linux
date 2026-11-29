@@ -1127,7 +1127,7 @@ fn build_remote_page() -> gtk::Box {
         .spacing(16)
         .build();
 
-    let sessions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let sessions = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     sessions.set_homogeneous(true);
     for (title, headline) in [
         ("Primary Session", "MacBook Pro"),

@@ -32,6 +32,20 @@ def resize(window, width, height):
     command("xdotool", "windowsize", window, width, height)
 
 
+def original_allocation(window):
+    """Wait for the first X11 configure and GTK allocation before saving the restore size."""
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        native = dict(line.split("=", 1) for line in command("xdotool", "getwindowgeometry", "--shell", window).splitlines())
+        size = [int(native["WIDTH"]), int(native["HEIGHT"])]
+        box = geometry()
+        if (min(size) > 1 and box.get("mapped") and box.get("surface") == size
+                and (not box.get("shellMapped") or box.get("sidebar", 0) > 0)):
+            return box
+        time.sleep(.09)
+    raise ValueError(f"Initial X11 and GTK allocations did not agree: X11 {size}, GTK {box}")
+
+
 def inspect_size(window, width, height):
     resize(window, width, height)
     expected = min(2., max(.75, min(width / 1280., height / 720.)))
@@ -59,7 +73,7 @@ def main():
                       "org.freedesktop.DBus.GetConnectionUnixProcessID", "com.skybridge.compass.ubuntu")
     if not re.fullmatch(rf"\(uint32 {args.pid},\)", bus_pid):
         raise ValueError("The GTK action owner differs from the tested executable")
-    original = geometry()["surface"]
+    original = original_allocation(args.window)["surface"]
     try:
         measurements = [inspect_size(args.window, width, height) for width, height in
                         ((1280, 772), (1024, 680), (1280, 772))]
@@ -69,7 +83,7 @@ def main():
                     or abs(restored["sidebar"] - large["sidebar"]) > 1):
                 raise ValueError(f"The visible sidebar did not scale in proportion: {measurements}")
     finally:
-        resize(args.window, *original)
+        inspect_size(args.window, *original)
     print("Verified native window scaling at 1280 × 772 and 1024 × 680")
 
 

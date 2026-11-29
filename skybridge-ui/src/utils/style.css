@@ -1780,6 +1780,7 @@ preferencesgroup {
 
 .baseline-preview-box {
     background-color: rgba(0, 0, 0, 0.22);
+    border-radius: 20px;
 }
 
 .baseline-preview-title {

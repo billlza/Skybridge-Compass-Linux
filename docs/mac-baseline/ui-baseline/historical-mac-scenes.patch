@@ -1,0 +1,149 @@
+--- a/Sources/MacUIBaselineCapture/main.swift
++++ b/Sources/MacUIBaselineCapture/main.swift
+@@ -410,28 +410,30 @@
+                     settingsRow("Clipboard policy", value: "Trusted peers only")
+                 }
+             }
+-            glassPanel(title: "Account", trailing: nil) {
+-                VStack(spacing: 12) {
+-                    HStack {
+-                        Circle()
+-                            .fill(Color.cyan.opacity(0.85))
+-                            .frame(width: 38, height: 38)
+-                            .overlay(Text("G").font(.system(size: 18, weight: .bold)).foregroundStyle(.white))
+-                        VStack(alignment: .leading, spacing: 2) {
+-                            Text("Not Signed In").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+-                            Text("Sign in from the Login page to sync settings and profile")
+-                                .font(.system(size: 12, weight: .medium))
+-                                .foregroundStyle(.white.opacity(0.58))
++            if !capture.state.contains("Security") {
++                glassPanel(title: "Account", trailing: nil) {
++                    VStack(spacing: 12) {
++                        HStack {
++                            Circle()
++                                .fill(Color.cyan.opacity(0.85))
++                                .frame(width: 38, height: 38)
++                                .overlay(Text("G").font(.system(size: 18, weight: .bold)).foregroundStyle(.white))
++                            VStack(alignment: .leading, spacing: 2) {
++                                Text("Not Signed In").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
++                                Text("Sign in from the Login page to sync settings and profile")
++                                    .font(.system(size: 12, weight: .medium))
++                                    .foregroundStyle(.white.opacity(0.58))
++                            }
++                            Spacer()
++                            Text("Sign In")
++                                .font(.system(size: 14, weight: .bold))
++                                .foregroundStyle(.white)
++                                .padding(.horizontal, 16)
++                                .padding(.vertical, 8)
++                                .background(Capsule().fill(Color.blue.opacity(0.82)))
+                         }
+-                        Spacer()
+-                        Text("Sign In")
+-                            .font(.system(size: 14, weight: .bold))
+-                            .foregroundStyle(.white)
+-                            .padding(.horizontal, 16)
+-                            .padding(.vertical, 8)
+-                            .background(Capsule().fill(Color.blue.opacity(0.82)))
++                        settingsRow("Sync Status", value: "Last synced: just now")
+                     }
+-                    settingsRow("Sync Status", value: "Last synced: just now")
+                 }
+             }
+             if capture.state.contains("Security") {
+@@ -458,75 +460,38 @@
+
+     private var remotePage: some View {
+         VStack(spacing: 16) {
+-            glassPanel(title: "Trusted Active Sessions", trailing: "1 active") {
+-                HStack(spacing: 12) {
+-                    remoteSessionCard(
+-                        title: "MacBook Pro",
+-                        subtitle: "WebRTC + verified input",
+-                        latency: "18 ms",
+-                        bandwidth: "82 Mbps",
+-                        accent: .green
+-                    )
+-                    compactCard("Transport", headline: "Verified input")
++            glassPanel(title: "Trusted Active Sessions", trailing: nil) {
++                HStack(spacing: 16) {
++                    compactCard("Primary Session", headline: "MacBook Pro")
++                    compactCard("Transport", headline: "WebRTC + verified input")
+                     compactCard("Latency", headline: "18 ms")
+                 }
+             }
+-            glassPanel(title: "Preview", trailing: "Verified live") {
+-                VStack(spacing: 14) {
+-                    HStack {
+-                        VStack(alignment: .leading, spacing: 4) {
+-                            Text("MacBook Pro")
+-                                .font(.system(size: 16, weight: .bold))
+-                                .foregroundStyle(.white)
+-                            Text("Streaming with verified input")
+-                                .font(.system(size: 12, weight: .medium))
+-                                .foregroundStyle(.white.opacity(0.58))
+-                        }
+-                        Spacer()
+-                        HStack(spacing: 8) {
+-                            previewBadge("60 FPS")
+-                            previewBadge("Secure")
+-                        }
+-                    }
+-
+-                    ZStack(alignment: .bottomLeading) {
+-                        RoundedRectangle(cornerRadius: 20).fill(Color.black.opacity(0.22))
+-                        VStack(alignment: .leading, spacing: 6) {
+-                            Text("Streaming with verified input")
+-                                .font(.system(size: 24, weight: .semibold))
+-                                .foregroundStyle(.white.opacity(0.84))
+-                            Text("Cross-network relay stable • low-latency pointer sync")
+-                                .font(.system(size: 13, weight: .medium))
+-                                .foregroundStyle(.white.opacity(0.56))
+-                        }
+-                        .padding(22)
+-                    }
+-                    .frame(height: 360)
+-                }
++            glassPanel(title: "Preview", trailing: nil) {
++                ZStack {
++                    RoundedRectangle(cornerRadius: 20).fill(Color.black.opacity(0.22))
++                    Text("Streaming with verified input")
++                        .font(.system(size: 24, weight: .semibold))
++                        .foregroundStyle(.white.opacity(0.84))
++                }
++                .frame(height: 360)
+             }
+         }
+     }
+
+     private var monitorPage: some View {
+-        glassPanel(title: "Live Snapshot", trailing: "Active monitoring") {
+-            VStack(alignment: .leading, spacing: 16) {
+-                HStack(spacing: 12) {
+-                    compactMetricChip("CPU", value: "42%", color: .orange, icon: "cpu")
+-                    compactMetricChip("Memory", value: "68%", color: .blue, icon: "memorychip")
+-                    compactMetricChip("Bandwidth", value: "128 Mb/s", color: .green, icon: "network")
+-                    compactMetricChip("Thermal", value: "57°C", color: .pink, icon: "thermometer")
+-                }
+-
++        VStack(spacing: 16) {
++            HStack(spacing: 16) {
++                metricCard("CPU", value: "42%", color: .orange, icon: "cpu")
++                metricCard("Memory", value: "68%", color: .blue, icon: "memorychip")
++                metricCard("Bandwidth", value: "128 Mb/s", color: .green, icon: "network")
++                metricCard("Thermal", value: "57°C", color: .pink, icon: "thermometer")
++            }
++            glassPanel(title: "Live Snapshot", trailing: "Active monitoring") {
+                 VStack(alignment: .leading, spacing: 14) {
+                     monitorBar("Remote stream FPS stable above 58 fps", value: 0.82, color: .green)
+                     monitorBar("No thermal throttling detected", value: 0.58, color: .blue)
+                     monitorBar("Transfer queue healthy • zero retries", value: 0.74, color: .orange)
+-                }
+-
+-                HStack(spacing: 12) {
+-                    previewBadge("Overall health · Excellent")
+-                    previewBadge("Load · 24%")
+-                    previewBadge("Cooling · Nominal")
+                 }
+             }
+         }
