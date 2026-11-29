@@ -32,7 +32,7 @@ pub use settings::{
     SettingsContentModel, SettingsContentParts, SettingsPage, build_settings_content_with_variant,
 };
 pub use settings_editor::SettingsChange;
-pub use transfers::TransfersPage;
+pub use transfers::{FileSelectionControls, TransfersPage};
 pub use usb::{
     UsbContentModel, UsbContentParts, UsbDeviceSummary, UsbFunctionClasses, UsbPage,
     build_usb_content_with_variant, default_usb_fixture_rows,

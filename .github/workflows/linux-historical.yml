@@ -1,0 +1,87 @@
+name: Linux historical Mac fixtures
+on:
+  workflow_call:
+    inputs:
+      product_run_id:
+        required: true
+        type: string
+      expected_sha:
+        required: true
+        type: string
+  workflow_run:
+    workflows: [Linux native client]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  source:
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.display_title == 'Current Linux product' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+      run: ${{ steps.verify.outputs.run }}
+    steps:
+      - name: Bind the archived comparison to a completed product run
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_RUN: ${{ inputs.product_run_id || github.event.workflow_run.id }}
+          REVISION: ${{ inputs.expected_sha || github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PRODUCT_RUN" =~ ^[0-9]+$ && "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRODUCT_RUN" > "$RUNNER_TEMP/run.json"
+          jq -e --arg sha "$REVISION" --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/linux.yml" and .display_title == "Current Linux product" and
+            .status == "completed" and .conclusion == "success" and .head_sha == $sha and
+            .head_repository.full_name == $repo' "$RUNNER_TEMP/run.json" > /dev/null
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "run=$PRODUCT_RUN" >> "$GITHUB_OUTPUT"
+  historical:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: SkyBridge-Linux-${{ runner.arch }}
+          path: ${{ runner.temp }}/product
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run }}
+      - name: Install the native display and archived font families
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-1 libadwaita-1-0 libpipewire-0.3-0t64 libavcodec60 libavformat60 libswscale7 libasound2t64 xvfb xauth dbus-x11 gnome-keyring fonts-liberation fonts-droid-fallback python3-pil
+      - name: Verify and render the published binary independently of the comparison inputs
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/product"
+          arch=$(uname -m)
+          tar -xzf "$dir/SkyBridge-Linux-$arch.tar.gz" -C "$dir"
+          product="$dir/skybridge-linux-$arch"
+          (cd "$product" && sha256sum --check --quiet SHA256SUMS)
+          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- /usr/bin/python3 scripts/test_ui_capture_independence.py "$product/launch.sh"
+          echo "HISTORICAL_BINARY=$product/launch.sh" >> "$GITHUB_ENV"
+      - name: Compare all 15 rendered scenes at the original per-image threshold
+        id: compare
+        run: |
+          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- /usr/bin/python3 scripts/capture_ui_baseline.py --skip-build --binary "$HISTORICAL_BINARY" --ubuntu-dir "$RUNNER_TEMP/history/screens" --out-dir "$RUNNER_TEMP/history/comparison"
+      - name: Retain the historical score and images
+        if: ${{ !cancelled() && (steps.compare.outcome == 'success' || steps.compare.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SkyBridge-historical-${{ runner.arch }}
+          path: ${{ runner.temp }}/history
+          if-no-files-found: error
+          compression-level: 0

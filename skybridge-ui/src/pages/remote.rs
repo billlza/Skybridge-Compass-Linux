@@ -119,6 +119,7 @@ impl RemotePage {
         );
         let connect_now = Self::discovery_button(discovery_label);
         connect_now.set_halign(gtk::Align::Start);
+        crate::desktop::landmark(&connect_now, "remote-discovery");
         sessions_panel.append(&connect_now);
         let session_list = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -155,6 +156,9 @@ impl RemotePage {
             "New connection",
             "新しい接続",
         ));
+        crate::desktop::landmark(&connect, "remote-new");
+        connect.set_halign(gtk::Align::Start);
+        crate::desktop::landmark(&rail, "remote-rail");
         rail.append(&connect);
 
         let session_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -193,7 +197,9 @@ impl RemotePage {
             .css_classes(vec!["remote-preview".to_string()])
             .build();
         let preview_icon = utils::image_from_icon_name("video-display-symbolic");
-        crate::theme::set_icon_size(&preview_icon, 56);
+        crate::theme::set_icon_size(&preview_icon, 64);
+        preview_icon.set_halign(gtk::Align::Center);
+        crate::desktop::landmark(&preview_icon, "remote-preview-icon");
         preview.append(&preview_icon);
         let preview_title = gtk::Label::builder()
             .label(utils::text("Waiting for a remote screen"))

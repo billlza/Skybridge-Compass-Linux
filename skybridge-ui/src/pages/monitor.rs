@@ -120,6 +120,7 @@ impl MonitorPage {
             .spacing(16)
             .homogeneous(true)
             .build();
+        cards.add_css_class("monitor-metrics");
         let (cpu_card, cpu_value) =
             Self::create_stat_card("CPU", "0%", "cpu-symbolic", "monitor-card monitor-cpu");
         let (memory_card, memory_value) = Self::create_stat_card(
@@ -178,8 +179,11 @@ impl MonitorPage {
         heading.set_hexpand(true);
         toolbar.append(&heading);
         let sampling_button = gtk::Button::new();
-        sampling_button.add_css_class("settings-small-button");
+        sampling_button.add_css_class("flat");
+        sampling_button.set_valign(gtk::Align::Center);
         sampling_button.set_action_name(Some("win.toggle-monitor-sampling"));
+        crate::desktop::landmark(&sampling_button, "monitor-sampling");
+        crate::desktop::landmark(&overview, "monitor-overview");
         toolbar.append(&sampling_button);
         overview.append(&toolbar);
         overview.append(&cards);
@@ -324,6 +328,15 @@ impl MonitorPage {
         let icon = utils::image_from_icon_name(icon_name);
         crate::theme::set_icon_size(&icon, 22);
         icon.add_css_class("card-icon");
+        icon.set_halign(gtk::Align::Start);
+        if extra_class.split_ascii_whitespace().any(|class| {
+            matches!(
+                class,
+                "monitor-cpu" | "monitor-memory" | "monitor-bandwidth" | "monitor-thermal"
+            )
+        }) {
+            crate::desktop::landmark(&icon, "monitor-metric-icon");
+        }
         card.append(&icon);
 
         let title_label = gtk::Label::builder()

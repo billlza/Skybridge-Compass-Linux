@@ -1,20 +1,42 @@
 name: Linux native client
+run-name: ${{ inputs.track == 'historical' && 'Archived Linux visual comparison' || 'Current Linux product' }}
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      track:
+        description: Visual contract to run
+        type: choice
+        options: [current, historical]
+        default: current
+      product_run_id:
+        description: Completed current-product run providing both archives for a historical comparison
+        type: string
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
-  group: linux-native-${{ github.workflow }}-${{ github.ref }}
+  group: linux-native-${{ github.ref }}-${{ inputs.track || 'current' }}
   cancel-in-progress: true
 
 jobs:
+  historical:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.track == 'historical' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/linux-historical.yml
+    with:
+      product_run_id: ${{ inputs.product_run_id }}
+      expected_sha: ${{ github.sha }}
+
   native:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.track == 'current' }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +61,8 @@ jobs:
             libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
             fontconfig fonts-liberation fonts-droid-fallback xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool python3-pil
+      - name: Enable the capture locale
+        run: sudo locale-gen zh_CN.UTF-8
       - name: Record pinned compiler and native libraries
         run: |
           rustup show active-toolchain
@@ -91,33 +115,17 @@ jobs:
           dbus-run-session -- cargo test --manifest-path vendor/ksni/Cargo.toml --lib --test tokio --locked -- --test-threads=1
           cargo check --manifest-path vendor/ksni/Cargo.toml --examples --locked
 
-      - name: Check that GTK renders independently of reference images
+      - name: Compare the current GTK window against the signed Mac and Durham observations
+        id: current_window
         run: |
-          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
-            /usr/bin/python3 scripts/test_ui_capture_independence.py target/release/skybridge-compass
-      - name: Compare all 15 historical GTK scenes with the frozen Mac fixtures
-        id: visual_comparison
-        run: |
-          xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
-            /usr/bin/python3 scripts/capture_ui_baseline.py --skip-build --profile release \
-              --ubuntu-dir "$RUNNER_TEMP/linux-ui/screens" --out-dir "$RUNNER_TEMP/linux-ui/comparison"
-      - name: Show the historical comparison results
-        if: ${{ !cancelled() && (steps.visual_comparison.outcome == 'success' || steps.visual_comparison.outcome == 'failure') }}
-        run: |
-          {
-            echo 'These scores compare the archived 1200 × 800 scenes. The signed main windows have separate product checks.'
-            echo
-            cat "$RUNNER_TEMP/linux-ui/comparison/summary.md"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain the candidate and diagnostics from a failed visual comparison
-        if: ${{ failure() && steps.visual_comparison.outcome == 'failure' }}
+          export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN
+          bash scripts/qualify_current_desktop.sh "$GITHUB_WORKSPACE/target/release/examples/current_desktop" "$RUNNER_TEMP/current-desktop"
+      - name: Retain current-window measurements, independent native screenshots and the negative control
+        if: ${{ !cancelled() && (steps.current_window.outcome == 'success' || steps.current_window.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: SkyBridge-visual-diagnostics-${{ runner.arch }}
-          path: |
-            ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
-            ${{ runner.temp }}/linux-ui/comparison
-            ${{ runner.temp }}/linux-ui/screens
+          name: SkyBridge-current-desktop-${{ runner.arch }}
+          path: ${{ runner.temp }}/current-desktop
           if-no-files-found: error
           compression-level: 0
       - name: Upload the tested Linux product
@@ -125,14 +133,5 @@ jobs:
         with:
           name: SkyBridge-Linux-${{ runner.arch }}
           path: ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-      - name: Retain successful GTK comparisons and original backing surfaces
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: SkyBridge-visual-results-${{ runner.arch }}
-          path: |
-            ${{ runner.temp }}/linux-ui/comparison
-            ${{ runner.temp }}/linux-ui/screens
           if-no-files-found: error
           compression-level: 0

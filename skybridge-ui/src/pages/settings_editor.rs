@@ -436,6 +436,7 @@ pub(super) fn check(
     status: &gtk::Label,
 ) -> gtk::CheckButton {
     let button = gtk::CheckButton::with_label(title);
+    crate::desktop::landmark(&button, "preference-toggle");
     button.set_active(value);
     let committed = Cell::new(value);
     let handler = handler.clone();
@@ -572,11 +573,26 @@ fn entry(
     status: &gtk::Label,
 ) -> (adw::ActionRow, gtk::Entry) {
     let row = adw::ActionRow::builder().title(title).build();
+    let (input, save) = entry_controls(title, value, change, handler, status);
+    row.add_suffix(&input);
+    row.add_suffix(&save);
+    group.add(&row);
+    (row, input)
+}
+
+fn entry_controls(
+    title: &str,
+    value: &str,
+    change: fn(String) -> SettingsChange,
+    handler: &ChangeHandler,
+    status: &gtk::Label,
+) -> (gtk::Entry, gtk::Button) {
     let input = gtk::Entry::builder()
         .text(value)
         .hexpand(true)
         .valign(gtk::Align::Center)
         .build();
+    input.update_property(&[gtk::accessible::Property::Label(title)]);
     let save = gtk::Button::with_label(tr("保存", "Save", "保存"));
     save.set_valign(gtk::Align::Center);
     let handler = handler.clone();
@@ -585,10 +601,7 @@ fn entry(
     save.connect_clicked(move |_| {
         submit(&handler, &status, change(value.text().trim().to_string()));
     });
-    row.add_suffix(&input);
-    row.add_suffix(&save);
-    group.add(&row);
-    (row, input)
+    (input, save)
 }
 fn accent_picker(
     group: &gtk::Box,
@@ -688,15 +701,16 @@ fn accent_picker(
     group.append(&line);
 }
 
-fn add_folder_picker(
-    row: &adw::ActionRow,
-    input: &gtk::Entry,
-    handler: &ChangeHandler,
-    status: &gtk::Label,
-) {
-    let choose = gtk::Button::with_label(tr("选择文件夹", "Choose folder", "フォルダーを選択"));
+fn folder_picker(input: &gtk::Entry, handler: &ChangeHandler, status: &gtk::Label) -> gtk::Button {
+    let choose = gtk::Button::with_label(tr("选择", "Choose", "選択"));
+    choose.add_css_class("settings-small-button");
+    choose.update_property(&[gtk::accessible::Property::Label(tr(
+        "选择文件夹",
+        "Choose folder",
+        "フォルダーを選択",
+    ))]);
     choose.set_valign(gtk::Align::Center);
-    row.add_suffix(&choose);
+    crate::desktop::landmark(&choose, "receive-folder");
     let input = input.downgrade();
     let status = status.downgrade();
     let handler = handler.clone();
@@ -759,6 +773,7 @@ fn add_folder_picker(
             }
         });
     });
+    choose
 }
 
 fn preference_picker<T: Copy + PartialEq + 'static>(
@@ -850,7 +865,7 @@ fn video_controls(
     ];
     let grid = gtk::Grid::builder()
         .column_homogeneous(true)
-        .column_spacing(8)
+        .column_spacing(6)
         .row_spacing(6)
         .build();
     let selected = Rc::new(RefCell::new(Vec::<(
@@ -859,6 +874,7 @@ fn video_controls(
     )>::new()));
     for (i, (value, name, dimensions)) in cards.into_iter().enumerate() {
         let button = gtk::Button::new();
+        crate::desktop::landmark(&button, &format!("resolution-{i}"));
         button.add_css_class("video-resolution-card");
         if value == settings.resolution {
             button.add_css_class("selected");
@@ -1134,6 +1150,8 @@ pub(super) fn build(
         .child(&nav)
         .build();
     sidebar.append(&categories);
+    crate::desktop::landmark(&sidebar, "category-rail");
+    crate::desktop::landmark(&stack, "settings-detail");
     sidebar.add_css_class("settings-categories");
     crate::theme::register_scaled_size(&sidebar, Some(200), None);
     body.append(&sidebar);
@@ -1159,6 +1177,7 @@ pub(super) fn build(
     account_button.set_child(Some(&button_content));
     account_button.set_action_name(Some("app.show-account-devices"));
     account_button.set_halign(gtk::Align::Start);
+    crate::desktop::landmark(&account_button, "account-devices");
     account_button.add_css_class("compact-account-button");
     account_devices.append(&account_button);
 
@@ -1649,19 +1668,31 @@ pub(super) fn build(
         "transfers",
         tr("文件传输", "File transfer", "ファイル転送"),
     );
-    let g = group(
+    let configuration = preference_section(
         &transfer,
         tr("传输配置", "Transfer configuration", "転送設定"),
+        true,
     );
-    let (folder_row, folder_entry) = entry(
-        &g,
-        tr("接收文件夹", "Receive folder", "受信フォルダー"),
+    let folder_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let folder_title = tr("接收文件夹", "Receive folder", "受信フォルダー");
+    let (input, save) = entry_controls(
+        folder_title,
         &settings.transfer.save_location.to_string_lossy(),
         |value| SettingsChange::SaveLocation(value.into()),
         handler,
         &status,
     );
-    add_folder_picker(&folder_row, &folder_entry, handler, &status);
+    let choose = folder_picker(&input, handler, &status);
+    save.add_css_class("settings-small-button");
+    input.add_css_class("receive-path");
+    folder_line.append(&gtk::Label::new(Some(folder_title)));
+    folder_line.append(&input);
+    folder_line.append(&save);
+    folder_line.append(&choose);
+    configuration.append(&folder_line);
+    let g = adw::PreferencesGroup::new();
+    g.add_css_class("receive-config");
+    configuration.append(&g);
     number(
         &g,
         tr("同时传输数量", "Concurrent transfers", "同時転送数"),
@@ -2108,13 +2139,6 @@ pub(super) fn build(
         handler,
         &status,
     );
-    let detail = gtk::Expander::builder()
-        .label(tr(
-            "显示调试信息",
-            "Show diagnostic information",
-            "診断情報を表示",
-        ))
-        .build();
     let versions = gtk::Label::builder()
         .xalign(0.)
         .selectable(true)
@@ -2127,8 +2151,19 @@ pub(super) fn build(
             std::env::consts::ARCH
         ))
         .build();
-    detail.set_child(Some(&versions));
+    let detail = gtk::CheckButton::with_label(tr(
+        "显示调试信息",
+        "Show diagnostic information",
+        "診断情報を表示",
+    ));
+    crate::desktop::landmark(&detail, "preference-toggle");
+    versions.set_visible(false);
+    detail
+        .bind_property("active", &versions, "visible")
+        .sync_create()
+        .build();
     debug.append(&detail);
+    debug.append(&versions);
     check(
         &debug,
         tr(
@@ -2418,6 +2453,7 @@ pub(super) fn build(
         row.append(&label);
         button.set_child(Some(&row));
         button.add_css_class("flat");
+        crate::desktop::landmark(&button, &format!("category-{name}"));
         button.add_css_class("settings-category");
         button.update_property(&[gtk::accessible::Property::Label(title.as_str())]);
         let stack = stack.downgrade();

@@ -501,9 +501,9 @@ impl SendControls {
         let files = self.draft.borrow();
         let label = match files.as_slice() {
             [] => tr(
-                "拖入文件，或选择要发送的文件",
-                "Drop files here or choose files to send",
-                "ファイルをドロップまたは選択",
+                "拖拽文件到此处",
+                "Drag files here",
+                "ここにファイルをドラッグ",
             )
             .to_owned(),
             [one] => one
@@ -744,50 +744,16 @@ pub(super) fn install_ui(
     parent: &libadwaita::ApplicationWindow,
     page: &skybridge_ui::TransfersPage,
 ) {
-    let local_files = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    local_files.add_css_class("file-selection");
-    let icon = gtk::Image::from_icon_name("list-add-symbolic");
-    icon.set_pixel_size(36);
-    let files_label = gtk::Label::builder()
-        .wrap(true)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .build();
-    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    choices.set_halign(gtk::Align::Center);
-    let choose = gtk::Button::with_label(tr("选择文件", "Choose files", "ファイルを選択"));
-    let folder = gtk::Button::with_label(tr(
-        "从文件夹选择文件",
-        "Choose from a folder",
-        "フォルダーから選択",
-    ));
-    choices.append(&choose);
-    choices.append(&folder);
-    local_files.append(&icon);
-    local_files.append(&files_label);
-    local_files.append(&choices);
-    page.outgoing_controls.append(&local_files);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let picker = gtk::DropDown::from_strings(&[tr(
-        "等待已配对的设备",
-        "Waiting for a paired device",
-        "ペアリング済みデバイスを待機中",
-    )]);
-    picker.set_hexpand(true);
-    let send = gtk::Button::with_label(text("Send file"));
-    send.add_css_class("suggested-action");
-    let cancel = gtk::Button::with_label(text("Cancel"));
-    cancel.set_sensitive(false);
-    row.append(&picker);
-    row.append(&send);
-    row.append(&cancel);
-    let status = gtk::Label::builder()
-        .label(text("Connect and approve a device to send files"))
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    page.outgoing_controls.append(&row);
-    page.outgoing_controls.append(&status);
-    page.outgoing_controls.set_visible(true);
+    let skybridge_ui::FileSelectionControls {
+        local_files,
+        files_label,
+        choose,
+        folder,
+        picker,
+        send,
+        cancel,
+        status,
+    } = page.add_file_selection();
     let observed_status =
         gio::SimpleAction::new_stateful("outbound-transfer-status", None, &"idle".to_variant());
     observed_status.set_enabled(false);

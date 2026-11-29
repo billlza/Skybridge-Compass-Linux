@@ -74,11 +74,14 @@ fn mode_tab(
     let button = gtk::ToggleButton::new();
     button.set_group(group);
     button.set_hexpand(true);
+    button.set_valign(gtk::Align::Center);
     button.add_css_class("discovery-mode");
     button.add_css_class(id);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.add_css_class("mode-copy");
     let image = super::discovery_icons::glyph(id);
+    crate::desktop::landmark(&button, &format!("discovery-{id}"));
+    crate::desktop::landmark(&image, &format!("discovery-icon-{id}"));
     let primary = gtk::Label::new(Some(title));
     primary.add_css_class("mode-title");
     let secondary = gtk::Label::new(Some(subtitle));

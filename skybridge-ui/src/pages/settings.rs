@@ -358,10 +358,11 @@ impl SettingsPage {
             header.header.remove(&brand);
         }
         let gear = crate::components::settings_gear(18, true);
+        crate::desktop::landmark(&gear, "settings-gear");
         header.header.prepend(&gear);
         header.header.remove(&header.actions_box);
         use super::settings_symbols::{Symbol, icon};
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         for (symbol, action, label) in [
             (
                 Symbol::Export,
@@ -385,6 +386,10 @@ impl SettingsPage {
                 .tooltip_text(label)
                 .has_frame(false)
                 .build();
+            crate::desktop::landmark(&button, action);
+            if let Some(glyph) = button.child() {
+                crate::desktop::landmark(&glyph, &format!("icon-{action}"));
+            }
             button.add_css_class("settings-header-action");
             button.update_property(&[gtk::accessible::Property::Label(label)]);
             actions.append(&button);

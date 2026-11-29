@@ -54,7 +54,128 @@ fn shortcut(icon_name: &str, title: &str) -> gtk::Button {
     button
 }
 
+/// Widgets shared by the file selection view and its authenticated transfer controller.
+pub struct FileSelectionControls {
+    pub local_files: gtk::Box,
+    pub files_label: gtk::Label,
+    pub choose: gtk::Button,
+    pub folder: gtk::Button,
+    pub picker: gtk::DropDown,
+    pub send: gtk::Button,
+    pub cancel: gtk::Button,
+    pub status: gtk::Label,
+}
+
 impl TransfersPage {
+    pub fn add_file_selection(&self) -> FileSelectionControls {
+        let local_files = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        local_files.add_css_class("file-selection");
+        let icon = gtk::DrawingArea::new();
+        crate::theme::register_scaled_size(&icon, Some(64), Some(64));
+        icon.set_halign(gtk::Align::Center);
+        icon.add_css_class("file-drop-symbol");
+        icon.set_draw_func(|area, cr, width, height| {
+            let side = f64::from(width.min(height));
+            let color = area.color();
+            cr.translate(f64::from(width) / 2., f64::from(height) / 2.);
+            cr.scale(side / 64., side / 64.);
+            cr.set_source_rgba(
+                color.red().into(),
+                color.green().into(),
+                color.blue().into(),
+                color.alpha().into(),
+            );
+            cr.set_line_width(3.5);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_dash(&[6., 5.5], 0.);
+            cr.arc(0., 0., 29.5, 0., std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.);
+            cr.move_to(-10., 0.);
+            cr.line_to(10., 0.);
+            cr.move_to(0., -10.);
+            cr.line_to(0., 10.);
+            let _ = cr.stroke();
+        });
+        let files_label = gtk::Label::builder()
+            .wrap(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
+        files_label.set_label(utils::localized_text(
+            "拖拽文件到此处",
+            "Drag files here",
+            "ここにファイルをドラッグ",
+        ));
+        files_label.add_css_class("file-drop-title");
+        let caption = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        caption.append(&files_label);
+        let subtitle = gtk::Label::new(Some(utils::localized_text(
+            "支持音频、视频、文档等多种格式",
+            "Supports audio, video, documents, and more",
+            "音声・動画・文書などに対応",
+        )));
+        subtitle.add_css_class("dim-label");
+        caption.append(&subtitle);
+        let choices = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        choices.set_halign(gtk::Align::Center);
+        let choose = gtk::Button::with_label(utils::localized_text(
+            "选择文件",
+            "Choose files",
+            "ファイルを選択",
+        ));
+        let folder = gtk::Button::with_label(utils::localized_text(
+            "从文件夹选择文件",
+            "Choose from a folder",
+            "フォルダーから選択",
+        ));
+        crate::desktop::landmark(&choose, "choose-file");
+        crate::desktop::landmark(&folder, "choose-folder");
+        crate::desktop::landmark(&icon, "file-drop-icon");
+        crate::desktop::landmark(&local_files, "file-drop");
+        choices.append(&choose);
+        choices.append(&folder);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 20);
+        content.set_valign(gtk::Align::Center);
+        content.set_vexpand(true);
+        content.append(&icon);
+        content.append(&caption);
+        content.append(&choices);
+        local_files.append(&content);
+        self.outgoing_controls.append(&local_files);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let picker = gtk::DropDown::from_strings(&[utils::localized_text(
+            "等待已配对的设备",
+            "Waiting for a paired device",
+            "ペアリング済みデバイスを待機中",
+        )]);
+        picker.set_hexpand(true);
+        let send = gtk::Button::with_label(utils::text("Send file"));
+        send.add_css_class("suggested-action");
+        let cancel = gtk::Button::with_label(utils::text("Cancel"));
+        cancel.set_sensitive(false);
+        row.append(&picker);
+        row.append(&send);
+        row.append(&cancel);
+        let status = gtk::Label::builder()
+            .label(utils::text("Connect and approve a device to send files"))
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        self.outgoing_controls.append(&row);
+        self.outgoing_controls.append(&status);
+        self.outgoing_controls.set_visible(true);
+        FileSelectionControls {
+            local_files,
+            files_label,
+            choose,
+            folder,
+            picker,
+            send,
+            cancel,
+            status,
+        }
+    }
+
     /// Create a new transfers page
     pub fn new() -> Self {
         let root = gtk::Box::builder()
@@ -251,6 +372,9 @@ impl TransfersPage {
                 "スキャンまたは接続コードを使用",
             ),
         );
+        crate::desktop::landmark(&rail, "transfers-rail");
+        crate::desktop::landmark(&choose_shortcut, "file-shortcut");
+        crate::desktop::landmark(&folder_shortcut, "folder-shortcut");
         for button in [&choose_shortcut, &folder_shortcut] {
             button.set_sensitive(false);
             rail.append(button);

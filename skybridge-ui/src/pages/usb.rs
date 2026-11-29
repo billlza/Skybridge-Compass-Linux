@@ -157,10 +157,13 @@ impl UsbPage {
             "USB デバイスを更新",
         )));
         title_row.append(&title_column);
+        crate::desktop::landmark(&refresh, "usb-refresh");
+        refresh.set_valign(gtk::Align::Center);
         title_row.append(&refresh);
         surface.append(&title_row);
         let cards = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         cards.set_homogeneous(true);
+        cards.add_css_class("usb-metric-strip");
         let card = |caption: &str, icon: &str| {
             let item = gtk::Box::new(gtk::Orientation::Vertical, 6);
             item.add_css_class("usb-stat-card");
@@ -177,6 +180,8 @@ impl UsbPage {
             top.append(&value);
             item.append(&top);
             item.append(&gtk::Label::builder().label(caption).xalign(0.).build());
+            crate::desktop::landmark(&item, "usb-metric");
+            crate::desktop::landmark(&image, "usb-metric-icon");
             cards.append(&item);
             value
         };

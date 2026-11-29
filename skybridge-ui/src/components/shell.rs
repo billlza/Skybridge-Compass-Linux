@@ -827,6 +827,9 @@ fn build_nav_item(
             image.upcast()
         }
     };
+    if matches!(variant, ShellVariant::Runtime) {
+        crate::desktop::landmark(&icon, &format!("nav-icon-{}", item.id));
+    }
     content.append(&icon);
 
     let label = gtk::Label::builder()

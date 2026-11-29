@@ -2123,7 +2123,7 @@ preferencesgroup {
 .main-window .settings-editor { margin: 0 30px 14px; }
 .main-window .settings-categories { background: transparent; }
 .main-window .settings-category-heading { padding: 20px 16px; font-size: 18px; font-weight: bold; }
-.main-window .settings-categories scrolledwindow { padding: 13px 7px 0 13px; }
+.main-window .settings-categories scrolledwindow { padding: 9px 7px 0 13px; }
 .main-window .settings-category { min-height: 28px; padding: 2px 8px; margin: 0; border: none; border-radius: 6px; font-size: 13px; font-weight: 500; }
 .main-window .settings-categories .settings-category:checked { background-color: #0867d9; color: white; }
 .main-window:backdrop .settings-categories .settings-category:checked { background-color: alpha(@window_fg_color,.13); color: @window_fg_color; }
@@ -2279,3 +2279,25 @@ preferencesgroup {
     margin-right: -9px;
 }
 .baseline-monitor-metrics .baseline-metric-card { min-height: 102px; }
+
+/* Geometry of the signed desktop's common controls, in logical points. */
+.main-window .settings-editor-header { padding-left: 55px; padding-right: 44px; margin-top: 22px; }
+.main-window .discovery-tabs { margin-top: 25px; }
+.main-window .discovery-tabs .discovery-mode.nearby,
+.main-window .discovery-tabs .discovery-mode.cloud { padding-top: 11px; padding-bottom: 11px; }
+.main-window .settings-detail-material .preference-material checkbutton { min-height: 16px; padding: 0; }
+.main-window .settings-detail-material .preference-material checkbutton check { min-height: 14px; min-width: 14px; padding: 0; }
+.main-window .usb-management-content { margin-top: 34px; margin-right: 40px; }
+.main-window .usb-metric-strip { margin: 0 34px; }
+.main-window #sb-ui-remote-new { min-width: 80px; min-height: 26px; padding: 2px 8px; margin-left: 14px; margin-bottom: 10px; }
+.main-window .monitor-overview { margin-top: 28px; }
+.main-window #sb-ui-monitor-sampling { min-height: 16px; padding: 0 2px; border: 0; margin-right: 28px; }
+.main-window .monitor-metrics { margin: 0 24px; }
+.main-window .file-selection { min-height: 200px; padding: 40px; }
+.main-window .file-drop-title { font-size: 22px; font-weight: 600; }
+.main-window .file-drop-symbol { color: alpha(@window_fg_color,.58); }
+
+.main-window .settings-detail-material .receive-config .boxed-list { background: transparent; border: 0; box-shadow: none; }
+.main-window .settings-detail-material .receive-config row { min-height: 24px; padding: 0; }
+
+.main-window .settings-detail-material entry.receive-path { min-height: 22px; padding: 0 5px; }

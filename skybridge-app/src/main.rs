@@ -90,10 +90,8 @@ use skybridge_core::remote::UnifiedInputHandler;
 use remote_json_video::RemoteJsonVideoWorker;
 
 use skybridge_ui::{
-    AppSettings, ConnectionPhase, ConnectionUpdate, DashboardPage, DevicesPage, LogLevel,
-    LoginPage, MonitorPage, NavItemModel, RemotePage, SettingsPage, ShellVariant,
-    SidebarFooterModel, SidebarModel, StreamingStatus, TransfersPage, UsbPage, build_modal_scrim,
-    build_prompt_card, build_sidebar, shell_layout_metrics,
+    AppSettings, ConnectionPhase, ConnectionUpdate, LogLevel, LoginPage, ShellVariant,
+    StreamingStatus, build_modal_scrim, build_prompt_card,
 };
 
 #[cfg(feature = "webrtc")]
@@ -6668,29 +6666,6 @@ async fn drain_owner_cleanup_tasks_until(
     failures
 }
 
-/// Sidebar UI handles
-struct Sidebar {
-    avatar_picture: gtk::Picture,
-    avatar_monogram: gtk::Label,
-    widget: gtk::Box,
-    user_name: gtk::Label,
-    user_id: gtk::Label,
-    nav_buttons: HashMap<String, gtk::Button>,
-    settings_btn: gtk::Button,
-}
-
-impl Sidebar {
-    fn set_selected(&self, selected_id: &str) {
-        for (id, btn) in &self.nav_buttons {
-            if id == selected_id {
-                btn.add_css_class("selected");
-            } else {
-                btn.remove_css_class("selected");
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 enum ActivePrompt {
     Hidden,
@@ -7063,42 +7038,19 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     )
     .map_err(|error| format!("failed to decode bundled tray icon: {error}"))?;
 
-    let shell_metrics = shell_layout_metrics(ShellVariant::Runtime);
+    let skybridge_ui::desktop::DesktopWindow {
+        main_paned,
+        sidebar,
+        view_stack,
+        dashboard_page,
+        devices_page,
+        transfers_page,
+        usb_page,
+        remote_page,
+        monitoring_page,
+        settings_page,
+    } = skybridge_ui::desktop::DesktopWindow::new(&window, &settings)?;
 
-    // Main horizontal split
-    let main_paned = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(0)
-        .hexpand(true)
-        .vexpand(true)
-        .margin_start(shell_metrics.content_inset)
-        .margin_end(shell_metrics.content_inset)
-        .margin_top(shell_metrics.content_inset)
-        .margin_bottom(shell_metrics.content_inset)
-        .build();
-    main_paned.set_halign(gtk::Align::Fill);
-    main_paned.set_valign(gtk::Align::Fill);
-    main_paned.set_overflow(gtk::Overflow::Hidden);
-
-    // Sidebar
-    let sidebar = Rc::new(create_sidebar());
-    main_paned.append(&sidebar.widget);
-
-    // Content area with view stack
-    let view_stack = adw::ViewStack::builder().build();
-    view_stack.add_css_class("content-stack");
-    view_stack.set_hexpand(true);
-    view_stack.set_vexpand(true);
-
-    // Add pages
-    let dashboard_page = Rc::new(DashboardPage::new());
-    dashboard_page.apply_top_bar_settings(&settings.appearance);
-    view_stack.add_titled(&dashboard_page.widget, Some("dashboard"), "Main Console");
-
-    let devices_page = Rc::new(DevicesPage::new());
-    devices_page.set_local_device_name(&settings.device.name);
-    devices_page.apply_device_presentation(&settings.appearance);
-    devices_page.set_memory_optimization(settings.monitoring.optimize_memory);
     #[cfg(feature = "webrtc")]
     devices_page.add_connection_codes(dashboard_page.connection_code_controls());
     #[cfg(feature = "webrtc")]
@@ -7127,10 +7079,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             .set_status("WebRTC is unavailable in this build");
     }
 
-    view_stack.add_titled(&devices_page.widget, Some("devices"), "Device Discovery");
-
-    let transfers_page = Rc::new(TransfersPage::new());
-    view_stack.add_titled(&transfers_page.widget, Some("transfers"), "File Transfer");
     {
         let app = app.downgrade();
         let devices = Rc::downgrade(&devices_page);
@@ -7141,26 +7089,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         });
     }
-
-    let usb_page = Rc::new(UsbPage::new());
-    view_stack.add_titled(&usb_page.widget, Some("usb"), "USB Management");
-
-    let remote_page = Rc::new(RemotePage::new());
-    view_stack.add_titled(&remote_page.widget, Some("remote"), "Remote Desktop");
-
-    let monitoring_page = Rc::new(MonitorPage::new());
-    monitoring_page.apply_settings(&settings.monitoring);
-    view_stack.add_titled(
-        &monitoring_page.widget,
-        Some("monitoring"),
-        "System Monitor",
-    );
-
-    let settings_page = Rc::new(
-        SettingsPage::new(&settings)
-            .map_err(|error| format!("failed to construct settings page: {error}"))?,
-    );
-    view_stack.add_titled(&settings_page.widget, Some("settings"), "Settings");
 
     {
         let settings = settings_page.clone();
@@ -7173,46 +7101,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         });
     }
-    // The weather, network indicators and appearance menu belong to the window,
-    // so navigating must neither restart the scene nor remove its controls.
-    let page_headers = gtk::Stack::builder().hexpand(true).build();
-    let empty = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    empty.set_height_request(44);
-    page_headers.add_named(&empty, Some("dashboard"));
-    for (name, root, header) in [
-        ("devices", &devices_page.widget, &devices_page.header),
-        ("usb", &usb_page.widget, &usb_page.header),
-        ("transfers", &transfers_page.widget, &transfers_page.header),
-        ("remote", &remote_page.widget, &remote_page.header),
-        (
-            "monitoring",
-            &monitoring_page.widget,
-            &monitoring_page.header,
-        ),
-    ] {
-        root.remove(header);
-        header.add_css_class("page-context-bar");
-        page_headers.add_named(header, Some(name));
-    }
-    // The settings heading belongs to its detail view, below the common status bar.
-    page_headers.add_named(
-        &gtk::Box::new(gtk::Orientation::Horizontal, 0),
-        Some("settings"),
-    );
-    settings_page.header.add_css_class("settings-editor-header");
-    view_stack
-        .bind_property("visible-child-name", &page_headers, "visible-child-name")
-        .sync_create()
-        .build();
-    let titlebar = skybridge_ui::components::desktop_titlebar(&window, &page_headers);
-    let detail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    detail.set_hexpand(true);
-    detail.append(&titlebar);
-    dashboard_page.widget.remove(&dashboard_page.shell_bar);
-    dashboard_page.shell_bar.add_css_class("shared-status-bar");
-    detail.append(&dashboard_page.shell_bar);
-    detail.append(&view_stack);
-    main_paned.append(&detail);
     let weather_scene = Rc::new(skybridge_ui::weather::scene::WeatherScene::new(&main_paned));
     let desktop_data = desktop_data::Controller::new(
         runtime.clone(),
@@ -7508,6 +7396,26 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         action.set_state(&metrics.to_string().to_variant());
     });
     app.add_action(&inspect_layout);
+    let inspect_controls =
+        gio::SimpleAction::new_stateful("inspect-current-layout", None, &"{}".to_variant());
+    let layout_window = window.downgrade();
+    let layout_root = main_paned.downgrade();
+    let layout_pages = view_stack.downgrade();
+    inspect_controls.connect_activate(move |action, _| {
+        let value = match (
+            layout_window.upgrade(),
+            layout_root.upgrade(),
+            layout_pages.upgrade(),
+        ) {
+            (Some(w), Some(root), Some(pages)) => {
+                skybridge_ui::desktop::window_geometry(&w, &root, &pages)
+            }
+            _ => Err("window closed"),
+        };
+        let state = value.unwrap_or_else(|error| serde_json::json!({"unavailable": error}));
+        action.set_state(&state.to_string().to_variant());
+    });
+    app.add_action(&inspect_controls);
     // Native actions are shared by sidebar, dashboard, keyboard and desktop integration.
     let navigate = gio::SimpleAction::new("navigate", Some(glib::VariantTy::STRING));
     {
@@ -7598,7 +7506,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             sidebar.set_selected(&id);
         });
     }
-    sidebar_menu::install(&sidebar.settings_btn, window.upcast_ref(), runtime.clone());
+    sidebar_menu::install(
+        &sidebar.settings_button,
+        window.upcast_ref(),
+        runtime.clone(),
+    );
 
     // Remote desktop preview window (lazy): receives decoded BGRA frames from background tasks.
     let (remote_frame_tx, mut remote_frame_rx) =
@@ -11244,82 +11156,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
     window.present();
     Ok(())
-}
-
-/// Create sidebar navigation
-fn create_sidebar() -> Sidebar {
-    let shell_metrics = shell_layout_metrics(ShellVariant::Runtime);
-    let model = SidebarModel {
-        title: skybridge_ui::utils::app_name(),
-        subtitle: skybridge_ui::utils::text("Next-Gen Cross-Platform Connection Experience"),
-        device_label: format!(
-            "{} · Linux",
-            hostname::get()
-                .map(|h| h.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "Linux device".to_string())
-        ),
-        items: vec![
-            NavItemModel {
-                id: "dashboard",
-                icon_name: "go-home-symbolic",
-                label: skybridge_ui::utils::text("Main Console"),
-                selected: true,
-            },
-            NavItemModel {
-                id: "devices",
-                icon_name: "system-search-symbolic",
-                label: skybridge_ui::utils::text("Device Discovery"),
-                selected: false,
-            },
-            NavItemModel {
-                id: "usb",
-                icon_name: "usb-symbolic",
-                label: skybridge_ui::utils::text("USB Management"),
-                selected: false,
-            },
-            NavItemModel {
-                id: "transfers",
-                icon_name: "folder-symbolic",
-                label: skybridge_ui::utils::text("File Transfer (Post-Quantum Security)"),
-                selected: false,
-            },
-            NavItemModel {
-                id: "remote",
-                icon_name: "video-display-symbolic",
-                label: skybridge_ui::utils::text("Remote Desktop (Post-Quantum Security)"),
-                selected: false,
-            },
-            NavItemModel {
-                id: "monitoring",
-                icon_name: "utilities-system-monitor-symbolic",
-                label: skybridge_ui::utils::text("System Monitor"),
-                selected: false,
-            },
-            NavItemModel {
-                id: "settings",
-                icon_name: "preferences-system-symbolic",
-                label: skybridge_ui::utils::text("Settings"),
-                selected: false,
-            },
-        ],
-        footer: SidebarFooterModel {
-            avatar_text: "U".to_string(),
-            display_name: "Not signed in".to_string(),
-            secondary_text: "ID: -".to_string(),
-            show_settings_button: true,
-        },
-        width_request: shell_metrics.sidebar_width,
-    };
-    let built = build_sidebar(ShellVariant::Runtime, &model);
-    Sidebar {
-        avatar_picture: built.avatar_picture,
-        avatar_monogram: built.avatar_monogram,
-        widget: built.widget,
-        user_name: built.user_name,
-        user_id: built.user_id,
-        nav_buttons: built.nav_buttons,
-        settings_btn: built.settings_button,
-    }
 }
 
 fn summarize_session(session: &AuthSession, fallback_email: Option<&str>) -> UserSummary {

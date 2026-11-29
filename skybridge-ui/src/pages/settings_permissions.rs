@@ -228,6 +228,9 @@ pub(super) fn wifi_section(
         .wrap(true)
         .build();
     let refresh = gtk::Button::with_label(tr("刷新", "Refresh", "更新"));
+    crate::desktop::landmark(&refresh, "wifi-refresh");
+    refresh.add_css_class("settings-small-button");
+    refresh.set_valign(gtk::Align::Center);
     line.append(&current);
     line.append(&refresh);
     section.append(&line);
@@ -380,6 +383,7 @@ pub(super) fn build(page: &gtk::Box) {
     refresh.set_valign(gtk::Align::Center);
     line.append(&status);
     line.append(&refresh);
+    crate::desktop::landmark(&refresh, "permission-refresh");
     status_card.append(&line);
     let detail = preference_section(
         page,
@@ -467,6 +471,7 @@ pub(super) fn build(page: &gtk::Box) {
         );
         icon.add_css_class("permission-icon");
         let slot = gtk::CenterBox::new();
+        crate::desktop::landmark(&icon, "permission-icon");
         slot.set_center_widget(Some(&icon));
         crate::theme::register_scaled_size(&slot, Some(20), None);
         row.append(&slot);

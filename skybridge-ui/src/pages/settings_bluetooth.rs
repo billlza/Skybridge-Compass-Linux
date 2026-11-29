@@ -178,7 +178,6 @@ pub(super) fn build(
         tr("蓝牙设置", "Bluetooth settings", "Bluetooth設定"),
         true,
     );
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let message = gtk::Label::builder()
         .xalign(0.)
         .hexpand(true)
@@ -186,10 +185,11 @@ pub(super) fn build(
         .label(tr("蓝牙设备", "Bluetooth devices", "Bluetoothデバイス"))
         .build();
     let button = gtk::Button::with_label(tr("开始扫描", "Start scanning", "スキャンを開始"));
+    crate::desktop::landmark(&button, "bluetooth-scan");
     button.add_css_class("settings-small-button");
-    row.append(&message);
-    row.append(&button);
-    panel.append(&row);
+    button.set_halign(gtk::Align::Start);
+    panel.append(&message);
+    panel.append(&button);
     let results = gtk::Label::builder().xalign(0.).wrap(true).build();
     results.set_visible(false);
     panel.append(&results);

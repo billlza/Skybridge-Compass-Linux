@@ -3,6 +3,7 @@
 //! GTK4/Adwaita UI components for SkyBridge Compass.
 
 pub mod components;
+pub mod desktop;
 pub mod pages;
 pub mod settings;
 pub mod theme;

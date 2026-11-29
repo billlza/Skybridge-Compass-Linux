@@ -3,7 +3,13 @@ use gtk4::{self as gtk, cairo, prelude::*};
 use std::f64::consts::{PI, TAU};
 
 pub(super) fn glyph(mode: &'static str) -> gtk::DrawingArea {
-    make_glyph(mode, 22, 20, false)
+    let (width, height) = match mode {
+        "account" => (25, 24),
+        "nearby" => (29, 22),
+        "cloud" => (26, 23),
+        _ => (22, 20),
+    };
+    make_glyph(mode, width, height, false)
 }
 
 pub(super) fn account_button_glyph() -> gtk::DrawingArea {
@@ -13,14 +19,16 @@ pub(super) fn account_button_glyph() -> gtk::DrawingArea {
 fn make_glyph(mode: &'static str, width: i32, height: i32, monochrome: bool) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
     crate::theme::register_scaled_size(&area, Some(width), Some(height));
     area.set_draw_func(move |area, cr, w, h| {
-        let scale = (f64::from(w) / 24.).min(f64::from(h) / 22.);
+        let (design_width, design_height) = (f64::from(width), f64::from(height));
+        let scale = (f64::from(w) / design_width).min(f64::from(h) / design_height);
         cr.translate(
-            (f64::from(w) - 24. * scale) / 2.,
-            (f64::from(h) - 22. * scale) / 2.,
+            (f64::from(w) - design_width * scale) / 2.,
+            (f64::from(h) - design_height * scale) / 2.,
         );
-        cr.scale(scale, scale);
+        cr.scale(scale * design_width / 24., scale * design_height / 22.);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
         cr.set_line_width(1.8);

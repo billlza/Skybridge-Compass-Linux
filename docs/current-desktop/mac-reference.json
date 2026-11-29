@@ -1,0 +1,1748 @@
+{
+  "build": "20261128150606",
+  "bundle": "com.skybridge.compass.pro",
+  "cdhash": "26533899b888838a34d7ceef28ba6d591fb4a5fc",
+  "scenes": {
+    "dashboard": {
+      "glyph": {
+        "centerY": 0.5,
+        "height": 19.0,
+        "mask": "018003c80e6c0c3c381c700cf00ef00f300c338c33cc33cc33cc33cc3ffc3ff8",
+        "width": 22.0
+      },
+      "imageSha256": "4c8353d2733e08e0d98d066965a35d00c8da59ad5f5fdf33adc511669740d49d",
+      "landmarks": {
+        "card-devices": [
+          [
+            338,
+            167,
+            24,
+            14
+          ]
+        ],
+        "card-sessions": [
+          [
+            575,
+            165.5,
+            20,
+            17
+          ]
+        ],
+        "card-status": [
+          [
+            1048.5,
+            165.5,
+            17,
+            17
+          ]
+        ],
+        "card-transfers": [
+          [
+            812,
+            166.5,
+            19,
+            15.5
+          ]
+        ],
+        "nav-dashboard": [
+          [
+            20,
+            135,
+            256,
+            44
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ],
+        "weather-refresh": [
+          [
+            1196,
+            288,
+            32,
+            32
+          ]
+        ]
+      },
+      "page": "dashboard",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "devices": {
+      "discoveryGlyphs": {
+        "account": {
+          "centerY": -19.75,
+          "height": 22.0,
+          "mask": "1ff800003ffc00007ffefffffffffc7ffc3ffc3ffe7ffffffe7ff01fffff7fff",
+          "width": 20.5
+        },
+        "cloud": {
+          "centerY": -19.0,
+          "height": 17.0,
+          "mask": "01e001f003f81ffc1ffc3ffc3ffc7ffeffffffffffffffffffffffff7ffe3ffc",
+          "width": 24.5
+        },
+        "code": {
+          "centerY": -19.0,
+          "height": 18.0,
+          "mask": "7ffefffffffffffffefffcbff9bffdbffdbff81ffbfffb7fffffffffffff7ffe",
+          "width": 18.0
+        },
+        "nearby": {
+          "centerY": -18.75,
+          "height": 18.5,
+          "mask": "03c00e60018003c00400038003c000007ffeffff8003b215b3fd80018003fffe",
+          "width": 28.0
+        },
+        "qr": {
+          "centerY": -19.0,
+          "height": 19.5,
+          "mask": "381cf81ec00380038ff30fb00bb00ef00e800f800f208fd38003c003e006781e",
+          "width": 19.5
+        }
+      },
+      "glyph": {
+        "centerY": 0.25,
+        "height": 17.5,
+        "mask": "1fc03fe07070e038e018c018c018c018e018603870783ffc1ffc001f00070007",
+        "width": 17.5
+      },
+      "imageSha256": "677252c5040bab1c24a4be71ac7170d590ac398f9055dcc89ce1ae33cd12fc14",
+      "landmarks": {
+        "discovery-account": [
+          [
+            320,
+            141.5,
+            185.5,
+            88.5
+          ]
+        ],
+        "discovery-cloud": [
+          [
+            877,
+            145,
+            185.5,
+            82
+          ]
+        ],
+        "discovery-code": [
+          [
+            1062.5,
+            144.5,
+            185.5,
+            83
+          ]
+        ],
+        "discovery-nearby": [
+          [
+            505.5,
+            144,
+            185.5,
+            84
+          ]
+        ],
+        "discovery-qr": [
+          [
+            691,
+            143.5,
+            186,
+            84.5
+          ]
+        ],
+        "nav-devices": [
+          [
+            20,
+            183,
+            256,
+            44
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "devices",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "monitoring": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 18.5,
+        "mask": "07c01ff0381c718c6906cc63c0e3d1dbd39bc103c0236836700e381c1ff807e0",
+        "width": 18.5
+      },
+      "imageSha256": "fa5f2bcf9254f1363155094309c1de52cdbda0c86f6b8b2bf3480c3646c49ec2",
+      "landmarks": {
+        "monitor-metric-icon": [
+          [
+            378,
+            392.5,
+            15.5,
+            15.5
+          ],
+          [
+            593,
+            393.5,
+            16,
+            13.5
+          ],
+          [
+            807.5,
+            392.5,
+            15.5,
+            15.5
+          ],
+          [
+            1023,
+            381.5,
+            10.5,
+            17
+          ]
+        ],
+        "monitor-sampling": [
+          [
+            1134,
+            188,
+            74,
+            16
+          ]
+        ],
+        "nav-monitoring": [
+          [
+            20,
+            375,
+            256,
+            44
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "monitoring",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "remote": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 18.5,
+        "mask": "ffffffffc003c003c003c003c003c003c003c003c003ffffffff7ffe03e007e0",
+        "width": 21.5
+      },
+      "imageSha256": "812340679c2db0f6b58733b2aaade6c1dfcc7b76c92ba9d0b9205faa48113bb0",
+      "landmarks": {
+        "nav-remote": [
+          [
+            20,
+            327,
+            256,
+            44
+          ]
+        ],
+        "remote-discovery": [
+          [
+            632,
+            242.5,
+            156,
+            24
+          ]
+        ],
+        "remote-new": [
+          [
+            352,
+            682,
+            97.5,
+            32
+          ]
+        ],
+        "remote-preview-icon": [
+          [
+            883,
+            465.5,
+            74.5,
+            63
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "remote",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "width": 19.5
+      },
+      "imageSha256": "19bfd8f85f3df5211f4beee3e4c9ecab6f1de7a9455c66c4c12acbc3661c89ec",
+      "landmarks": {
+        "account-devices": [
+          [
+            619,
+            274.5,
+            100.5,
+            25.5
+          ]
+        ],
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-advanced": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13c803c0",
+        "width": 19.5
+      },
+      "imageSha256": "90cde35369149ed0686d1de0d6dbee75a05dbf7b2a415e55e8823ec6ad9b11af",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "preference-toggle": [
+          [
+            619,
+            274.5,
+            98.5,
+            16.5
+          ],
+          [
+            619,
+            303,
+            98.5,
+            16.5
+          ],
+          [
+            619,
+            331.5,
+            98.5,
+            16.5
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-device": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13c803c0",
+        "width": 19.5
+      },
+      "imageSha256": "dcd46ae0d0c9f938d578455c87ee08272b32e78e9e40ed94e8e02eca169e5df0",
+      "landmarks": {
+        "bluetooth-scan": [
+          [
+            619,
+            302.5,
+            76,
+            24
+          ]
+        ],
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-general": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "width": 19.5
+      },
+      "imageSha256": "59c481a209116fc176e98b523edc6a6ca1b130cdc5770e264e93240df34387b8",
+      "landmarks": {
+        "account-devices": [
+          [
+            619,
+            274.5,
+            100.5,
+            25.5
+          ]
+        ],
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-monitoring": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "width": 19.5
+      },
+      "imageSha256": "85f1f80f84c9605dbe13d93c627956d2fd9b31d327a55d38fc5a809cf9504fc4",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            490.5,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            330.5,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            266.5,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            426.5,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            298.5,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            394.5,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            458.5,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            362.5,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            160,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            160.5,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            161,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "preference-toggle": [
+          [
+            619,
+            307,
+            98.5,
+            16.5
+          ],
+          [
+            619,
+            335.5,
+            111.5,
+            16.5
+          ],
+          [
+            619,
+            364,
+            98.5,
+            16.5
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            159,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-network": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "width": 19.5
+      },
+      "imageSha256": "d64fa9bcdd9c0571625b9acf870eabeabc5bfaa499b0a3c994b5cace3015e486",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ],
+        "wifi-refresh": [
+          [
+            1100,
+            274.5,
+            50,
+            24
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-remote": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "width": 19.5
+      },
+      "imageSha256": "f084c3bca1d3f6ce228c077c754d6120a2e240e92768c51d39a28ffa5cc15860",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            490.5,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            330.5,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            266.5,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            426.5,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            298.5,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            394.5,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            458.5,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            362.5,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            160,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            160.5,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            161,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "resolution-0": [
+          [
+            615.875,
+            376.989990234375,
+            267.75,
+            52.02001953125
+          ]
+        ],
+        "resolution-1": [
+          [
+            888,
+            377.5,
+            262.5,
+            51
+          ]
+        ],
+        "resolution-2": [
+          [
+            618.5,
+            435.5,
+            262.5,
+            51
+          ]
+        ],
+        "resolution-3": [
+          [
+            888,
+            435.5,
+            262.5,
+            51
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            159,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-security": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "width": 19.5
+      },
+      "imageSha256": "5e5eaecb194e6e34ebfc1f22e7cc6d807a623823c0f1317b8adede9af4ae6112",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "permission-icon": [
+          [
+            620,
+            387.5,
+            18.5,
+            13
+          ],
+          [
+            623,
+            437,
+            12,
+            16
+          ],
+          [
+            620.5,
+            488,
+            16,
+            16
+          ],
+          [
+            621,
+            539,
+            16,
+            16
+          ],
+          [
+            620.5,
+            589.5,
+            17,
+            17
+          ]
+        ],
+        "permission-refresh": [
+          [
+            1074,
+            274.5,
+            76,
+            24
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "settings-transfers": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 19.5,
+        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "width": 19.5
+      },
+      "imageSha256": "5db93661c3c60bad0c363e843dcb1fdd9506f1c5469b363fd6dcdf5571d89b96",
+      "landmarks": {
+        "category-advanced": [
+          [
+            320,
+            494,
+            200,
+            32
+          ]
+        ],
+        "category-device": [
+          [
+            320,
+            334,
+            200,
+            32
+          ]
+        ],
+        "category-general": [
+          [
+            320,
+            270,
+            200,
+            32
+          ]
+        ],
+        "category-monitoring": [
+          [
+            320,
+            430,
+            200,
+            32
+          ]
+        ],
+        "category-network": [
+          [
+            320,
+            302,
+            200,
+            32
+          ]
+        ],
+        "category-remote": [
+          [
+            320,
+            398,
+            200,
+            32
+          ]
+        ],
+        "category-security": [
+          [
+            320,
+            462,
+            200,
+            32
+          ]
+        ],
+        "category-transfers": [
+          [
+            320,
+            366,
+            200,
+            32
+          ]
+        ],
+        "icon-win.export-interface": [
+          [
+            1171,
+            162,
+            11.5,
+            15.5
+          ]
+        ],
+        "icon-win.import-interface": [
+          [
+            1193.5,
+            162,
+            11.5,
+            15
+          ]
+        ],
+        "icon-win.reset-interface": [
+          [
+            1215.5,
+            162.5,
+            11.5,
+            14
+          ]
+        ],
+        "nav-settings": [
+          [
+            20,
+            423,
+            256,
+            44
+          ]
+        ],
+        "receive-folder": [
+          [
+            1100,
+            274.5,
+            50,
+            24
+          ]
+        ],
+        "settings-gear": [
+          [
+            341.5,
+            160.5,
+            18,
+            18
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "settings",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "transfers": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 16.5,
+        "mask": "fc00fffec7ffc3ffdffbffffdffbc003c003c003c003c003c003c003ffff7ffe",
+        "width": 20.5
+      },
+      "imageSha256": "d434537850787bc28d0d75f8ecd9de098e278717cc4fbee77e26521b86a8424e",
+      "landmarks": {
+        "choose-file": [
+          [
+            790.5,
+            466.5,
+            80,
+            28
+          ]
+        ],
+        "choose-folder": [
+          [
+            886.5,
+            466.5,
+            131.5,
+            28
+          ]
+        ],
+        "file-drop-icon": [
+          [
+            872,
+            315.5,
+            64,
+            64
+          ]
+        ],
+        "file-shortcut": [
+          [
+            338,
+            276.5,
+            201.5,
+            16
+          ]
+        ],
+        "folder-shortcut": [
+          [
+            341.5,
+            326.5,
+            198,
+            16
+          ]
+        ],
+        "nav-transfers": [
+          [
+            20,
+            279,
+            256,
+            44
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ]
+      },
+      "page": "transfers",
+      "viewport": [
+        1280,
+        772
+      ]
+    },
+    "usb": {
+      "glyph": {
+        "centerY": 0.25,
+        "height": 20.5,
+        "mask": "0ff00ff00000ffffffffffffffffffffffffffff1ff807e007e007e007e007e0",
+        "width": 6.0
+      },
+      "imageSha256": "d3e7357e936c6b7fea3e3dff673606b2761d47a021f609701699f1f38e0ee023",
+      "landmarks": {
+        "nav-usb": [
+          [
+            20,
+            231,
+            256,
+            44
+          ]
+        ],
+        "sidebar": [
+          [
+            8,
+            8,
+            280,
+            756
+          ]
+        ],
+        "usb-metric-icon": [
+          [
+            373,
+            261,
+            19.5,
+            19.5
+          ],
+          [
+            593,
+            261.5,
+            11,
+            18
+          ],
+          [
+            810,
+            263.5,
+            19.5,
+            14
+          ],
+          [
+            1028,
+            261,
+            5.5,
+            19
+          ]
+        ],
+        "usb-refresh": [
+          [
+            1159,
+            161,
+            73,
+            24
+          ]
+        ]
+      },
+      "page": "usb",
+      "viewport": [
+        1280,
+        772
+      ]
+    }
+  },
+  "schema": 1
+}

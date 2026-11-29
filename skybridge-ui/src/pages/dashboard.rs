@@ -601,6 +601,7 @@ impl DashboardPage {
             .build();
         loc_row.append(&loc_icon);
         loc_row.append(&location);
+        crate::desktop::landmark(&refresh_btn, "weather-refresh");
         loc_row.append(&refresh_btn);
         right_col.append(&loc_row);
 
@@ -736,6 +737,7 @@ impl DashboardPage {
         crate::theme::set_icon_size(&icon, 24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("card-icon");
+        crate::desktop::landmark(&icon, css_class);
         card.append(&icon);
 
         let title_label = gtk::Label::builder()
@@ -767,6 +769,7 @@ impl DashboardPage {
         crate::theme::set_icon_size(&icon, 24);
         icon.set_halign(gtk::Align::Start);
         icon.add_css_class("status-excellent");
+        crate::desktop::landmark(&icon, "card-status");
         card.append(&icon);
 
         let title_label = gtk::Label::builder()
