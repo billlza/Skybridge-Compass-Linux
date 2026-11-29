@@ -15,11 +15,11 @@ run_window() (
     xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- "$binary" "$out/$mode" "$mode"
 )
 run_window positive
-python3 "$here/check_current_desktop.py" "$out/positive" --report "$out/current.json"
+/usr/bin/python3 "$here/check_current_desktop.py" "$out/positive" --report "$out/current.json"
 run_window negative
-if python3 "$here/check_current_desktop.py" "$out/negative" --negative-scene --report "$out/negative.json"; then
+if /usr/bin/python3 "$here/check_current_desktop.py" "$out/negative" --negative-scene --report "$out/negative.json"; then
     echo 'The displaced button escaped the current desktop gate' >&2
     exit 1
 fi
-python3 "$here/check_desktop_controls.py" "$out"
-python3 "$here/current_desktop_evidence.py" verify
+/usr/bin/python3 "$here/check_desktop_controls.py" "$out"
+/usr/bin/python3 "$here/current_desktop_evidence.py" verify
