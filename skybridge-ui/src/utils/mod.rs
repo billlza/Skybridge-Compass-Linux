@@ -95,8 +95,20 @@ pub fn text(source: &str) -> &str {
         "Main Console" => "主控制台",
         "Device Discovery" => "设备发现",
         "USB Management" => "USB 管理",
-        "File Transfer (Quantum Communication)" => "文件传输（量子通信）",
-        "Remote Desktop (Quantum Communication)" => "远程桌面（量子通信）",
+        "File Transfer (Post-Quantum Security)" => {
+            return localized_text(
+                "文件传输（量子安全）",
+                source,
+                "ファイル転送（量子耐性セキュリティ）",
+            );
+        }
+        "Remote Desktop (Post-Quantum Security)" => {
+            return localized_text(
+                "远程桌面（量子安全）",
+                source,
+                "リモートデスクトップ（量子耐性セキュリティ）",
+            );
+        }
         "System Monitor" => "系统监控",
         "Settings" => "设置",
         "Next-Gen Cross-Platform Connection Experience" => "下一代跨平台连接体验",

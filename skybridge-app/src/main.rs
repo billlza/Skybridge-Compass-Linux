@@ -11280,13 +11280,13 @@ fn create_sidebar() -> Sidebar {
             NavItemModel {
                 id: "transfers",
                 icon_name: "folder-symbolic",
-                label: skybridge_ui::utils::text("File Transfer (Quantum Communication)"),
+                label: skybridge_ui::utils::text("File Transfer (Post-Quantum Security)"),
                 selected: false,
             },
             NavItemModel {
                 id: "remote",
                 icon_name: "video-display-symbolic",
-                label: skybridge_ui::utils::text("Remote Desktop (Quantum Communication)"),
+                label: skybridge_ui::utils::text("Remote Desktop (Post-Quantum Security)"),
                 selected: false,
             },
             NavItemModel {
