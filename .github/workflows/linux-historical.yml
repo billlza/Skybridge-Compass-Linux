@@ -62,7 +62,7 @@ jobs:
       - name: Install the native display and archived font families
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-1 libadwaita-1-0 libpipewire-0.3-0t64 libavcodec60 libavformat60 libswscale7 libasound2t64 xvfb xauth dbus-x11 gnome-keyring fonts-liberation fonts-droid-fallback python3-pil
+          sudo apt-get install -y --no-install-recommends libgtk-4-1 libadwaita-1-0 libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libpipewire-0.3-0t64 libavcodec60 libavformat60 libswscale7 libasound2t64 xvfb xauth dbus-x11 gnome-keyring fonts-liberation fonts-droid-fallback python3-pil
       - name: Verify and render the published binary independently of the comparison inputs
         run: |
           set -euo pipefail
