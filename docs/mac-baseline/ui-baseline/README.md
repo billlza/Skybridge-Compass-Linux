@@ -42,6 +42,15 @@ named scenarios and compare the ordinary desktop with a signed Mac main
 window at the same logical scale. A failed pixel count identifies neither
 a missing control nor the cause of the difference on its own.
 
+The historical `reports/latest` result needs a provenance check. All 15
+retained `screenshots/ubuntu` images decode to the same visible RGB pixels as
+their Mac counterparts. In imported revision `c209105`, the default capture
+command supplied the Mac directory to the GTK application; the application
+then displayed that scene's PNG instead of building its controls. The current
+capture command passes no reference directory to the renderer. CI also
+supplies an unrelated image to each scene in an isolated test and requires
+that its native output stay byte-identical.
+
 The archived PNGs have 1200×800 samples and record a 2400×1600 original backing
 surface. GTK saves its own two-pixels-per-point render in `backing-2x/` beside
 the logical PNGs. The exporter aligns the outer pixel centers when resolving the
