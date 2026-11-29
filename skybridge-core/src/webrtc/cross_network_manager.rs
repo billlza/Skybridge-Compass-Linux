@@ -309,6 +309,15 @@ impl std::fmt::Debug for CrossNetworkEvent {
 }
 
 type CrossNetworkCallback = Arc<dyn Fn(CrossNetworkEvent) + Send + Sync>;
+type ApplicationDelivery = Box<dyn FnOnce(AppSecurePacketType, Vec<u8>) + Send>;
+type ReserveApplicationSlot = Arc<
+    dyn Fn(
+            String,
+            usize,
+        ) -> futures::future::BoxFuture<'static, Result<ApplicationDelivery, String>>
+        + Send
+        + Sync,
+>;
 
 /// A running cross-network WebRTC session handle.
 pub struct WebRtcCrossNetworkHandle {
@@ -331,6 +340,7 @@ pub struct WebRtcCrossNetworkHandle {
 /// Cross-network WebRTC manager.
 pub struct WebRtcCrossNetworkManager {
     callback: Option<CrossNetworkCallback>,
+    reserve_application_slot: Option<ReserveApplicationSlot>,
 }
 
 #[derive(Clone)]
@@ -1376,7 +1386,10 @@ impl Default for WebRtcCrossNetworkManager {
 impl WebRtcCrossNetworkManager {
     /// Create a manager without an event callback.
     pub fn new() -> Self {
-        Self { callback: None }
+        Self {
+            callback: None,
+            reserve_application_slot: None,
+        }
     }
 
     /// Install the single callback that owns emitted session events.
@@ -1385,6 +1398,21 @@ impl WebRtcCrossNetworkManager {
         F: Fn(CrossNetworkEvent) + Send + Sync + 'static,
     {
         self.callback = Some(Arc::new(cb));
+    }
+
+    /// Deliver opened application records into a bounded consumer without holding the
+    /// channel lock while waiting for space. The reservation belongs to this session
+    /// and receives exactly one record after its key epoch has been checked again.
+    pub fn on_ordered_application_payload<F, Wait, Deliver>(&mut self, reserve: F)
+    where
+        F: Fn(String, usize) -> Wait + Send + Sync + 'static,
+        Wait: std::future::Future<Output = Result<Deliver, String>> + Send + 'static,
+        Deliver: FnOnce(AppSecurePacketType, Vec<u8>) + Send + 'static,
+    {
+        self.reserve_application_slot = Some(Arc::new(move |room, size| {
+            let slot = reserve(room, size);
+            Box::pin(async move { Ok(Box::new(slot.await?) as ApplicationDelivery) })
+        }));
     }
 
     /// Start a session in WebRTC offerer role.
@@ -1837,6 +1865,7 @@ impl WebRtcCrossNetworkManager {
         }
 
         let inbound_task: JoinHandle<()> = {
+            let reserve_application_slot = self.reserve_application_slot.clone();
             let chan = Arc::clone(&channel);
             let session_sender = Arc::clone(&session);
             let mgr = self.callback.clone();
@@ -1976,7 +2005,35 @@ impl WebRtcCrossNetworkManager {
                                         break;
                                     }
                                     CrossNetworkInbound::AppPayload(p) => {
-                                        if let Some(cb) = &mgr {
+                                        if let Some(reserve) = &reserve_application_slot {
+                                            let transcript = ch
+                                                .session_keys()
+                                                .map(|k| k.transcript_hash.clone());
+                                            drop(ch);
+                                            let slot = reserve(sid.clone(), p.payload.len()).await;
+                                            ch = chan.lock().await;
+                                            if closed.load(Ordering::SeqCst) {
+                                                return;
+                                            }
+                                            let current = ch.session_keys().is_some_and(|keys| {
+                                                let binding = keys.app_secure_binding();
+                                                Some(&keys.transcript_hash) == transcript.as_ref()
+                                                    && binding.session_hash == p.session_hash
+                                                    && binding.transcript_prefix
+                                                        == p.transcript_prefix
+                                            });
+                                            if !current {
+                                                fatal_error = Some("WebRTC application record outlived its authenticated epoch".into());
+                                                break;
+                                            }
+                                            match slot {
+                                                Ok(deliver) => deliver(p.packet_type, p.payload),
+                                                Err(error) => {
+                                                    fatal_error = Some(error);
+                                                    break;
+                                                }
+                                            }
+                                        } else if let Some(cb) = &mgr {
                                             cb(CrossNetworkEvent::AppPayload {
                                                 session_id: sid.clone(),
                                                 packet_type: p.packet_type,
@@ -2633,6 +2690,9 @@ impl WebRtcCrossNetworkManager {
                         tokio::pin!(rekey_committed);
                         rekey_committed.as_mut().enable();
                         let mut ch = chan.lock().await;
+                        if closed.load(Ordering::SeqCst) {
+                            break Err("WebRTC session is closing".into());
+                        }
                         match ch.encrypt_app_payload_for(&payload.bytes, payload.packet_type) {
                             Ok(sealed) => {
                                 let framed = match encode_frame(&sealed) {
@@ -2991,19 +3051,29 @@ impl WebRtcCrossNetworkHandle {
 
     /// Close signaling and transport tasks and await bounded teardown.
     pub async fn close(&self) -> anyhow::Result<()> {
-        self.close_inner(false).await
+        self.close_inner(false, None).await
     }
 
     /// Explicit local retirement, directed only to the peer of the committed channel.
     pub async fn leave(&self) -> anyhow::Result<()> {
-        self.close_inner(true).await
+        self.close_inner(true, None).await
     }
 
-    async fn close_inner(&self, notify_peer: bool) -> anyhow::Result<()> {
+    /// Explicit leave approved for this exact business-session transcript.
+    pub async fn leave_paired(&self, transcript: Vec<u8>) -> anyhow::Result<()> {
+        self.close_inner(true, Some(transcript)).await
+    }
+
+    async fn close_inner(
+        &self,
+        notify_peer: bool,
+        approved_transcript: Option<Vec<u8>>,
+    ) -> anyhow::Result<()> {
         self.teardown
             .run(|| {
                 let was_open = !self.closed.swap(true, Ordering::SeqCst);
                 let channel = Arc::clone(&self.channel);
+                let send_lock = Arc::clone(&self.channel_send_lock);
                 let local = self.local_device_id.clone();
                 let tasks = std::mem::take(&mut *self.tasks.lock());
                 let signaling_task = self.signaling_task.lock().take();
@@ -3023,23 +3093,47 @@ impl WebRtcCrossNetworkHandle {
                         notify_peer, was_open, authenticated_peer = peer.is_some(),
                         has_signaling = signaling_task.is_some(), "WebRTC handle retiring"
                     );
-                    if let Some(signaling_task) = signaling_task {
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                        let closed = match peer {
-                            Some(peer) => {
-                                signaling_task
-                                    .close_with_leave(
-                                        local,
-                                        peer,
-                                        session.control_end_observer().await,
-                                        deadline,
-                                    )
-                                    .await
-                            }
-                            None => signaling_task.close().await,
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    let mut control_end = session.control_end_observer().await;
+                    let has_signaling = signaling_task.is_some();
+                    let signaling_end = control_end.clone();
+                    let authenticated_notice = async {
+                        let Some(transcript) = approved_transcript.as_deref().filter(|_| peer.is_some()) else {
+                            return Ok(false);
                         };
-                        if let Err(error) = closed {
-                            errors.push(format!("WebRTC signaling task failed: {error}"));
+                        tokio::time::timeout_at(deadline, async {
+                            let mut ch = channel.lock().await;
+                            let Some(sealed) = ch.encrypt_paired_departure(transcript)? else {
+                                return Ok(false);
+                            };
+                            let framed = encode_frame(&sealed)?;
+                            let _writer = send_lock.lock().await;
+                            session.send(framed).await?;
+                            Ok::<_, anyhow::Error>(true)
+                        }).await?
+                    };
+                    let signaling = async {
+                        let Some(task) = signaling_task else { return Ok(()) };
+                        match peer.as_ref() {
+                            Some(id) => task.close_with_leave(local.clone(), id.clone(), signaling_end, deadline).await,
+                            None => task.close().await,
+                        }
+                    };
+                    let (notice, signaling) = tokio::join!(authenticated_notice, signaling);
+                    let sent = matches!(notice, Ok(true));
+                    let observed = if sent && let Some(ref mut end) = control_end {
+                        matches!(tokio::time::timeout_at(deadline, end.wait_for(|closed| *closed)).await, Ok(Ok(_)))
+                    } else { false };
+                    if approved_transcript.is_some() {
+                        tracing::info!(target: "skybridge_departure", sent, observed, signaling_ok = has_signaling && signaling.is_ok(), "Authenticated WebRTC departure completed");
+                    }
+                    if let Err(error) = signaling && !observed {
+                        errors.push(format!("WebRTC signaling task failed: {error}"));
+                    }
+                    if let Err(error) = notice {
+                        tracing::warn!(target: "skybridge_departure", "Authenticated departure could not be sent");
+                        if !has_signaling || !errors.is_empty() {
+                            errors.push(format!("WebRTC departure send failed: {error}"));
                         }
                     }
                     for task in &tasks {

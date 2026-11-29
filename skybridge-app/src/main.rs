@@ -2873,6 +2873,27 @@ fn submit_webrtc_router_event(
 }
 
 #[cfg(feature = "webrtc")]
+async fn reserve_webrtc_payload(
+    tx: tokio::sync::mpsc::Sender<WebRtcRouterEvent>,
+    mut terminal: tokio::sync::watch::Receiver<Option<WebRtcRouterTermination>>,
+    size: usize,
+) -> Result<tokio::sync::mpsc::OwnedPermit<WebRtcRouterEvent>, String> {
+    if size > MAX_WEBRTC_ROUTER_PAYLOAD_BYTES {
+        return Err(format!(
+            "WebRTC payload exceeded the {MAX_WEBRTC_ROUTER_PAYLOAD_BYTES} byte router limit"
+        ));
+    }
+    tokio::select! {
+        biased;
+        _ = terminal.wait_for(Option::is_some) => Err("WebRTC application router retired".into()),
+        slot = tokio::time::timeout(AUTHENTICATED_LIVENESS_TIMEOUT, tx.reserve_owned()) => {
+            slot.map_err(|_| "WebRTC application router stalled through its liveness deadline".to_string())?
+                .map_err(|_| "WebRTC application router closed".into())
+        }
+    }
+}
+
+#[cfg(feature = "webrtc")]
 struct WebRtcEventAdapter {
     session_id: String,
     display_code: String,
@@ -2885,6 +2906,27 @@ struct WebRtcEventAdapter {
 
 #[cfg(feature = "webrtc")]
 impl WebRtcEventAdapter {
+    fn install(self, manager: &mut WebRtcCrossNetworkManager) {
+        let tx = self.router_tx.clone();
+        let terminal = self.router_terminal_tx.clone();
+        let room = self.session_id.clone();
+        manager.on_ordered_application_payload(move |source, size| {
+            let own_room = source == room;
+            let tx = tx.clone();
+            let terminal = terminal.subscribe();
+            async move {
+                if !own_room {
+                    return Err("WebRTC application router session mismatch".into());
+                }
+                let slot = reserve_webrtc_payload(tx, terminal, size).await?;
+                Ok(move |kind, data| {
+                    slot.send(WebRtcRouterEvent::AppPayload(kind, data));
+                })
+            }
+        });
+        manager.on_event(move |event| self.handle(event));
+    }
+
     fn new(
         session_id: String,
         display_code: String,
@@ -6054,6 +6096,11 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     }
     let close_transport = async {
         if local_departure {
+            if let Some((peer, transcript)) = handle.current_pairing_owner().await
+                && matches!(&*state.pairing_trust.lock().await, PairingTrustStatus::Trusted(binding, _) if binding.matches(&peer, &transcript))
+            {
+                return handle.leave_paired(transcript).await;
+            }
             handle.leave().await
         } else {
             handle.close().await
@@ -9107,7 +9154,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         router_tx,
                         router_terminal_tx,
                     );
-                    mgr.on_event(move |event| event_adapter.handle(event));
+                    event_adapter.install(&mut mgr);
 
                     let handle = match mgr
                         .start_offerer(WebRtcStartParams {
@@ -9520,7 +9567,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                                 router_tx,
                                 router_terminal_tx,
                             );
-                            mgr.on_event(move |event| event_adapter.handle(event));
+                            event_adapter.install(&mut mgr);
 
                             let handle = match mgr
                                 .start_answerer(WebRtcStartParams {
@@ -16541,6 +16588,47 @@ mod webrtc_security_tests {
                 .and_then(WebRtcRouterTermination::into_error)
                 .as_deref()
                 .is_some_and(|reason| { reason.contains("router ingress rejected") })
+        );
+    }
+
+    #[tokio::test]
+    async fn legitimate_application_burst_waits_in_order_with_the_original_queue_budget() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(MAX_WEBRTC_ROUTER_QUEUE_ITEMS);
+        let (terminal, _) = tokio::sync::watch::channel(None);
+        let kind = skybridge_core::webrtc::AppSecurePacketType::AppControl;
+        for number in 0..MAX_WEBRTC_ROUTER_QUEUE_ITEMS {
+            tx.try_send(WebRtcRouterEvent::AppPayload(kind, vec![number as u8]))
+                .unwrap();
+        }
+        let next = reserve_webrtc_payload(tx.clone(), terminal.subscribe(), 1);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(
+            matches!(rx.recv().await, Some(WebRtcRouterEvent::AppPayload(_, data)) if data == [0])
+        );
+        next.await.unwrap().send(WebRtcRouterEvent::AppPayload(
+            kind,
+            vec![MAX_WEBRTC_ROUTER_QUEUE_ITEMS as u8],
+        ));
+        for expected in 1..=MAX_WEBRTC_ROUTER_QUEUE_ITEMS {
+            assert!(
+                matches!(rx.recv().await, Some(WebRtcRouterEvent::AppPayload(_, data)) if data == [expected as u8])
+            );
+        }
+        assert!(
+            reserve_webrtc_payload(
+                tx.clone(),
+                terminal.subscribe(),
+                MAX_WEBRTC_ROUTER_PAYLOAD_BYTES + 1
+            )
+            .await
+            .is_err()
+        );
+        terminal.send_replace(Some(WebRtcRouterTermination::PeerLeft));
+        assert!(
+            reserve_webrtc_payload(tx, terminal.subscribe(), 1)
+                .await
+                .is_err()
         );
     }
 

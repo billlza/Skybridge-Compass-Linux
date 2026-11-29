@@ -846,6 +846,32 @@ impl CrossNetworkChannel {
         Ok(Some(wrapped))
     }
 
+    /// Seal Apple's existing peerDisconnecting control message for the paired key epoch.
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn encrypt_paired_departure(
+        &mut self,
+        paired_transcript: &[u8],
+    ) -> Result<Option<Vec<u8>>, P2PError> {
+        if !self.is_established()
+            || self.peer_identity().is_none()
+            || self.rekey_in_progress()
+            || !self.session_keys().is_some_and(|keys| {
+                keys.suite_id.is_pqc() && keys.transcript_hash.as_slice() == paired_transcript
+            })
+        {
+            return Ok(None);
+        }
+        let notice = serde_json::to_vec(&serde_json::json!({
+            "peerDisconnecting": {
+                "deviceId": self.local_identity.device_id(),
+                "sentAt": super::SwiftDateSeconds::now(),
+            }
+        }))
+        .map_err(|error| P2PError::Protocol(error.to_string()))?;
+        self.encrypt_app_payload_for(&notice, AppSecurePacketType::AppControl)
+            .map(Some)
+    }
+
     /// Encrypt an application payload into a frame payload.
     ///
     /// The output of this function should be wrapped with the 4-byte length framing at the
@@ -1445,6 +1471,10 @@ mod tests {
                 .set_exact_session_suites(suites)
                 .expect("valid exact test suites");
         }
+        if policy.require_pqc {
+            // A first PQC handshake requires the real KEM public keys from the peer's JOIN.
+            initiator.set_peer_kem_public_keys(responder_identity.kem_public_key_map());
+        }
         let mut responder = CrossNetworkChannel::new_responder_with_crypto_policy(
             responder_identity,
             policy,
@@ -1591,6 +1621,45 @@ mod tests {
                 .is_err(),
             "an established session must reject late suite replacement"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "webrtc")]
+    async fn paired_departure_is_encrypted_for_only_the_current_pqc_session() {
+        let alice = make_hybrid_identity("departure-linux-sender");
+        let bob = make_hybrid_identity("departure-mac-receiver");
+        let (mut sender, mut receiver) =
+            establish_pair(alice.clone(), bob.clone(), HandshakePolicy::strict_pqc()).await;
+        let epoch = sender.session_keys().unwrap().transcript_hash.clone();
+        let (mut replacement, _) = establish_pair(alice, bob, HandshakePolicy::strict_pqc()).await;
+        assert!(
+            replacement
+                .encrypt_paired_departure(&epoch)
+                .unwrap()
+                .is_none()
+        );
+        let ciphertext = sender.encrypt_paired_departure(&epoch).unwrap().unwrap();
+        let frame = encode_frame(&ciphertext).unwrap();
+        let messages = receiver.push_inbound_chunk(&frame).await.unwrap();
+        let [CrossNetworkInbound::AppPayload(opened)] = messages.as_slice() else {
+            panic!("expected one authenticated control payload");
+        };
+        assert_eq!(opened.packet_type, AppSecurePacketType::AppControl);
+        let wire: serde_json::Value = serde_json::from_slice(&opened.payload).unwrap();
+        assert_eq!(
+            wire["peerDisconnecting"]["deviceId"],
+            "departure-linux-sender"
+        );
+        assert!(wire["peerDisconnecting"]["sentAt"].is_number());
+        assert!(receiver.push_inbound_chunk(&frame).await.is_err());
+        let (mut classic, _) = establish_pair(
+            make_identity("classic-leave-source"),
+            make_identity("classic-leave-target"),
+            HandshakePolicy::default(),
+        )
+        .await;
+        let epoch = classic.session_keys().unwrap().transcript_hash.clone();
+        assert!(classic.encrypt_paired_departure(&epoch).unwrap().is_none());
     }
 
     #[tokio::test]
