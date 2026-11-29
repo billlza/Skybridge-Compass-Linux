@@ -95,12 +95,20 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
             /usr/bin/python3 scripts/test_ui_capture_independence.py target/release/skybridge-compass
-      - name: Compare all rendered desktop fixtures with their Mac references
+      - name: Compare all 15 historical GTK scenes with the frozen Mac fixtures
         id: visual_comparison
         run: |
           xvfb-run -a -s '-screen 0 1400x1000x24 -nolisten tcp' dbus-run-session -- \
             /usr/bin/python3 scripts/capture_ui_baseline.py --skip-build --profile release \
               --ubuntu-dir "$RUNNER_TEMP/linux-ui/screens" --out-dir "$RUNNER_TEMP/linux-ui/comparison"
+      - name: Show the historical comparison results
+        if: ${{ !cancelled() && (steps.visual_comparison.outcome == 'success' || steps.visual_comparison.outcome == 'failure') }}
+        run: |
+          {
+            echo 'These scores compare the archived 1200 × 800 scenes. The signed main windows have separate product checks.'
+            echo
+            cat "$RUNNER_TEMP/linux-ui/comparison/summary.md"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Retain the candidate and diagnostics from a failed visual comparison
         if: ${{ failure() && steps.visual_comparison.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

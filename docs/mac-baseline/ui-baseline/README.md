@@ -31,9 +31,10 @@ current account and services. Compare its windows separately against the current
 Mac product, including the visible controls at equivalent logical sizes.
 
 The archived inputs predate the current settings window. The March 12 Mac
-fixture at `6576e954a5bb7b9c42a367ba43f086d383e5f495` reproduces 12 of the
-15 logical PNGs exactly. Its Security, Remote and Monitor scenes (010, 014
-and 015) differ. For example, that source includes an Account panel in
+fixture at `6576e954a5bb7b9c42a367ba43f086d383e5f495` passes 12 of the
+15 comparisons with no pixels exceeding the channel tolerance. Its Security,
+Remote and Monitor scenes (010, 014 and 015) differ. For example, that
+source includes an Account panel in
 Security, while the archived PNG shows only Preferences and Security. The
 current signed desktop has an interactive Permissions category with a
 permission summary, details and help. Use the archived inputs for their
