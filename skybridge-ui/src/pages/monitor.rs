@@ -126,40 +126,60 @@ impl MonitorPage {
             .max_children_per_line(12)
             .build();
         cards.add_css_class("monitor-metrics");
-        let (cpu_card, cpu_value) =
-            Self::create_stat_card("CPU", "—", "cpu-symbolic", "monitor-card monitor-cpu");
+        let (cpu_card, cpu_value) = Self::create_stat_card(
+            "CPU",
+            utils::localized_text(
+                "采样区间使用率",
+                "Usage over the sample interval",
+                "測定間隔の使用率",
+            ),
+            "cpu-symbolic",
+            "monitor-card monitor-cpu",
+        );
         let (memory_card, memory_value) = Self::create_stat_card(
             "Memory",
-            "—",
+            utils::localized_text("系统物理内存", "System memory", "システムメモリ"),
             "memory-symbolic",
             "monitor-card monitor-memory",
         );
         let (network_card, network_value) = Self::create_stat_card(
             "Bandwidth",
-            "—",
+            utils::localized_text("接收与发送合计", "Received and transmitted", "送受信の合計"),
             "network-workgroup-symbolic",
             "monitor-card monitor-bandwidth",
         );
         let (thermal_card, thermal_value) = Self::create_stat_card(
             "Hottest sensor",
-            "—",
+            utils::localized_text(
+                "最高传感器温度",
+                "Highest sensor reading",
+                "最高センサー温度",
+            ),
             "emblem-system-symbolic",
             "monitor-card monitor-thermal",
         );
         let (disk_card, disk_value) = Self::create_stat_card(
             utils::localized_text("磁盘使用率", "Disk usage", "ディスク使用率"),
-            "—",
+            utils::localized_text("挂载点 /", "Mount point /", "マウント先 /"),
             "drive-harddisk-symbolic",
             "monitor-card monitor-disk",
         );
         let (fan_card, fan_value) = Self::create_stat_card(
             utils::localized_text("风扇转速", "Fan speed", "ファン回転数"),
-            "—",
+            "hwmon",
             "preferences-system-symbolic",
             "monitor-card monitor-fan",
         );
-        let (gpu_card, gpu_value) =
-            Self::create_stat_card("GPU", "—", "cpu-symbolic", "monitor-card monitor-gpu");
+        let (gpu_card, gpu_value) = Self::create_stat_card(
+            "GPU",
+            utils::localized_text(
+                "驱动报告的使用率",
+                "Driver-reported usage",
+                "ドライバーの使用率",
+            ),
+            "cpu-symbolic",
+            "monitor-card monitor-gpu",
+        );
         gpu_card.set_tooltip_text(Some(utils::localized_text(
             "驱动报告的最高 GPU 使用率",
             "Highest GPU utilization reported by the driver",
@@ -337,7 +357,7 @@ impl MonitorPage {
 
     fn create_stat_card(
         title: &str,
-        value: &str,
+        subtitle: &str,
         icon_name: &str,
         extra_class: &str,
     ) -> (gtk::Box, gtk::Label) {
@@ -350,10 +370,11 @@ impl MonitorPage {
             card.add_css_class(class);
         }
         let icon = utils::image_from_icon_name(icon_name);
-        crate::theme::set_icon_size(&icon, 22);
+        crate::theme::set_icon_size(&icon, 16);
         icon.add_css_class("card-icon");
         icon.set_halign(gtk::Align::Start);
         if !card.has_css_class("monitor-fan") {
+            crate::desktop::landmark(&card, "monitor-metric-tile");
             crate::desktop::landmark(&icon, "monitor-metric-icon");
         }
         card.append(&icon);
@@ -366,12 +387,17 @@ impl MonitorPage {
         card.append(&title_label);
 
         let value_label = gtk::Label::builder()
-            .label(value)
+            .label("—")
             .css_classes(vec!["card-value".to_string()])
             .xalign(0.0)
             .build();
         card.append(&value_label);
-
+        let detail = gtk::Label::builder()
+            .label(subtitle)
+            .xalign(0.)
+            .css_classes(["monitor-card-source"])
+            .build();
+        card.append(&detail);
         (card, value_label)
     }
 

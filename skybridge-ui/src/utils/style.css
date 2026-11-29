@@ -2359,10 +2359,22 @@ preferencesgroup {
 .main-window .transfer-tabs button { min-height: 56px; padding: 0; }
 .main-window .transfer-tabs button:checked label { color: @accent_color; }
 .main-window .transfer-layout .transfers-surface-panel { padding-top: 0; }
-.main-window .monitor-metrics { border-spacing: 12px; margin: 0 25px; }
+.main-window .monitor-metrics { margin: 0 25px; }
 .main-window .monitor-metrics flowboxchild { padding: 0; }
-.main-window .monitor-overview .monitor-card { min-width: 204px; min-height: 112px; padding-left: 23px; }
-.main-window .monitor-overview .monitor-gpu { background-color: alpha(@purple_3,.11); }
+/* Each cell includes its gutter so proportional resizing keeps the reading surfaces distinct. */
+.main-window .monitor-metrics .monitor-card {
+    min-width: 184px; min-height: 100px; margin: 0 6px 12px;
+    padding: 15px 12px 9px 20px; border-radius: 18px;
+    background: @sb-reading-surface; box-shadow: none;
+}
+.main-window .monitor-metrics .card-value { font-size: 16px; font-weight: 700; }
+.main-window .monitor-metrics .card-title, .main-window .monitor-card-source {
+    font-size: 11px; color: alpha(@window_fg_color,.84);
+}
+.main-window .monitor-gpu .card-icon { color: @purple_3; }
+.main-window .monitor-disk .card-icon { color: @blue_3; }
+.main-window.contrast-panels .monitor-metrics .monitor-card { background: @window_bg_color; }
+
 .main-window .monitor-sampling-policy {
     margin: 8px 25px 6px; padding: 9px 14px;
     background-color: @sb-content-inset; border-radius: 10px;

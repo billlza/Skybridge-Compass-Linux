@@ -261,6 +261,15 @@ def sample(scene, directory, width, expected_height):
         name: [[v / factor for v in box] for box in boxes]
         for name, boxes in raw.items()
     }
+    if page == "monitoring":
+        # The signed SwiftUI grid separates its reading surfaces by 12 logical points.
+        tiles = controls.get("monitor-metric-tile", [])
+        require(len(tiles) == 6, "Expected six distinct painted metric cards")
+        for i, (x, y, w, h) in enumerate(tiles):
+            if i % 3 < 2:
+                require(abs(tiles[i + 1][0] - x - w - 12) <= 2, "Incorrect monitor column gutter")
+            if i < 3:
+                require(abs(tiles[i + 3][1] - y - h - 12) <= 2, "Incorrect monitor row gutter")
     values = feature_values(scene, controls, (width / factor, expected_height / factor))
     with Image.open(image_path) as im:
         require(
