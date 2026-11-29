@@ -132,6 +132,39 @@ fn fan_speed(inputs: &[std::path::PathBuf]) -> Option<f64> {
         .map(f64::from)
 }
 
+fn gpu_busy_inputs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = root.read_dir() else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_prefix("card")?;
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let path = entry.path().join("device/gpu_busy_percent");
+            path.is_file().then_some(path)
+        })
+        .collect()
+}
+
+fn gpu_utilization(inputs: &[std::path::PathBuf]) -> Option<f64> {
+    inputs
+        .iter()
+        .filter_map(|path| {
+            let percent = std::fs::read_to_string(path)
+                .ok()?
+                .trim()
+                .parse::<u8>()
+                .ok()?;
+            (percent <= 100).then_some(percent)
+        })
+        .max()
+        .map(f64::from)
+}
+
 struct Measurements {
     system: Result<sysinfo::System, sysinfo::Error>,
     networks: Result<sysinfo::Networks, sysinfo::Error>,
@@ -141,7 +174,8 @@ struct Measurements {
     fan_inputs: Vec<std::path::PathBuf>,
     previous_throttle_counts: std::collections::BTreeMap<std::path::PathBuf, u64>,
     throttle_paths: Vec<std::path::PathBuf>,
-    next_fan_probe: Instant,
+    gpu_inputs: Vec<std::path::PathBuf>,
+    next_sensor_probe: Instant,
 }
 impl Measurements {
     fn new() -> Self {
@@ -166,7 +200,8 @@ impl Measurements {
             fan_inputs: Vec::new(),
             previous_throttle_counts: Default::default(),
             throttle_paths: Vec::new(),
-            next_fan_probe: Instant::now(),
+            gpu_inputs: Vec::new(),
+            next_sensor_probe: Instant::now(),
         }
     }
     fn sample(&mut self) -> MonitorSnapshot {
@@ -222,16 +257,18 @@ impl Measurements {
             }
             Err(_) => None,
         };
-        if now >= self.next_fan_probe {
+        if now >= self.next_sensor_probe {
+            self.gpu_inputs = gpu_busy_inputs(std::path::Path::new("/sys/class/drm"));
             self.fan_inputs = exposed_fan_inputs(std::path::Path::new("/sys/class/hwmon"));
             self.throttle_paths =
                 cpu_throttle_paths(std::path::Path::new("/sys/devices/system/cpu"));
-            self.next_fan_probe = now + Duration::from_secs(30);
+            self.next_sensor_probe = now + Duration::from_secs(30);
         }
         MonitorSnapshot {
             disk_percent: root_disk_usage(),
             fan_rpm: fan_speed(&self.fan_inputs),
             cpu_percent: cpu,
+            gpu_percent: gpu_utilization(&self.gpu_inputs),
             memory_percent: memory,
             network_mbps: network,
             network_rates,
@@ -653,6 +690,25 @@ impl Drop for Controller {
 mod tests {
     use super::{exposed_fan_inputs, fan_speed};
     use crate::desktop_weather::{WEATHER_LIMIT, bounded_text, numeric, parse_weather};
+    #[test]
+    fn gpu_load_requires_a_valid_card_counter_and_preserves_idle_zero() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::gpu_utilization(&super::gpu_busy_inputs(root.path())),
+            None
+        );
+        for (id, value) in [("card1", "0"), ("card2", "101"), ("card1-HDMI-A-1", "85")] {
+            let device = root.path().join(id).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("gpu_busy_percent"), value).unwrap();
+        }
+        let counters = super::gpu_busy_inputs(root.path());
+        assert_eq!(counters.len(), 2);
+        assert_eq!(super::gpu_utilization(&counters), Some(0.0));
+        std::fs::write(root.path().join("card2/device/gpu_busy_percent"), "1").unwrap();
+        assert_eq!(super::gpu_utilization(&counters), Some(1.0));
+    }
+
     #[test]
     fn fan_readings_keep_zero_distinct_from_missing_or_invalid_sensors() {
         let dir = tempfile::tempdir().unwrap();

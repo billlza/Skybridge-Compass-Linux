@@ -406,6 +406,33 @@ fn configure_font_rendering() {
     }
 }
 
+/// Keep the system high-contrast preference effective when translucent panels are enabled.
+pub fn bind_content_contrast(window: &impl gtk4::prelude::IsA<gtk4::Widget>) {
+    use gtk4::prelude::*;
+    let widget: &gtk4::Widget = window.as_ref();
+    let style = adw::StyleManager::default();
+    let set = |widget: &gtk4::Widget, high: bool| {
+        if high {
+            widget.add_css_class("contrast-panels");
+        } else {
+            widget.remove_css_class("contrast-panels");
+        }
+    };
+    set(widget, style.is_high_contrast());
+    let weak = widget.downgrade();
+    let signal = style.connect_high_contrast_notify(move |style| {
+        if let Some(widget) = weak.upgrade() {
+            set(&widget, style.is_high_contrast());
+        }
+    });
+    let signal = std::cell::Cell::new(Some(signal));
+    widget.connect_destroy(move |_| {
+        if let Some(signal) = signal.take() {
+            style.disconnect(signal);
+        }
+    });
+}
+
 /// The application stylesheet, in 1280x720 reference-space lengths.
 ///
 /// [`crate::theme`] rewrites its `px` lengths for the current window size; the

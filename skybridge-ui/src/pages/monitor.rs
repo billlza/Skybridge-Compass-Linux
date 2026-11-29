@@ -18,6 +18,8 @@ use std::{
 pub struct MonitorSnapshot {
     /// CPU utilization percent.
     pub cpu_percent: Option<f64>,
+    /// Highest busy percentage reported by a readable DRM device.
+    pub gpu_percent: Option<f64>,
     /// Memory utilization percent.
     pub memory_percent: Option<f64>,
     /// Network throughput in Mbps.
@@ -40,6 +42,7 @@ impl Default for MonitorSnapshot {
     fn default() -> Self {
         Self {
             cpu_percent: None,
+            gpu_percent: None,
             memory_percent: None,
             network_mbps: None,
             network_rates: None,
@@ -60,8 +63,10 @@ pub struct MonitorPage {
     pub header: gtk::Box,
     top_status_label: gtk::Label,
     sampling_button: gtk::Button,
+    sampling_details: gtk::Label,
     cpu_value: gtk::Label,
     memory_value: gtk::Label,
+    gpu_value: gtk::Label,
     network_value: gtk::Label,
     thermal_value: gtk::Label,
     disk_value: gtk::Label,
@@ -70,7 +75,6 @@ pub struct MonitorPage {
     bars: [gtk::ProgressBar; 3],
     lines: [gtk::Label; 3],
     cards: [gtk::Box; 6],
-    card_rows: [gtk::Box; 2],
     alert_label: gtk::Label,
     settings: Rc<RefCell<MonitorSettings>>,
     graph: gtk::Box,
@@ -115,29 +119,30 @@ impl MonitorPage {
             .margin_bottom(24)
             .build();
 
-        let cards = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(16)
+        let cards = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
             .homogeneous(true)
+            .min_children_per_line(1)
+            .max_children_per_line(12)
             .build();
         cards.add_css_class("monitor-metrics");
         let (cpu_card, cpu_value) =
-            Self::create_stat_card("CPU", "0%", "cpu-symbolic", "monitor-card monitor-cpu");
+            Self::create_stat_card("CPU", "—", "cpu-symbolic", "monitor-card monitor-cpu");
         let (memory_card, memory_value) = Self::create_stat_card(
             "Memory",
-            "0%",
+            "—",
             "memory-symbolic",
             "monitor-card monitor-memory",
         );
         let (network_card, network_value) = Self::create_stat_card(
             "Bandwidth",
-            "0 Mb/s",
+            "—",
             "network-workgroup-symbolic",
             "monitor-card monitor-bandwidth",
         );
         let (thermal_card, thermal_value) = Self::create_stat_card(
             "Hottest sensor",
-            "0°C",
+            "—",
             "emblem-system-symbolic",
             "monitor-card monitor-thermal",
         );
@@ -153,16 +158,22 @@ impl MonitorPage {
             "preferences-system-symbolic",
             "monitor-card monitor-fan",
         );
-        let sensors = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(16)
-            .homogeneous(true)
-            .build();
-        for card in [&cpu_card, &memory_card, &network_card, &thermal_card] {
-            cards.append(card);
-        }
-        for card in [&disk_card, &fan_card] {
-            sensors.append(card);
+        let (gpu_card, gpu_value) =
+            Self::create_stat_card("GPU", "—", "cpu-symbolic", "monitor-card monitor-gpu");
+        gpu_card.set_tooltip_text(Some(utils::localized_text(
+            "驱动报告的最高 GPU 使用率",
+            "Highest GPU utilization reported by the driver",
+            "ドライバーが報告した最大 GPU 使用率",
+        )));
+        for card in [
+            &cpu_card,
+            &memory_card,
+            &disk_card,
+            &network_card,
+            &gpu_card,
+            &thermal_card,
+        ] {
+            cards.insert(card, -1);
         }
         let overview = gtk::Box::new(gtk::Orientation::Vertical, 14);
         overview.add_css_class("monitor-overview");
@@ -186,6 +197,18 @@ impl MonitorPage {
         crate::desktop::landmark(&overview, "monitor-overview");
         toolbar.append(&sampling_button);
         overview.append(&toolbar);
+        let policy = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        policy.add_css_class("monitor-sampling-policy");
+        let sampling_details = gtk::Label::builder().hexpand(true).xalign(0.).build();
+        let export = gtk::Button::with_label(utils::localized_text(
+            "导出采样记录",
+            "Export samples",
+            "測定履歴を書き出す",
+        ));
+        export.set_action_name(Some("win.export-monitor"));
+        policy.append(&sampling_details);
+        policy.append(&export);
+        overview.append(&policy);
         overview.append(&cards);
         content.append(&overview);
 
@@ -242,7 +265,7 @@ impl MonitorPage {
         alert_label.add_css_class("warning");
         snapshot_panel.append(&alert_label);
         content.append(&snapshot_panel);
-        content.append(&sensors);
+        content.append(&fan_card);
         let history = Rc::new(RefCell::new(History::default()));
         let settings = Rc::new(RefCell::new(MonitorSettings::default()));
         let graph = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -280,8 +303,10 @@ impl MonitorPage {
             header: header.header,
             top_status_label,
             sampling_button,
+            sampling_details,
             cpu_value,
             memory_value,
+            gpu_value,
             network_value,
             thermal_value,
             disk_value,
@@ -297,7 +322,6 @@ impl MonitorPage {
                 disk_card,
                 fan_card,
             ],
-            card_rows: [cards, sensors],
             alert_label,
             settings,
             graph,
@@ -329,12 +353,7 @@ impl MonitorPage {
         crate::theme::set_icon_size(&icon, 22);
         icon.add_css_class("card-icon");
         icon.set_halign(gtk::Align::Start);
-        if extra_class.split_ascii_whitespace().any(|class| {
-            matches!(
-                class,
-                "monitor-cpu" | "monitor-memory" | "monitor-bandwidth" | "monitor-thermal"
-            )
-        }) {
+        if !card.has_css_class("monitor-fan") {
             crate::desktop::landmark(&icon, "monitor-metric-icon");
         }
         card.append(&icon);
@@ -392,6 +411,14 @@ impl MonitorPage {
 
     pub fn apply_settings(&self, settings: &MonitorSettings) {
         let previous = self.settings.replace(settings.clone());
+        let interval = settings.sample_interval().as_secs_f64();
+        let days = settings.history_days;
+        self.sampling_details.set_text(&format!(
+            "{}  {interval} s     ·     {}  {days} {}",
+            utils::localized_text("采样间隔", "Sample interval", "測定間隔"),
+            utils::localized_text("保留记录", "History", "履歴"),
+            utils::localized_text("天", "days", "日"),
+        ));
         self.history.borrow_mut().prune(Instant::now(), settings);
         self.graph
             .set_visible(settings.show_trends && (settings.show_cpu || settings.show_memory));
@@ -410,15 +437,12 @@ impl MonitorPage {
             settings.show_disk,
             settings.show_fan,
         ];
-        self.card_rows[0].set_visible(
-            settings.show_cpu
-                || settings.show_memory
-                || settings.show_network
-                || settings.show_temperature,
-        );
-        self.card_rows[1].set_visible(settings.show_disk || settings.show_fan);
         for (card, visible) in self.cards.iter().zip(visible) {
-            card.set_visible(visible);
+            if let Some(cell) = card.parent().and_downcast::<gtk::FlowBoxChild>() {
+                cell.set_visible(visible);
+            } else {
+                card.set_visible(visible);
+            }
         }
         for (i, visible) in visible.into_iter().take(3).enumerate() {
             self.lines[i].set_visible(visible);
@@ -445,6 +469,7 @@ impl MonitorPage {
                 .unwrap_or_else(|| "—".into())
         };
         self.cpu_value.set_text(&number(snapshot.cpu_percent, "%"));
+        self.gpu_value.set_text(&number(snapshot.gpu_percent, "%"));
         self.memory_value
             .set_text(&number(snapshot.memory_percent, "%"));
         self.network_value

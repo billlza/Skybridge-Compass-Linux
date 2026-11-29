@@ -134,6 +134,8 @@ def export(base, app, output):
             require(len(tiles) == 4, "Expected four USB tiles")
             out["usb-metric-icon"] = sorted(tiles)
         if page == "transfers":
+            btn("transfer-tab", "传输", lambda a: a[0] > 540 and 125 < a[1] < 210)
+            btn("history-tab", "历史", lambda a: a[0] > 540 and 125 < a[1] < 210)
             for name, t in [
                 ("choose-file", "选择文件"),
                 ("choose-folder", "从文件夹选择文件"),
@@ -165,9 +167,14 @@ def export(base, app, output):
                 "停止监控",
                 lambda a: a[0] > 900 and 130 < a[1] < 290,
             )
-            out["monitor-metric-icon"] = sorted(
-                match("AXImage", None, lambda a: a[0] > 345 and 350 < a[1] < 430)
-            )
+            names = ("cpu", "memorychip", "internaldrive", "network", "cpu", "thermometer")
+            icons = [
+                (node.get("id"), node["rect"]) for node in nodes
+                if node["role"] == "AXImage" and node.get("id") in names
+                and "rect" in node and body(node["rect"])
+            ]
+            require(tuple(name for name, _ in icons) == names, "Expected six ordered monitor metrics")
+            out["monitor-metric-icon"] = [box for _, box in icons]
         if page == "settings":
             for i, n in enumerate(categories):
                 a = sorted(

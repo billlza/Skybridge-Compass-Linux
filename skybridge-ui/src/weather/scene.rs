@@ -84,6 +84,14 @@ fn glass_widgets(widget: &gtk::Widget, out: &mut Vec<glib::WeakRef<gtk::Widget>>
         "page-header",
         "panel",
         "account-devices-panel",
+        "settings-native-group",
+        "settings-preference-section",
+        "settings-categories",
+        "discovery-tabs",
+        "transfer-tabs",
+        "transfer-side-panel",
+        "remote-side-panel",
+        "monitor-overview",
     ]
     .iter()
     .any(|c| widget.has_css_class(c))

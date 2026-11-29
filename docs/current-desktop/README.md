@@ -17,7 +17,7 @@ python3 scripts/current_desktop_evidence.py record --report "$private_run/curren
   --executable-sha256 "$verified_running_sha256" --output docs/current-desktop/durham.json
 ```
 
-The receipt includes only measurements and digests. Changes to packaged sources, resources, dependencies or the Mac reference require fresh Durham evidence. Each native CI runner also renders the production controls on its own X server and exercises a displaced refresh button and a stretched small-window gear. Missing captures or the wrong negative result fail the job.
+The receipt includes only measurements and digests. Changes to packaged sources, resources, dependencies or the Mac reference require fresh Durham evidence. Each native CI runner also measures both full-width transfer tabs and all six visible monitor tiles against the signed product. It clicks the padding of each transfer tab and checks the displayed page at both window sizes. Its negative controls displace the security refresh button and stretch the small-window gear. Missing captures or the wrong negative result fail the job.
 
 ## Archived comparison
 

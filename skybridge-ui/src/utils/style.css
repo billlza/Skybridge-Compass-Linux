@@ -2115,6 +2115,10 @@ preferencesgroup {
 
 .file-selection { padding: 18px; border-radius: 14px; border: 1px dashed alpha(@window_fg_color,.32); background-color: alpha(@window_fg_color,.04); }
 
+/* Content uses one neutral optical surface. Children can add a flat reading
+   background without sampling the weather a second time. */
+@define-color sb-reading-surface alpha(@window_bg_color, .48);
+@define-color sb-content-inset alpha(@window_fg_color, .045);
 /* Shared proportions are expressed in logical pixels at the Mac reference size. */
 .main-window .sidebar .nav-icon { min-width: 28px; min-height: 28px; }
 .main-window .sidebar-compact .nav-icon { min-width: 44px; min-height: 44px; }
@@ -2287,13 +2291,13 @@ preferencesgroup {
 .main-window .discovery-tabs .discovery-mode.cloud { padding-top: 11px; padding-bottom: 11px; }
 .main-window .settings-detail-material .preference-material checkbutton { min-height: 16px; padding: 0; }
 .main-window .settings-detail-material .preference-material checkbutton check { min-height: 14px; min-width: 14px; padding: 0; }
-.main-window .usb-management-content { margin-top: 34px; margin-right: 40px; }
+.main-window .usb-management-content { margin-top: 42px; margin-right: 40px; }
 .main-window .usb-metric-strip { margin: 0 34px; }
 .main-window #sb-ui-remote-new { min-width: 80px; min-height: 26px; padding: 2px 8px; margin-left: 14px; margin-bottom: 10px; }
 .main-window .monitor-overview { margin-top: 28px; }
-.main-window #sb-ui-monitor-sampling { min-height: 16px; padding: 0 2px; border: 0; margin-right: 28px; }
+.main-window #sb-ui-monitor-sampling { min-height: 24px; padding: 0 2px; border: 0; margin-right: 28px; }
 .main-window .monitor-metrics { margin: 0 24px; }
-.main-window .file-selection { min-height: 200px; padding: 40px; }
+.main-window .file-selection { min-height: 200px; padding: 26px 40px; }
 .main-window .file-drop-title { font-size: 22px; font-weight: 600; }
 .main-window .file-drop-symbol { color: alpha(@window_fg_color,.58); }
 
@@ -2301,3 +2305,66 @@ preferencesgroup {
 .main-window .settings-detail-material .receive-config row { min-height: 24px; padding: 0; }
 
 .main-window .settings-detail-material entry.receive-path { min-height: 22px; padding: 0 5px; }
+
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-detail-material {
+    background: transparent;
+    border-color: transparent;
+}
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-editor-header,
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-categories,
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-native-group,
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-preference-section,
+.main-window:not(.opaque-panels):not(.contrast-panels) .feature-panel,
+.main-window:not(.opaque-panels):not(.contrast-panels) .discovery-card,
+.main-window:not(.opaque-panels):not(.contrast-panels) .discovery-local-card,
+.main-window:not(.opaque-panels):not(.contrast-panels) .discovery-recent-card,
+.main-window:not(.opaque-panels):not(.contrast-panels) .transfer-side-panel,
+.main-window:not(.opaque-panels):not(.contrast-panels) .remote-side-panel,
+.main-window:not(.opaque-panels):not(.contrast-panels) .monitor-overview,
+.main-window:not(.opaque-panels):not(.contrast-panels) .usb-management-content,
+.main-window:not(.opaque-panels):not(.contrast-panels) .file-selection {
+    background: @sb-reading-surface;
+    border-radius: 14px;
+}
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-detail-material .boxed-list,
+.main-window:not(.opaque-panels):not(.contrast-panels) .settings-preference-section .preference-material,
+.main-window:not(.opaque-panels):not(.contrast-panels) .usb-management-content .usb-stat-card {
+    background: @sb-content-inset;
+    box-shadow: none;
+}
+.main-window .discovery-tabs, .main-window .transfer-tabs {
+    border-radius: 12px;
+    background: @sb-reading-surface;
+    box-shadow: inset 0 0 0 1px alpha(@window_fg_color,.12);
+}
+.main-window .discovery-tabs button.discovery-mode:not(:checked),
+.main-window .transfer-tabs button:not(:checked) {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+}
+.main-window .discovery-tabs .mode-title, .main-window .transfer-tabs button label {
+    color: @window_fg_color;
+}
+.main-window .discovery-tabs .mode-subtitle, .main-window .page-root .dim-label {
+    color: alpha(@window_fg_color,.86);
+}
+.main-window.opaque-panels .discovery-tabs, .main-window.opaque-panels .transfer-tabs,
+.main-window.contrast-panels .discovery-tabs, .main-window.contrast-panels .transfer-tabs,
+.main-window.contrast-panels .settings-detail-material, .main-window.contrast-panels .page-root {
+    background: @window_bg_color;
+}
+
+
+.main-window .transfer-tabs button { min-height: 56px; padding: 0; }
+.main-window .transfer-tabs button:checked label { color: @accent_color; }
+.main-window .transfer-layout .transfers-surface-panel { padding-top: 0; }
+.main-window .monitor-metrics { border-spacing: 12px; margin: 0 25px; }
+.main-window .monitor-metrics flowboxchild { padding: 0; }
+.main-window .monitor-overview .monitor-card { min-width: 204px; min-height: 112px; padding-left: 23px; }
+.main-window .monitor-overview .monitor-gpu { background-color: alpha(@purple_3,.11); }
+.main-window .monitor-sampling-policy {
+    margin: 8px 25px 6px; padding: 9px 14px;
+    background-color: @sb-content-inset; border-radius: 10px;
+}
+.main-window #sb-ui-monitor-sampling { min-width: 95px; }

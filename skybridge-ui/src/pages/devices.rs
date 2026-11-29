@@ -126,6 +126,7 @@ impl DevicesPage {
         page_stack.set_vexpand(true);
         let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         tabs.add_css_class("discovery-tabs");
+        tabs.set_overflow(gtk::Overflow::Hidden);
         tabs.set_homogeneous(true);
         let account_tab = mode_tab("account", None, &page_stack, &chip);
         let nearby_tab = mode_tab("nearby", Some(&account_tab), &page_stack, &chip);

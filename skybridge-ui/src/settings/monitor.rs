@@ -102,19 +102,17 @@ impl MonitorSettings {
         Ok(())
     }
 
+    pub fn sample_interval(&self) -> Duration {
+        let milliseconds = match self.precision {
+            SamplingPrecision::Low => 2000,
+            SamplingPrecision::Normal => 1000,
+            SamplingPrecision::High => 500,
+        };
+        Duration::from_millis(u64::from(self.interval_seconds) * milliseconds)
+    }
+
     pub fn refresh_due(&self, elapsed: Option<Duration>) -> bool {
-        self.realtime
-            && elapsed.is_none_or(|elapsed| {
-                elapsed
-                    >= Duration::from_millis(
-                        u64::from(self.interval_seconds)
-                            * match self.precision {
-                                SamplingPrecision::Low => 2000,
-                                SamplingPrecision::Normal => 1000,
-                                SamplingPrecision::High => 500,
-                            },
-                    )
-            })
+        self.realtime && elapsed.is_none_or(|elapsed| elapsed >= self.sample_interval())
     }
 }
 

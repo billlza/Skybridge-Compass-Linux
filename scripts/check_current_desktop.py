@@ -118,6 +118,11 @@ def feature_values(scene, landmarks, viewport):
         button("usb-refresh", top=True, right=True)
         pitch("usb-metric", [("usb-metric-icon", i) for i in range(4)])
     elif page == "transfers":
+        for tab in ("transfer-tab", "history-tab"):
+            button(tab, size=True, top=True)
+        a, b = rect("transfer-tab"), rect("history-tab")
+        add("transfer-tabs.gap", b[0] - a[0] - a[2], 3)
+        add("transfer-tabs.rightInset", width - b[0] - b[2], 8)
         button("choose-file", top=True)
         button("choose-folder", top=True)
         x, _, w, _ = rect("choose-file")
@@ -142,8 +147,18 @@ def feature_values(scene, landmarks, viewport):
         add("preview-symbol.height", rect("remote-preview-icon")[3], 4)
         add("preview-symbol.centerX", center("remote-preview-icon")[0], 8)
     elif page == "monitoring":
-        button("monitor-sampling", top=True, right=True)
-        pitch("monitor-metrics", [("monitor-metric-icon", i) for i in range(4)])
+        button("monitor-sampling", size=True, top=True, right=True)
+        icon = "monitor-metric-icon"
+        require(len(landmarks.get(icon, ())) == 6, "Expected six visible monitor metrics")
+        add("monitor-metrics.firstX", center(icon)[0], 8)
+        add("monitor-metrics.firstY", center(icon)[1], 6)
+        for row in range(2):
+            pitch(f"monitor-metrics.row{row + 1}", [(icon, 3 * row + col) for col in range(3)])
+        for col in range(3):
+            x0, y0 = center(icon, col)
+            x1, y1 = center(icon, col + 3)
+            add(f"monitor-metrics.column{col + 1}.alignment", x1 - x0, 5)
+            add(f"monitor-metrics.column{col + 1}.pitch", y1 - y0, 7)
     else:
         for n in CATEGORIES:
             button("category-" + n, top=True)

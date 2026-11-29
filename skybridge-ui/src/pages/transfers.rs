@@ -328,6 +328,40 @@ impl TransfersPage {
             .halign(gtk::Align::Fill)
             .build();
         tabs.add_css_class("transfer-tabs");
+        tabs.set_hexpand(true);
+        tabs.set_overflow(gtk::Overflow::Hidden);
+        for (index, (key, icon, title)) in [
+            (
+                "transfer-tab",
+                "network-transmit-receive-symbolic",
+                utils::localized_text("传输", "Transfer", "転送"),
+            ),
+            (
+                "history-tab",
+                "document-open-recent-symbolic",
+                utils::localized_text("历史", "History", "履歴"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(button) = tabs
+                .observe_children()
+                .item(index as u32)
+                .and_downcast::<gtk::Button>()
+            {
+                let label = gtk::Box::new(gtk::Orientation::Vertical, 3);
+                label.set_valign(gtk::Align::Center);
+                let glyph = utils::image_from_icon_name(icon);
+                crate::theme::set_icon_size(&glyph, 16);
+                label.append(&glyph);
+                label.append(&gtk::Label::new(Some(title)));
+                button.set_child(Some(&label));
+                button.set_hexpand(true);
+                button.update_property(&[gtk::accessible::Property::Label(title)]);
+                crate::desktop::landmark(&button, key);
+            }
+        }
         let rail = gtk::Box::new(gtk::Orientation::Vertical, 12);
         rail.add_css_class("transfer-side-panel");
         let heading = |text: &str| {

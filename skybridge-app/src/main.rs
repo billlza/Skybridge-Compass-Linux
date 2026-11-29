@@ -6971,6 +6971,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         .height_request(600)
         .build();
     window.add_css_class("main-window");
+    skybridge_ui::utils::bind_content_contrast(&window);
 
     // Keep every shell metric and every stylesheet length proportional to the
     // current window size.

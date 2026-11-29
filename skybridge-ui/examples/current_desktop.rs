@@ -48,6 +48,46 @@ fn resize(window: &adw::ApplicationWindow, id: &str, width: i32, height: i32) ->
     Err(format!("window failed to reach {width} x {height}").into())
 }
 
+fn exercise_transfer_tabs(
+    window: &adw::ApplicationWindow,
+    ui: &DesktopWindow,
+    id: &str,
+) -> Result<()> {
+    let root = ui.transfers_page.widget.upcast_ref();
+    let files = find_landmark(root, "file-drop").ok_or("missing file selection")?;
+    for (name, expects_files) in [("history-tab", false), ("transfer-tab", true)] {
+        let button = find_landmark(root, name)
+            .and_downcast::<gtk::ToggleButton>()
+            .ok_or("missing native transfer toggle")?;
+        let bounds = button
+            .compute_bounds(window)
+            .ok_or("missing transfer bounds")?;
+        let (tx, ty) = window.surface_transform();
+        let x = (bounds.x() + tx as f32 + 10.).round() as i32;
+        let y = (bounds.y() + bounds.height() * 0.5 + ty as f32).round() as i32;
+        if !Command::new("xdotool")
+            .args([
+                "mousemove",
+                "--window",
+                id,
+                &x.to_string(),
+                &y.to_string(),
+                "click",
+                "1",
+            ])
+            .status()?
+            .success()
+        {
+            return Err("native tab click failed".into());
+        }
+        frames(Duration::from_millis(340));
+        if !button.is_active() || files.is_mapped() != expects_files {
+            return Err(format!("{name} did not switch its page from a padding click").into());
+        }
+    }
+    Ok(())
+}
+
 fn capture(
     window: &adw::ApplicationWindow,
     ui: &DesktopWindow,
@@ -122,6 +162,7 @@ fn main() -> Result<()> {
         .height_request(600)
         .build();
     window.add_css_class("main-window");
+    skybridge_ui::utils::bind_content_contrast(&window);
     skybridge_ui::theme::track_window(&window, skybridge_ui::utils::STYLE_CSS);
     let ui = DesktopWindow::new(&window, &skybridge_ui::AppSettings::default())?;
     ui.devices_page
@@ -187,6 +228,9 @@ fn main() -> Result<()> {
         };
         for scene in scenes {
             capture(&window, &ui, scene, &out)?;
+            if *scene == "transfers" {
+                exercise_transfer_tabs(&window, &ui, id)?;
+            }
         }
     }
     window.close();

@@ -1,16 +1,16 @@
 {
-  "build": "20261128150606",
+  "build": "20261129224824",
   "bundle": "com.skybridge.compass.pro",
-  "cdhash": "26533899b888838a34d7ceef28ba6d591fb4a5fc",
+  "cdhash": "b8c3b8f1b52ff43418a4c88d53b8438db7de62b9",
   "scenes": {
     "dashboard": {
       "glyph": {
         "centerY": 0.5,
         "height": 19.0,
-        "mask": "018003c80e6c0c3c381c700cf00ef00f300c338c33cc33cc33cc33cc3ffc3ff8",
+        "mask": "018007c80e7c1c3c381c700cf00ef00f300c338c33cc33cc33cc33cc3ffc3ff8",
         "width": 22.0
       },
-      "imageSha256": "4c8353d2733e08e0d98d066965a35d00c8da59ad5f5fdf33adc511669740d49d",
+      "imageSha256": "5c19be611f15b066d1e96d303250df2ca9eef42b5f75f207ec4052c7b044c86e",
       "landmarks": {
         "card-devices": [
           [
@@ -86,19 +86,19 @@
         "cloud": {
           "centerY": -19.0,
           "height": 17.0,
-          "mask": "01e001f003f81ffc1ffc3ffc3ffc7ffeffffffffffffffffffffffff7ffe3ffc",
+          "mask": "01e001f003f81ffc1ffc3ffc3ffc7ffefffeffffffffffffffffffff7ffe3ffc",
           "width": 24.5
         },
         "code": {
           "centerY": -19.0,
           "height": 18.0,
-          "mask": "7ffefffffffffffffefffcbff9bffdbffdbff81ffbfffb7fffffffffffff7ffe",
+          "mask": "7ffefffffffffffffefffc9ff99ffdbffdbff81ffbfffb7fffffffffffff7ffe",
           "width": 18.0
         },
         "nearby": {
           "centerY": -18.75,
           "height": 18.5,
-          "mask": "03c00e60018003c00400038003c000007ffeffff8003b215b3fd80018003fffe",
+          "mask": "03c00e60018003c00400018003c000007ffeffff8003b215b3fd80018003fffe",
           "width": 28.0
         },
         "qr": {
@@ -109,12 +109,12 @@
         }
       },
       "glyph": {
-        "centerY": 0.25,
-        "height": 17.5,
-        "mask": "1fc03fe07070e038e018c018c018c018e018603870783ffc1ffc001f00070007",
+        "centerY": 0.0,
+        "height": 18.0,
+        "mask": "0f803fe07cf06038e038c018c018c018c018603878783ffc1ffc001f00070007",
         "width": 17.5
       },
-      "imageSha256": "677252c5040bab1c24a4be71ac7170d590ac398f9055dcc89ce1ae33cd12fc14",
+      "imageSha256": "e9115cb96bd61fe1f78fb3cf5b701b6558f81d8f1e18acf0d0fbdd01669dac53",
       "landmarks": {
         "discovery-account": [
           [
@@ -183,43 +183,55 @@
       "glyph": {
         "centerY": 0.25,
         "height": 18.5,
-        "mask": "07c01ff0381c718c6906cc63c0e3d1dbd39bc103c0236836700e381c1ff807e0",
+        "mask": "07e01ff8383c718e6906cc67c0e3d3dbd39bc103c8336c36700e381c1ff807e0",
         "width": 18.5
       },
-      "imageSha256": "fa5f2bcf9254f1363155094309c1de52cdbda0c86f6b8b2bf3480c3646c49ec2",
+      "imageSha256": "5f8dd6994aa396ff0fd20b333406a9ae1b2edc1c29a13c39376a19c6b2089d78",
       "landmarks": {
         "monitor-metric-icon": [
           [
             378,
-            392.5,
+            319.5,
             15.5,
             15.5
           ],
           [
-            593,
-            393.5,
+            664.5,
+            320.5,
             16,
             13.5
           ],
           [
-            807.5,
-            392.5,
+            951.5,
+            321,
+            18,
+            13
+          ],
+          [
+            377.5,
+            458,
             15.5,
             15.5
           ],
           [
-            1023,
-            381.5,
+            664.5,
+            458,
+            15.5,
+            15.5
+          ],
+          [
+            951.5,
+            457,
             10.5,
             17
           ]
         ],
         "monitor-sampling": [
           [
-            1134,
-            188,
-            74,
-            16
+            1109,
+            184,
+            99,
+            24
           ]
         ],
         "nav-monitoring": [
@@ -249,10 +261,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 18.5,
-        "mask": "ffffffffc003c003c003c003c003c003c003c003c003ffffffff7ffe03e007e0",
-        "width": 21.5
+        "mask": "fffeffffffffffffffffffffffffffffffffffffffffffffffff7ffe07c007e0",
+        "width": 22.0
       },
-      "imageSha256": "812340679c2db0f6b58733b2aaade6c1dfcc7b76c92ba9d0b9205faa48113bb0",
+      "imageSha256": "044bd9809f3c520d9fe69cd3dc1515d12059074640871e55c45fcd8c94f5be9f",
       "landmarks": {
         "nav-remote": [
           [
@@ -305,15 +317,15 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "19bfd8f85f3df5211f4beee3e4c9ecab6f1de7a9455c66c4c12acbc3661c89ec",
+      "imageSha256": "1a7245a63594c181f9f5478b29bbf348a7e0f5254ba02f4feacfefdd4308a738",
       "landmarks": {
         "account-devices": [
           [
             619,
-            274.5,
+            278.5,
             100.5,
             25.5
           ]
@@ -441,10 +453,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13c803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "90cde35369149ed0686d1de0d6dbee75a05dbf7b2a415e55e8823ec6ad9b11af",
+      "imageSha256": "35d861384cbc73dd816bde5ccb43e2ae4a9d92013ca7e57d73210c1973db3cc3",
       "landmarks": {
         "category-advanced": [
           [
@@ -545,19 +557,19 @@
         "preference-toggle": [
           [
             619,
-            274.5,
+            278.5,
             98.5,
             16.5
           ],
           [
             619,
-            303,
+            307,
             98.5,
             16.5
           ],
           [
             619,
-            331.5,
+            335.5,
             98.5,
             16.5
           ]
@@ -589,15 +601,15 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13c803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "dcd46ae0d0c9f938d578455c87ee08272b32e78e9e40ed94e8e02eca169e5df0",
+      "imageSha256": "b95a9ecbc8de12367e0daf9f054f7267a537517a2b602e62ccab325b2bc16593",
       "landmarks": {
         "bluetooth-scan": [
           [
             619,
-            302.5,
+            306.5,
             76,
             24
           ]
@@ -725,15 +737,15 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "59c481a209116fc176e98b523edc6a6ca1b130cdc5770e264e93240df34387b8",
+      "imageSha256": "47c56b33d849f710dbd5015ec4d6bd6568f8e2dd31482f87d2f5238b3bb24c46",
       "landmarks": {
         "account-devices": [
           [
             619,
-            274.5,
+            278.5,
             100.5,
             25.5
           ]
@@ -861,10 +873,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "85f1f80f84c9605dbe13d93c627956d2fd9b31d327a55d38fc5a809cf9504fc4",
+      "imageSha256": "8319c339343b14d5205f10bcc7ad337f5815e5ab93d5523925ea25f70838da25",
       "landmarks": {
         "category-advanced": [
           [
@@ -965,19 +977,19 @@
         "preference-toggle": [
           [
             619,
-            307,
+            311,
             98.5,
             16.5
           ],
           [
             619,
-            335.5,
+            339.5,
             111.5,
             16.5
           ],
           [
             619,
-            364,
+            368,
             98.5,
             16.5
           ]
@@ -1009,10 +1021,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c318cf7cec663c663f7cf33cc300c6e6c3efc13c803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "d64fa9bcdd9c0571625b9acf870eabeabc5bfaa499b0a3c994b5cace3015e486",
+      "imageSha256": "762c96ba9a610116643e694385fbd78e0f57743b88e1f0d9c8a1d389a1a510cc",
       "landmarks": {
         "category-advanced": [
           [
@@ -1129,7 +1141,7 @@
         "wifi-refresh": [
           [
             1100,
-            274.5,
+            278.5,
             50,
             24
           ]
@@ -1145,10 +1157,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "f084c3bca1d3f6ce228c077c754d6120a2e240e92768c51d39a28ffa5cc15860",
+      "imageSha256": "c786e79f865f28018caa3e4e14583647661b0f7d6007e13c9f9fb17cf6dfe24c",
       "landmarks": {
         "category-advanced": [
           [
@@ -1249,7 +1261,7 @@
         "resolution-0": [
           [
             615.875,
-            376.989990234375,
+            380.989990234375,
             267.75,
             52.02001953125
           ]
@@ -1257,7 +1269,7 @@
         "resolution-1": [
           [
             888,
-            377.5,
+            381.5,
             262.5,
             51
           ]
@@ -1265,7 +1277,7 @@
         "resolution-2": [
           [
             618.5,
-            435.5,
+            439.5,
             262.5,
             51
           ]
@@ -1273,7 +1285,7 @@
         "resolution-3": [
           [
             888,
-            435.5,
+            439.5,
             262.5,
             51
           ]
@@ -1305,10 +1317,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "5e5eaecb194e6e34ebfc1f22e7cc6d807a623823c0f1317b8adede9af4ae6112",
+      "imageSha256": "56d335da7ca294f58e8855cf81335bb2d512fc79767be8cb8ad4bd6836abede1",
       "landmarks": {
         "category-advanced": [
           [
@@ -1409,31 +1421,31 @@
         "permission-icon": [
           [
             620,
-            387.5,
+            395.5,
             18.5,
             13
           ],
           [
             623,
-            437,
+            445,
             12,
             16
           ],
           [
             620.5,
-            488,
+            496,
             16,
             16
           ],
           [
             621,
-            539,
+            547,
             16,
             16
           ],
           [
             620.5,
-            589.5,
+            597.5,
             17,
             17
           ]
@@ -1441,7 +1453,7 @@
         "permission-refresh": [
           [
             1074,
-            274.5,
+            278.5,
             76,
             24
           ]
@@ -1473,10 +1485,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 19.5,
-        "mask": "03c003c03efc7e7c600c338cf7cec663c663f7ef33cc300c6e6c3efc13d803c0",
+        "mask": "03c003c03efc7e7e600c338cf7cfc663c663f7ef33cc700c7e6c3efc13f803c0",
         "width": 19.5
       },
-      "imageSha256": "5db93661c3c60bad0c363e843dcb1fdd9506f1c5469b363fd6dcdf5571d89b96",
+      "imageSha256": "22406604ae018513e7e13c28c82469fd91222c08dfe5cf7512129ba7866893d6",
       "landmarks": {
         "category-advanced": [
           [
@@ -1577,7 +1589,7 @@
         "receive-folder": [
           [
             1100,
-            274.5,
+            278.5,
             50,
             24
           ]
@@ -1607,17 +1619,17 @@
     },
     "transfers": {
       "glyph": {
-        "centerY": 0.25,
-        "height": 16.5,
-        "mask": "fc00fffec7ffc3ffdffbffffdffbc003c003c003c003c003c003c003ffff7ffe",
+        "centerY": 0.0,
+        "height": 17.0,
+        "mask": "7800fe00fffec7ffdffbffffdffbc003c003c003c003c003c003c003fffffffe",
         "width": 20.5
       },
-      "imageSha256": "d434537850787bc28d0d75f8ecd9de098e278717cc4fbee77e26521b86a8424e",
+      "imageSha256": "cdb0667f3b7409ebcb3f59df21a8fa606cada0797ec7b929fb358661aad3a1ec",
       "landmarks": {
         "choose-file": [
           [
             790.5,
-            466.5,
+            439.5,
             80,
             28
           ]
@@ -1625,7 +1637,7 @@
         "choose-folder": [
           [
             886.5,
-            466.5,
+            439.5,
             131.5,
             28
           ]
@@ -1633,7 +1645,7 @@
         "file-drop-icon": [
           [
             872,
-            315.5,
+            288.5,
             64,
             64
           ]
@@ -1654,6 +1666,14 @@
             16
           ]
         ],
+        "history-tab": [
+          [
+            904,
+            141.5,
+            344,
+            58
+          ]
+        ],
         "nav-transfers": [
           [
             20,
@@ -1669,6 +1689,14 @@
             280,
             756
           ]
+        ],
+        "transfer-tab": [
+          [
+            560,
+            141.5,
+            344,
+            58
+          ]
         ]
       },
       "page": "transfers",
@@ -1681,10 +1709,10 @@
       "glyph": {
         "centerY": 0.25,
         "height": 20.5,
-        "mask": "0ff00ff00000ffffffffffffffffffffffffffff1ff807e007e007e007e007e0",
+        "mask": "1ff81ff80000ffffffffffffffffffffffffffff7ffe07e007e007e007e007e0",
         "width": 6.0
       },
-      "imageSha256": "d3e7357e936c6b7fea3e3dff673606b2761d47a021f609701699f1f38e0ee023",
+      "imageSha256": "7b8b1a2e8003be9d90d7c87b281182b0b4a87d028c5247c0f60b5e09b3a6da5a",
       "landmarks": {
         "nav-usb": [
           [
@@ -1705,25 +1733,25 @@
         "usb-metric-icon": [
           [
             373,
-            261,
+            278,
             19.5,
             19.5
           ],
           [
             593,
-            261.5,
+            278.5,
             11,
             18
           ],
           [
             810,
-            263.5,
+            280.5,
             19.5,
             14
           ],
           [
             1028,
-            261,
+            278,
             5.5,
             19
           ]
@@ -1731,7 +1759,7 @@
         "usb-refresh": [
           [
             1159,
-            161,
+            169.5,
             73,
             24
           ]
