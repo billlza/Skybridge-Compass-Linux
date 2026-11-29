@@ -1289,6 +1289,9 @@ preferencesgroup {
 }
 
 .baseline-icon-button {
+    min-width: 12px;
+    min-height: 12px;
+    border: 0;
     padding: 8px;
     background-color: rgba(0, 0, 0, 0.16);
     border-radius: 999px;

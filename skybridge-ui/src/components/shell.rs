@@ -310,6 +310,7 @@ fn shell_header(
         // The deterministic Mac scene supplies a 120 FPS measurement and a notification icon.
         // Live measurements and notifications come from the dashboard controller.
         let fps = gtk::Label::new(Some("120 FPS"));
+        fps.set_valign(gtk::Align::Center);
         fps.add_css_class("baseline-status-chip");
         fps.add_css_class("baseline-status-chip-label");
         actions_box.append(&fps);
@@ -819,7 +820,7 @@ fn build_nav_item(
         ShellVariant::Capture => {
             let image = build_capture_icon(
                 capture_icon_kind(item.icon_name),
-                16,
+                18,
                 (1.0, 1.0, 1.0, if item.selected { 0.98 } else { 0.78 }),
             );
             image.add_css_class("baseline-nav-icon");
@@ -979,6 +980,7 @@ fn draw_capture_icon(
     color: (f64, f64, f64, f64),
 ) {
     let size = width.min(height);
+    cr.translate((width - size) / 2., (height - size) / 2.);
     let stroke = (size * 0.09).max(1.3);
     cr.set_source_rgba(color.0, color.1, color.2, color.3);
     cr.set_line_width(stroke);
@@ -1360,6 +1362,37 @@ pub fn capture_brand_badge(size: i32) -> gtk::DrawingArea {
 mod navigation_symbols_tests {
     use super::*;
     use gtk4::cairo::{Format, ImageSurface};
+
+    #[test]
+    fn navigation_symbols_remain_centered_in_rectangular_allocations() {
+        fn raster(width: i32, height: i32) -> Vec<Vec<u8>> {
+            let mut mask = ImageSurface::create(Format::A8, width, height).unwrap();
+            let cr = Context::new(&mask).unwrap();
+            draw_capture_icon(
+                &cr,
+                CaptureIconKind::Home,
+                f64::from(width),
+                f64::from(height),
+                (1., 1., 1., 1.),
+            );
+            drop(cr);
+            let stride = mask.stride() as usize;
+            let data = mask.data().unwrap();
+            data.chunks(stride)
+                .map(|row| row[..width as usize].to_vec())
+                .collect()
+        }
+        let square = raster(18, 18);
+        assert!(square.iter().flatten().any(|&pixel| pixel != 0));
+        for (width, height) in [(18, 36), (36, 18)] {
+            let mut expected = vec![vec![0; width]; height];
+            let left = (width - 18) / 2;
+            for (y, row) in square.iter().enumerate() {
+                expected[(height - 18) / 2 + y][left..left + 18].copy_from_slice(row);
+            }
+            assert_eq!(raster(width as i32, height as i32), expected);
+        }
+    }
 
     #[test]
     fn cable_and_dial_keep_their_shapes_across_navigation_sizes() {
