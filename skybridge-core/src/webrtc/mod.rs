@@ -49,7 +49,8 @@ pub use application_payload::{
 #[cfg(feature = "webrtc")]
 pub use file_merkle::{FileChunkMerkleTree, FileMerkleProof};
 pub use file_transfer_wire::{
-    CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, FileResponseExpectation,
+    CrossNetworkFileTransferMessage, CrossNetworkFileTransferOp, FileReceiptStatus,
+    FileResponseExpectation,
 };
 pub use remote_wire::{
     KeyboardEventTypeWire, KeyboardEventWire, MouseEventTypeWire, MouseEventWire,

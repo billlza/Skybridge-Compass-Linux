@@ -197,6 +197,15 @@ pub enum FileResponseExpectation {
     },
 }
 
+/// Outcome of a structurally valid response for the expected transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReceiptStatus {
+    /// The receiver acknowledged the expected operation and its contents.
+    Accepted,
+    /// The receiver explicitly refused or cancelled this transfer.
+    Rejected,
+}
+
 impl FileResponseExpectation {
     /// Validate all response fields before reporting progress or completion.
     /// Remote error text is not included in the returned diagnostic.
@@ -205,6 +214,18 @@ impl FileResponseExpectation {
         transfer_id: &str,
         message: &CrossNetworkFileTransferMessage,
     ) -> Result<(), &'static str> {
+        match self.classify(transfer_id, message)? {
+            FileReceiptStatus::Accepted => Ok(()),
+            FileReceiptStatus::Rejected => Err("peer rejected or cancelled the file transfer"),
+        }
+    }
+
+    /// Distinguish an authenticated refusal from a missing or malformed receipt.
+    pub fn classify(
+        &self,
+        transfer_id: &str,
+        message: &CrossNetworkFileTransferMessage,
+    ) -> Result<FileReceiptStatus, &'static str> {
         if message.version != 1 || message.transfer_id != transfer_id {
             return Err("file receipt belongs to a different transaction or wire version");
         }
@@ -235,7 +256,13 @@ impl FileResponseExpectation {
             message.op,
             CrossNetworkFileTransferOp::Error | CrossNetworkFileTransferOp::Cancel
         ) {
-            return Err("peer rejected or cancelled the file transfer");
+            if message.chunk_index.is_some()
+                || message.received_bytes.is_some()
+                || message.file_sha256.is_some()
+            {
+                return Err("file rejection contains fields outside its operation");
+            }
+            return Ok(FileReceiptStatus::Rejected);
         }
         if message.message.is_some() {
             return Err("successful file receipt contains an error field");
@@ -267,7 +294,7 @@ impl FileResponseExpectation {
             }
         };
         if valid {
-            Ok(())
+            Ok(FileReceiptStatus::Accepted)
         } else {
             Err("file receipt does not confirm the exact pending operation")
         }
@@ -277,6 +304,26 @@ impl FileResponseExpectation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bound_explicit_rejection_settles_a_missing_final_receipt() {
+        let expected = FileResponseExpectation::Complete {
+            size: 7,
+            sha256: [0; 32],
+        };
+        let mut error = CrossNetworkFileTransferMessage::new(
+            CrossNetworkFileTransferOp::Error,
+            "file-1".into(),
+        );
+        error.message = Some("declined".into());
+        assert_eq!(
+            expected.classify("file-1", &error),
+            Ok(FileReceiptStatus::Rejected)
+        );
+        assert!(expected.classify("file-2", &error).is_err());
+        error.file_sha256 = Some(vec![0; 32]);
+        assert!(expected.classify("file-1", &error).is_err());
+    }
 
     #[test]
     fn sender_requires_exact_receipts_before_advancing_or_completing() {

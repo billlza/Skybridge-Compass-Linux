@@ -6,13 +6,17 @@ use skybridge_core::{
     transfer::{FileTransferEngine, PreparedOutgoingFile},
     webrtc::{
         AppSecurePacketType, CrossNetworkFileTransferMessage as Message,
-        CrossNetworkFileTransferOp as Op, FileResponseExpectation, WebRtcCrossNetworkHandle,
+        CrossNetworkFileTransferOp as Op, FileReceiptStatus, FileResponseExpectation,
+        WebRtcCrossNetworkHandle,
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
@@ -22,10 +26,11 @@ const MAX_RETIRED: usize = 128;
 pub(super) struct Request {
     pub path: PathBuf,
     pub cancelled: watch::Receiver<bool>,
+    pub completion_attempted: Arc<AtomicBool>,
     pub completion: oneshot::Sender<Result<(), String>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Target {
     session: String,
     token: uuid::Uuid,
@@ -181,6 +186,7 @@ impl SessionFiles {
         let Request {
             path,
             mut cancelled,
+            completion_attempted,
             completion,
         } = request;
         let id = uuid::Uuid::new_v4().to_string();
@@ -242,6 +248,7 @@ impl SessionFiles {
                 &mut responses,
                 message,
                 FileResponseExpectation::Metadata,
+                None,
             )
             .await?;
             let data_started = Instant::now();
@@ -275,6 +282,7 @@ impl SessionFiles {
                         index,
                         received_bytes: received,
                     },
+                    None,
                 )
                 .await?;
                 engine
@@ -297,6 +305,7 @@ impl SessionFiles {
                     size,
                     sha256: digest,
                 },
+                Some(&completion_attempted),
             )
             .await?;
             validate_owner(&handle, &state).await?;
@@ -402,11 +411,15 @@ async fn exchange(
     responses: &mut mpsc::Receiver<Message>,
     message: Message,
     expected: FileResponseExpectation,
+    completion_attempted: Option<&AtomicBool>,
 ) -> Result<(), String> {
     validate_owner(handle, state).await?;
     let id = message.transfer_id.clone();
     let bytes = serde_json::to_vec(&message)
         .map_err(|error| format!("file message encoding failed: {error}"))?;
+    if let Some(flag) = completion_attempted {
+        flag.store(true, Ordering::Release);
+    }
     handle
         .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
         .await
@@ -416,7 +429,15 @@ async fn exchange(
         .map_err(|_| "peer file receipt timed out")?
         .ok_or("file response owner ended")?;
     validate_owner(handle, state).await?;
-    expected.validate(&id, &response).map_err(str::to_string)
+    match expected.classify(&id, &response).map_err(str::to_string)? {
+        FileReceiptStatus::Accepted => Ok(()),
+        FileReceiptStatus::Rejected => {
+            if let Some(flag) = completion_attempted {
+                flag.store(false, Ordering::Release);
+            }
+            Err("peer rejected or cancelled the file transfer".into())
+        }
+    }
 }
 
 use gtk4::{self as gtk, gio, glib, prelude::*};
@@ -435,6 +456,7 @@ struct SendControls {
     local_files: gtk::Box,
     draft: RefCell<Vec<PathBuf>>,
     pinned: RefCell<Option<Target>>,
+    unconfirmed: RefCell<HashSet<(Target, PathBuf)>>,
     send: gtk::Button,
     cancel: gtk::Button,
     status: gtk::Label,
@@ -453,29 +475,38 @@ async fn send_batch(
     target: &Target,
     files: &[PathBuf],
     cancelled: watch::Receiver<bool>,
-) -> Result<(), (usize, String)> {
+) -> Result<(), (usize, String, bool)> {
     for (verified, path) in files.iter().enumerate() {
         if *cancelled.borrow() {
-            return Err((verified, text("Cancelled").into()));
+            return Err((verified, text("Cancelled").into(), false));
         }
         let (completion, receipt) = oneshot::channel();
+        let completion_attempted = Arc::new(AtomicBool::new(false));
         registry
             .submit(
                 target,
                 Request {
                     path: path.clone(),
                     cancelled: cancelled.clone(),
+                    completion_attempted: completion_attempted.clone(),
                     completion,
                 },
             )
-            .map_err(|reason| (verified, reason))?;
+            .map_err(|reason| (verified, reason, false))?;
         let result = receipt.await.map_err(|_| {
             (
                 verified,
                 "File transfer owner ended without a completion receipt".to_owned(),
+                completion_attempted.load(Ordering::Acquire),
             )
         })?;
-        result.map_err(|reason| (verified, reason))?;
+        result.map_err(|reason| {
+            (
+                verified,
+                reason,
+                completion_attempted.load(Ordering::Acquire),
+            )
+        })?;
     }
     Ok(())
 }
@@ -578,6 +609,13 @@ impl SendControls {
         if self.busy.get() || self.stopped.get() {
             return;
         }
+        if let Some(target) = self.pinned.borrow().as_ref() {
+            self.unconfirmed.borrow_mut().retain(|(peer, file)| {
+                peer != target
+                    || !self.draft.borrow().contains(file)
+                    || path.is_some_and(|removed| removed != file)
+            });
+        }
         self.draft
             .borrow_mut()
             .retain(|item| path.is_some_and(|path| item != path));
@@ -593,6 +631,9 @@ impl SendControls {
         }
         let targets = self.registry.targets();
         if *self.targets.borrow() != targets {
+            self.unconfirmed
+                .borrow_mut()
+                .retain(|(peer, _)| targets.iter().any(|(live, _)| live == peer));
             let previous = self.selected();
             let selected = previous.and_then(|old| targets.iter().position(|(id, _)| *id == old));
             let placeholder = if targets.is_empty() {
@@ -754,11 +795,77 @@ impl SendControls {
             self.start(target, files, true);
         }
     }
+
+    async fn confirm_retries(
+        &self,
+        target: &Target,
+        files: &[PathBuf],
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let pending: Vec<_> = files
+            .iter()
+            .filter(|file| {
+                self.unconfirmed
+                    .borrow()
+                    .contains(&(target.clone(), (*file).clone()))
+            })
+            .collect();
+        for file in pending {
+            if *cancelled.borrow() || self.stopped.get() {
+                return Err(text("Cancelled").into());
+            }
+            let parent = self
+                .parent
+                .upgrade()
+                .ok_or_else(|| text("Cancelled").to_owned())?;
+            let dialog = gtk::AlertDialog::builder()
+                .message(tr(
+                    "请先在接收设备上检查文件",
+                    "Check the file on the receiving device first",
+                    "先に受信側でファイルを確認してください",
+                ))
+                .detail(
+                    file.file_name()
+                        .unwrap_or(file.as_os_str())
+                        .to_string_lossy(),
+                )
+                .modal(true)
+                .build();
+            dialog.set_buttons(&[
+                text("Cancel"),
+                tr("已检查，重新发送", "Checked, send again", "確認して再送"),
+            ]);
+            dialog.set_cancel_button(0);
+            dialog.set_default_button(0);
+            let selection = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(text("Cancelled").into()),
+                result = dialog.choose_future(Some(&parent)) => result.map_err(|e| e.to_string())?,
+            };
+            if selection != 1 {
+                return Err(text("Cancelled").into());
+            }
+            self.unconfirmed
+                .borrow_mut()
+                .remove(&(target.clone(), file.clone()));
+        }
+        // Each serialized batch can leave one uncertain file. Keep a bounded set even for CLI requests.
+        if self.unconfirmed.borrow().len() >= MAX_SELECTED_FILES {
+            return Err(tr(
+                "请先核对待确认的文件",
+                "Check the pending deliveries first",
+                "先に未確認の転送を確認してください",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn start(self: &Rc<Self>, target: Target, files: Vec<PathBuf>, from_draft: bool) {
         if self.stopped.get() || self.busy.replace(true) {
             return;
         }
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, mut cancelled) = watch::channel(false);
         *self.cancellation.borrow_mut() = Some(cancel);
         self.buttons();
         self.cancel.set_sensitive(true);
@@ -766,7 +873,10 @@ impl SendControls {
         self.observed_status.set_state(&"sending".to_variant());
         let owner = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = send_batch(&owner.registry, &target, &files, cancelled).await;
+            let result = match owner.confirm_retries(&target, &files, &mut cancelled).await {
+                Ok(()) => send_batch(&owner.registry, &target, &files, cancelled).await,
+                Err(reason) => Err((0, reason, false)),
+            };
             owner.cancellation.borrow_mut().take();
             owner.busy.set(false);
             owner.cancel.set_sensitive(false);
@@ -779,7 +889,23 @@ impl SendControls {
                     owner.observed_status.set_state(&"completed".to_variant());
                     files.len()
                 }
-                Err((verified, reason)) => {
+                Err((verified, reason, uncertain)) => {
+                    let reason = if uncertain {
+                        owner
+                            .unconfirmed
+                            .borrow_mut()
+                            .insert((target.clone(), files[verified].clone()));
+                        format!(
+                            "{reason} · {}",
+                            tr(
+                                "重发前请核对接收端文件",
+                                "Check the receiver before resending",
+                                "再送前に受信側を確認してください"
+                            )
+                        )
+                    } else {
+                        reason
+                    };
                     owner
                         .status
                         .set_text(&format!("{verified}/{} · {reason}", files.len()));
@@ -850,6 +976,7 @@ pub(super) fn install_ui(
         local_files,
         draft: RefCell::new(Vec::new()),
         pinned: RefCell::new(None),
+        unconfirmed: RefCell::default(),
         send,
         cancel,
         status,
@@ -968,7 +1095,6 @@ pub(super) fn install_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn metadata_deadline_covers_the_receivers_full_review_window() {
@@ -998,6 +1124,7 @@ mod tests {
         Request {
             path: PathBuf::from("selected-file.txt"),
             cancelled,
+            completion_attempted: Arc::default(),
             completion,
         }
     }
@@ -1048,8 +1175,9 @@ mod tests {
             send_batch(&registry, &selected, &files, cancelled),
             receiver
         );
-        let (verified, reason) = result.unwrap_err();
+        let (verified, reason, uncertain) = result.unwrap_err();
         assert_eq!(verified, 1);
+        assert!(!uncertain);
         assert!(reason.contains("no longer available"));
         assert!(matches!(
             new_rx.try_recv(),
@@ -1069,10 +1197,13 @@ mod tests {
         let files = [PathBuf::from("a"), PathBuf::from("b")];
         let (result, ()) =
             tokio::join!(send_batch(&registry, &selected, &files, cancelled), async {
-                drop(rx.recv().await.unwrap().completion);
+                let request = rx.recv().await.unwrap();
+                request.completion_attempted.store(true, Ordering::Release);
+                drop(request.completion);
             });
-        let (verified, reason) = result.unwrap_err();
+        let (verified, reason, uncertain) = result.unwrap_err();
         assert_eq!(verified, 0);
+        assert!(uncertain);
         assert!(reason.contains("without a completion receipt"));
         assert!(matches!(
             rx.try_recv(),
