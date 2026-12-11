@@ -43,5 +43,10 @@ case "$VERSION_ID" in
     *) exit 2 ;;
 esac
 echo "Starting Ubuntu $VERSION_ID private display and session bus"
-xvfb-run -a -e /dev/stderr -s '-screen 0 1280x800x24 -nolisten tcp' \
-    dbus-run-session -- bash scripts/native-runtime-check.sh "$phase"
+# xvfb-run opens the error path itself. A desktop user cannot reopen the
+# root-owned pipe that Docker supplied as stderr to the container entrypoint.
+status=0
+xvfb-run -a -e "$XDG_RUNTIME_DIR/xvfb.log" -s '-screen 0 1280x800x24 -nolisten tcp' \
+    dbus-run-session -- bash scripts/native-runtime-check.sh "$phase" || status=$?
+if [[ -s "$XDG_RUNTIME_DIR/xvfb.log" ]]; then cat "$XDG_RUNTIME_DIR/xvfb.log" >&2; fi
+exit "$status"
