@@ -4,6 +4,10 @@ use skybridge_core::transfer::{
     FileTransfer, IncomingTransferCompleted, IncomingTransferSource, TransferDirection,
     TransferState,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -181,7 +185,7 @@ pub(crate) struct Archive {
     worker: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
     seen: std::cell::RefCell<std::collections::VecDeque<Entry>>,
     active: std::cell::Cell<Option<bool>>,
-    generation: std::cell::Cell<u64>,
+    generation: Arc<AtomicU64>,
     // Polls can include transfers that ended before a clear or while retention was off.
     retain_outgoing_after: std::cell::Cell<Option<time::UtcDateTime>>,
     page: std::rc::Rc<skybridge_ui::TransfersPage>,
@@ -217,14 +221,29 @@ impl Archive {
             let (updates, incoming) = std::sync::mpsc::sync_channel::<(u64, Operation)>(64);
             let (reply, mut views) =
                 tokio::sync::mpsc::unbounded_channel::<(u64, Result<Vec<Entry>, String>)>();
+            let latest_clear = self.generation.clone();
             let handle = std::thread::Builder::new()
                 .name("transfer-history".into())
                 .spawn(move || {
+                    let mut applied_clear = 0;
                     while let Ok((generation, operation)) = incoming.recv() {
+                        let required = latest_clear.load(Ordering::Acquire);
                         let result = skybridge_ui::AppSettings::config_dir()
-                            .and_then(|root| apply(&root.join("history"), &operation))
+                            .and_then(|root| {
+                                let dir = root.join("history");
+                                if applied_clear != required {
+                                    apply(&dir, &Operation::Clear)?;
+                                    applied_clear = required;
+                                }
+                                if generation == required && !matches!(operation, Operation::Clear)
+                                {
+                                    apply(&dir, &operation)
+                                } else {
+                                    Ok(Vec::new())
+                                }
+                            })
                             .map_err(|error| error.to_string());
-                        if let Err(err) = reply.send((generation, result))
+                        if let Err(err) = reply.send((required, result))
                             && err.0.1.is_err()
                         {
                             tracing::error!("transfer history could not be saved during shutdown");
@@ -247,14 +266,34 @@ impl Archive {
                     let Some(owner) = weak.upgrade() else {
                         break;
                     };
-                    if generation != owner.generation.get() {
+                    if generation != owner.generation.load(Ordering::Acquire) {
                         continue;
                     }
                     match result {
                         Ok(rows) => {
-                            let lines = rows.iter().map(Entry::label).collect::<Vec<_>>();
+                            let lines = rows
+                                .iter()
+                                .filter(|entry| {
+                                    let source = match entry.route.as_str() {
+                                        "webrtc-in" => IncomingTransferSource::WebRtcDataChannel,
+                                        "tcp-in" => IncomingTransferSource::MacLanJson,
+                                        "p2p-in" => IncomingTransferSource::QuantumWire,
+                                        _ => return true,
+                                    };
+                                    !owner.page.shows_receipt(
+                                        source,
+                                        &entry.id,
+                                        entry.peer.as_deref(),
+                                    )
+                                })
+                                .map(Entry::label)
+                                .collect::<Vec<_>>();
+                            owner.page.set_recent_files(
+                                rows.iter()
+                                    .map(|entry| (entry.name.as_str(), entry.completed)),
+                            );
                             owner.page.saved_history.set_text(&lines.join("\n"));
-                            owner.page.saved_history.set_visible(!rows.is_empty());
+                            owner.page.saved_history.set_visible(!lines.is_empty());
                             owner
                                 .page
                                 .clear_history
@@ -277,7 +316,7 @@ impl Archive {
     }
     fn clear(&self) {
         use gtk4::prelude::*;
-        self.generation.set(self.generation.get() + 1);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.retain_outgoing_after
             .set(Some(time::UtcDateTime::now()));
         self.seen.borrow_mut().clear();
@@ -314,7 +353,7 @@ impl Archive {
     }
     fn enqueue(&self, operation: Operation) -> bool {
         if let Some(sender) = self.sender.borrow().as_ref() {
-            match sender.try_send((self.generation.get(), operation)) {
+            match sender.try_send((self.generation.load(Ordering::Acquire), operation)) {
                 Ok(()) => return true,
                 Err(reason) => self.show_error(&reason.to_string()),
             }

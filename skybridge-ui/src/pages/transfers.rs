@@ -5,7 +5,9 @@ use gtk4::prelude::*;
 use gtk4::{self as gtk};
 
 use crate::components::{TransferRow, build_shell_header};
-use skybridge_core::transfer::{FileTransfer, IncomingTransferCompleted, TransferState};
+use skybridge_core::transfer::{
+    FileTransfer, IncomingTransferCompleted, IncomingTransferSource, TransferState,
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
@@ -545,6 +547,41 @@ impl TransfersPage {
         !self.receipts.borrow().is_empty()
     }
 
+    pub fn shows_receipt(
+        &self,
+        source: IncomingTransferSource,
+        id: &str,
+        peer: Option<&str>,
+    ) -> bool {
+        self.receipts.borrow().iter().any(|r| {
+            r.source == source && r.transfer_id == id && r.sender_device_id.as_deref() == peer
+        })
+    }
+
+    pub fn set_recent_files<'a>(&self, rows: impl IntoIterator<Item = (&'a str, bool)>) {
+        while let Some(child) = self.recent_files.first_child() {
+            self.recent_files.remove(&child);
+        }
+        for (name, success) in rows.into_iter().take(3) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::from_icon_name(if success {
+                "emblem-ok-symbolic"
+            } else {
+                "dialog-error-symbolic"
+            });
+            icon.add_css_class(if success { "success" } else { "error" });
+            row.append(&icon);
+            let name = gtk::Label::builder()
+                .label(name)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .max_width_chars(22)
+                .xalign(0.)
+                .build();
+            row.append(&name);
+            self.recent_files.append(&row);
+        }
+    }
+
     pub fn clear_session_history(&self) {
         self.receipts.borrow_mut().clear();
         for container in [&self.receipt_list, &self.recent_files] {
@@ -574,27 +611,11 @@ impl TransfersPage {
         receipts.push_front(completion.clone());
         receipts.truncate(64);
         self.clear_history.set_sensitive(true);
-        while let Some(child) = self.recent_files.first_child() {
-            self.recent_files.remove(&child);
-        }
-        for receipt in receipts.iter().take(3) {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let icon = gtk::Image::from_icon_name(if receipt.success {
-                "emblem-ok-symbolic"
-            } else {
-                "dialog-error-symbolic"
-            });
-            icon.add_css_class(if receipt.success { "success" } else { "error" });
-            row.append(&icon);
-            let name = gtk::Label::builder()
-                .label(&receipt.file_name)
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .max_width_chars(22)
-                .xalign(0.)
-                .build();
-            row.append(&name);
-            self.recent_files.append(&row);
-        }
+        self.set_recent_files(
+            receipts
+                .iter()
+                .map(|receipt| (receipt.file_name.as_str(), receipt.success)),
+        );
         while let Some(child) = self.receipt_list.first_child() {
             self.receipt_list.remove(&child);
         }
@@ -645,21 +666,26 @@ impl TransfersPage {
             }
             row.append(&detail);
             if receipt.success
-                && let Some(folder) = receipt.save_path.as_ref().and_then(|path| path.parent())
+                && let Some(path) = receipt.save_path.as_ref()
             {
                 let open = gtk::Button::with_label(utils::text("Open containing folder"));
                 open.set_halign(gtk::Align::Start);
-                let uri = gtk::gio::File::for_path(folder).uri();
-                open.connect_clicked(move |_| {
-                    if let Err(error) = gtk::gio::AppInfo::launch_default_for_uri(
-                        &uri,
-                        None::<&gtk::gio::AppLaunchContext>,
-                    ) {
-                        detail.set_text(&format!(
-                            "{}: {error}",
-                            utils::text("Could not open folder")
-                        ));
-                    }
+                let launcher = gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(path)));
+                open.connect_clicked(move |button| {
+                    let launcher = launcher.clone();
+                    let detail = detail.clone();
+                    let parent = button.root().and_downcast::<gtk::Window>();
+                    gtk::glib::MainContext::default().spawn_local(async move {
+                        if let Err(error) = launcher
+                            .open_containing_folder_future(parent.as_ref())
+                            .await
+                        {
+                            detail.set_text(&format!(
+                                "{} · {error}",
+                                utils::text("Could not open folder")
+                            ));
+                        }
+                    });
                 });
                 row.append(&open);
             }
