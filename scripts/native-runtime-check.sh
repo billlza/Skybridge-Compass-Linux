@@ -55,11 +55,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# This password protects only the newly created disposable test keyring.
+# Follow a desktop login's two phases in a disposable session. Supply the
+# temporary login password before starting the Secret Service component.
+export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
+mkdir -m 700 -p "$GNOME_KEYRING_CONTROL"
 printf '%s' 'skybridge-disposable-validation' | \
-    gnome-keyring-daemon --foreground --unlock --components=secrets > "$XDG_RUNTIME_DIR/keyring.log" 2>&1 &
+    gnome-keyring-daemon --foreground --login --control-directory="$GNOME_KEYRING_CONTROL" \
+    > "$XDG_RUNTIME_DIR/keyring.log" 2>&1 &
 keyring_pid=$!
-gdbus wait --session --timeout 15 org.freedesktop.secrets
+for ((attempt = 0; attempt < 100; attempt++)); do
+    if [[ -S "$GNOME_KEYRING_CONTROL/control" ]]; then break; fi
+    if ! kill -0 "$keyring_pid" 2>/dev/null; then break; fi
+    sleep 0.05
+done
+if [[ ! -S "$GNOME_KEYRING_CONTROL/control" ]]; then
+    echo "Desktop keyring control socket was not created" >&2
+    tail -n 10 "$XDG_RUNTIME_DIR/keyring.log" >&2
+    exit 1
+fi
+timeout 15 gnome-keyring-daemon --start --components=secrets --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
+if ! gdbus wait --session --timeout 15 org.freedesktop.secrets; then
+    echo "Secret Service did not acquire its session bus name" >&2
+    tail -n 10 "$XDG_RUNTIME_DIR/keyring.log" >&2
+    exit 1
+fi
+# A registered bus name does not guarantee an unlocked collection. Check a
+# disposable entry independently of the application's own credential store.
+printf '%s' 'skybridge-disposable-session-check' | timeout 10 secret-tool store \
+    --label='skybridge-compat' service skybridge-compat username temporary
+test "$(timeout 10 secret-tool lookup service skybridge-compat username temporary)" = skybridge-disposable-session-check
+timeout 10 secret-tool clear service skybridge-compat username temporary
+echo 'Disposable Secret Service write and read verified'
 if [[ $1 == --session ]]; then
     export SKYBRIDGE_CREDENTIAL_PROBE_SERVICE="skybridge-validation-$$"
     printf '%s' 'existing-test-secret' | secret-tool store --label='SkyBridge validation' \

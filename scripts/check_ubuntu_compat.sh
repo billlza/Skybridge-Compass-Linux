@@ -4,14 +4,20 @@ set -euo pipefail
 source /etc/os-release
 test "$ID" = ubuntu
 test "$VERSION_ID" = "$1"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends dbus-x11 xauth xvfb xdotool \
-  gnome-keyring libglib2.0-bin python3 fonts-dejavu-core adwaita-icon-theme \
-  ca-certificates gsettings-desktop-schemas > /tmp/desktop-packages.log
-cd /work
-tar -xzf /tmp/compat.tar.gz
-product="/work/skybridge-linux-$(uname -m)"
+if (( EUID == 0 )); then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends dbus-x11 xauth xvfb xdotool x11-xkb-utils xkb-data \
+      gnome-keyring libsecret-tools libglib2.0-bin python3 fonts-dejavu-core adwaita-icon-theme \
+      ca-certificates gsettings-desktop-schemas > /tmp/desktop-packages.log
+    # Give this disposable container a normal desktop login, home and bus identity.
+    dbus-uuidgen --ensure
+    useradd --create-home --shell /bin/bash desktop
+    exec runuser -u desktop -- bash "$0" "$@"
+fi
+echo "Verifying Ubuntu $VERSION_ID desktop as $(id -un)"
+tar -C "$HOME" -xzf /tmp/compat.tar.gz
+product="$HOME/skybridge-linux-$(uname -m)"
 (cd "$product" && sha256sum -c --quiet SHA256SUMS)
 export SKYBRIDGE_ISOLATED_DISPLAY=1 XDG_SESSION_TYPE=x11 GSK_RENDERER=cairo
 export SKYBRIDGE_RUNTIME_APP="$product/launch.sh"
@@ -36,5 +42,6 @@ case "$VERSION_ID" in
         phase=--policy-session ;;
     *) exit 2 ;;
 esac
-xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+echo "Starting Ubuntu $VERSION_ID private display and session bus"
+xvfb-run -a -e /dev/stderr -s '-screen 0 1280x800x24 -nolisten tcp' \
     dbus-run-session -- bash scripts/native-runtime-check.sh "$phase"
