@@ -40,7 +40,20 @@ SkyBridge Compass Ubuntu/
 └── skybridge-app/       # Main application
 ```
 
-## Requirements
+## Download and run
+
+Choose the archive for your architecture. Extract it, verify `sha256sum --check SHA256SUMS` inside the extracted directory and start `./launch.sh`. The compact archive uses the system GTK runtime. The Ubuntu compatibility archive includes a private loader and desktop libraries. It leaves the system libraries and the host version unchanged.
+
+| Ubuntu host | Archive | Ordinary handshake | Optional Q-Periapt |
+| --- | --- | --- | --- |
+| 20.04–21 | `SkyBridge-Ubuntu-compat-*.tar.gz` | X25519 and Ed25519 when permitted | Unavailable |
+| 22.04–23 | `SkyBridge-Ubuntu-compat-*.tar.gz` | ML-KEM-768 and ML-DSA-65 | Requires runtime admission |
+| 24.04–25 | `SkyBridge-Linux-*.tar.gz` | ML-KEM-768 and ML-DSA-65 | Requires runtime admission |
+| 26+ | `SkyBridge-Linux-*.tar.gz` | X-Wing or ML-KEM under the selected policy | Requires runtime admission |
+
+The desktop needs a working display and desktop services. Camera, audio, capture and network access depend on the host. A strict PQC or Q-only connection fails when no permitted suite is available. A failed policy or identity check never triggers a weaker retry. The compatibility jobs check clean 20.04 and 22.04 userspaces on a newer kernel. Other point releases and physical desktops require independent verification.
+
+## Source build requirements
 
 - Ubuntu 24.04+ or a Linux distribution providing GTK 4.14 and libadwaita 1.5
 - Rust 1.99.1 (pinned by `rust-toolchain.toml`)

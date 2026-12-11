@@ -138,3 +138,29 @@ jobs:
           path: ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
           if-no-files-found: error
           compression-level: 0
+      - name: Package a private desktop runtime for earlier Ubuntu versions
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          output="$RUNNER_TEMP/linux-product"
+          python3 scripts/package_ubuntu_compat.py "$output/skybridge-linux-$(uname -m)" "$output/SkyBridge-Ubuntu-compat-$(uname -m).tar.gz"
+          cargo test --locked --lib -p skybridge-core --all-features --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "skybridge_core" and .profile.test and .executable != null) | .executable' > "$RUNNER_TEMP/test-path"
+          test "$(wc -l < "$RUNNER_TEMP/test-path")" -eq 1
+          test -x "$(cat "$RUNNER_TEMP/test-path")"
+      - name: Verify classic 20.04 and optional Q on 22.04 in clean Ubuntu userspaces
+        run: |
+          archive="$RUNNER_TEMP/linux-product/SkyBridge-Ubuntu-compat-$(uname -m).tar.gz"
+          for release in 20.04 22.04; do
+            docker run --rm --workdir /work \
+              --mount "type=bind,source=$archive,target=/tmp/compat.tar.gz,readonly" \
+              --mount "type=bind,source=$(cat "$RUNNER_TEMP/test-path"),target=/tmp/handshake-tests,readonly" \
+              --mount "type=bind,source=$GITHUB_WORKSPACE/scripts,target=/work/scripts,readonly" \
+              "ubuntu:$release" bash scripts/check_ubuntu_compat.sh "$release"
+          done
+      - name: Upload the tested compatibility archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SkyBridge-Ubuntu-compat-${{ runner.arch }}
+          path: ${{ runner.temp }}/linux-product/SkyBridge-Ubuntu-compat-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0

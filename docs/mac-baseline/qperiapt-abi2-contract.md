@@ -41,8 +41,10 @@ within the package policy maximum of 2.35. Their exact `DT_NEEDED` sets are
 `libc.so.6`, `libgcc_s.so.1`, and the respective loader: `ld-linux-x86-64.so.2`
 or `ld-linux-aarch64.so.1`. The manifests record immediate binding, GNU RELRO,
 a non-executable stack, and no RPATH/RUNPATH, text relocations, or debug sections.
-The product keeps its Ubuntu 24.04 baseline (glibc 2.39); portable package
-verification does not replace the target-host admission and KEM probe below.
+The build environment remains Ubuntu 24.04. The desktop compatibility package
+includes a process-local loader. Q admission starts at Ubuntu 22.04 and still
+requires the target-host admission and KEM probe below. Ubuntu 20.04 can start
+without loading Q and use X25519 when policy permits.
 
 Install the verified 0.2.0 distribution into a new staging or product
 prefix:
@@ -195,10 +197,9 @@ highest generation for rollback protection. These controls do not prove a
 native Ubuntu process loaded the `.so`, completed a physical cross-device
 handshake, or transferred application data.
 
-The Apple peer-admission policy inspected on the reference date accepts macOS
-26+, iOS 26+, and Android 16 / API 36+, but does not yet admit Ubuntu. Ubuntu
-therefore cannot truthfully claim two-way Q-Periapt interoperability until the
-shared Apple policy is extended to exact Ubuntu 24.04+ metadata and both sides
-pass captured physical-device tests. The Ubuntu implementation already emits
-`Ubuntu <VERSION_ID>` and rejects ambiguous platform strings, so that change
-can be coordinated without changing suite `0x0012` or introducing a fork.
+The desktop development contract now admits Ubuntu 22.04+ and Windows
+10.0.22621+ (Windows 11 22H2) as Q candidates. The app and handshake vectors
+in `skybridge-core/tests/fixtures/qperiapt-peer-platform-contract.json` cover
+both floors. Earlier clients can still enforce older admission rules. Matching
+metadata alone cannot establish two-way interoperability. Physical-device
+tests must also confirm the signed policy, negotiated suite and application data.

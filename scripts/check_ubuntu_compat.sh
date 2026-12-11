@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run in a clean, disposable userspace with no build-system libraries mounted.
+set -euo pipefail
+source /etc/os-release
+test "$ID" = ubuntu
+test "$VERSION_ID" = "$1"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends dbus-x11 xauth xvfb xdotool \
+  gnome-keyring libglib2.0-bin python3 fonts-dejavu-core adwaita-icon-theme \
+  ca-certificates gsettings-desktop-schemas > /tmp/desktop-packages.log
+cd /work
+tar -xzf /tmp/compat.tar.gz
+product="/work/skybridge-linux-$(uname -m)"
+(cd "$product" && sha256sum -c --quiet SHA256SUMS)
+export SKYBRIDGE_ISOLATED_DISPLAY=1 XDG_SESSION_TYPE=x11 GSK_RENDERER=cairo
+export SKYBRIDGE_RUNTIME_APP="$product/launch.sh"
+export SKYBRIDGE_QPERIAPT_LIBRARY="$product/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"
+export XDG_RUNTIME_DIR=/tmp/xdg-runtime XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config XDG_CACHE_HOME=/tmp/cache
+(umask 077; mkdir "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME")
+run_test() {
+    local name="p2p::driver::tests::$1"
+    "$product/runtime/loader" --inhibit-cache --library-path "$product/runtime" /tmp/handshake-tests \
+        --exact "$name" | tee /tmp/test-result
+    grep -Fq "test $name ... ok" /tmp/test-result
+}
+run_test test_handshake_classic
+case "$VERSION_ID" in
+    20.04)
+        # The ordinary client must also launch when the optional ABI is absent.
+        mv "$SKYBRIDGE_QPERIAPT_LIBRARY" /tmp/unused-abi2.so
+        phase=--cold-session ;;
+    22.04)
+        run_test test_handshake_v2_fs_pqc
+        SB_ENABLE_QPERIAPT=1 SKYBRIDGE_TEST_RETAINED_ABI2=1 run_test responder_capabilities_follow_the_frozen_session_after_identity_restore
+        phase=--policy-session ;;
+    *) exit 2 ;;
+esac
+xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+    dbus-run-session -- bash scripts/native-runtime-check.sh "$phase"
