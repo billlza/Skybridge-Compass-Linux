@@ -541,6 +541,7 @@ impl FileTransferEngine {
             .ok_or_else(|| format!("Transfer not found: {}", id))?;
 
         transfer.state = TransferState::Cancelled;
+        transfer.completed_at = Some(UtcDateTime::now());
         drop(transfers);
 
         // Remove manifest

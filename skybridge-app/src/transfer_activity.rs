@@ -68,18 +68,15 @@ impl Controller {
             owner.task.borrow_mut().take();
             match result {
                 Ok((transfers, total)) => {
-                    owner.history.enable(
-                        owner
-                            .settings
-                            .require_current()
-                            .is_ok_and(|s| s.transfer.keep_history),
-                    );
-                    owner.history.add(
-                        transfers
-                            .iter()
-                            .rev()
-                            .filter_map(super::transfer_history::Entry::outgoing),
-                    );
+                    match owner.settings.require_current() {
+                        Ok(settings) => {
+                            owner.history.enable(settings.transfer.keep_history);
+                            owner.history.add_outgoing(&transfers);
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "cannot apply the transfer history preference")
+                        }
+                    }
                     owner.page.update_transfers(&transfers, total);
                     if let Some(dashboard) = owner.dashboard.upgrade() {
                         dashboard.update_transfer_count(total);

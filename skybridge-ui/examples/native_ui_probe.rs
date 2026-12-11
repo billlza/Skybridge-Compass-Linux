@@ -765,6 +765,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transfer_labels = labels(transfer_page.widget.upcast_ref()).join(" ");
     assert!(transfer_labels.contains("received.txt") && transfer_labels.contains("hash mismatch"));
     assert!(!transfer_labels.contains("Quantum transfer in progress"));
+    assert!(transfer_page.clear_history.is_sensitive() && transfer_page.has_receipts());
+    transfer_page.clear_session_history();
+    assert!(!transfer_page.clear_history.is_sensitive() && !transfer_page.has_receipts());
+    assert!(
+        !labels(transfer_page.widget.upcast_ref())
+            .join(" ")
+            .contains("received.txt")
+    );
     println!(
         "NATIVE_UI_VERIFIED: GTK discovery filtering, settings rollback, account presence and expiry, live USB model, transfer failure receipt, remote session identity and terminal preview cleanup"
     );

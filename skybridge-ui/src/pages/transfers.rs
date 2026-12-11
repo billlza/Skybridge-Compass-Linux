@@ -30,6 +30,7 @@ pub struct TransfersPage {
     top_status_label: gtk::Label,
     receipt_list: gtk::Box,
     pub saved_history: gtk::Label,
+    pub clear_history: gtk::Button,
     receipts: RefCell<VecDeque<IncomingTransferCompleted>>,
     rows: RefCell<Vec<(String, TransferRow)>>,
 }
@@ -58,6 +59,7 @@ fn shortcut(icon_name: &str, title: &str) -> gtk::Button {
 pub struct FileSelectionControls {
     pub local_files: gtk::Box,
     pub files_label: gtk::Label,
+    pub selection_rows: gtk::Box,
     pub choose: gtk::Button,
     pub folder: gtk::Button,
     pub picker: gtk::DropDown,
@@ -142,6 +144,9 @@ impl TransfersPage {
         content.append(&choices);
         local_files.append(&content);
         self.outgoing_controls.append(&local_files);
+        let selection_rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        selection_rows.set_visible(false);
+        self.outgoing_controls.append(&selection_rows);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let picker = gtk::DropDown::from_strings(&[utils::localized_text(
             "等待已配对的设备",
@@ -167,6 +172,7 @@ impl TransfersPage {
         FileSelectionControls {
             local_files,
             files_label,
+            selection_rows,
             choose,
             folder,
             picker,
@@ -284,13 +290,27 @@ impl TransfersPage {
             .spacing(12)
             .css_classes(["panel", "ultra-thin-material"])
             .build();
-        receipt_panel.append(
-            &gtk::Label::builder()
-                .label(utils::text("Recently received files"))
-                .xalign(0.0)
-                .css_classes(["panel-title"])
-                .build(),
-        );
+        let history_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let history_title = gtk::Label::builder()
+            .label(utils::localized_text(
+                "传输历史",
+                "Transfer history",
+                "転送履歴",
+            ))
+            .xalign(0.)
+            .hexpand(true)
+            .css_classes(["panel-title"])
+            .build();
+        let clear_history = gtk::Button::with_label(utils::localized_text(
+            "清除历史",
+            "Clear history",
+            "履歴を消去",
+        ));
+        clear_history.set_sensitive(false);
+        crate::desktop::landmark(&clear_history, "clear-transfer-history");
+        history_header.append(&history_title);
+        history_header.append(&clear_history);
+        receipt_panel.append(&history_header);
         let receipt_list = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(10)
@@ -464,6 +484,7 @@ impl TransfersPage {
             top_status_label,
             receipt_list,
             saved_history,
+            clear_history,
             receipts: RefCell::new(VecDeque::new()),
             rows: RefCell::new(Vec::new()),
         }
@@ -520,6 +541,27 @@ impl TransfersPage {
             .set_text(utils::text("Transfer status unavailable"));
     }
 
+    pub fn has_receipts(&self) -> bool {
+        !self.receipts.borrow().is_empty()
+    }
+
+    pub fn clear_session_history(&self) {
+        self.receipts.borrow_mut().clear();
+        for container in [&self.receipt_list, &self.recent_files] {
+            while let Some(child) = container.first_child() {
+                container.remove(&child);
+            }
+        }
+        self.receipt_list.append(
+            &gtk::Label::builder()
+                .label(utils::text("No received files in this session"))
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        self.clear_history.set_sensitive(false);
+    }
+
     /// Real terminal events are independent of desktop notification preferences.
     /// Keep only this process's most recent 64 receipts; no synthetic progress or persisted history.
     pub fn record_completion(&self, completion: &IncomingTransferCompleted) {
@@ -531,6 +573,7 @@ impl TransfersPage {
         });
         receipts.push_front(completion.clone());
         receipts.truncate(64);
+        self.clear_history.set_sensitive(true);
         while let Some(child) = self.recent_files.first_child() {
             self.recent_files.remove(&child);
         }

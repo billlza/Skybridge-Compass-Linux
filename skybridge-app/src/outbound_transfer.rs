@@ -431,6 +431,7 @@ struct SendControls {
     parent: glib::WeakRef<gtk::Window>,
     picker: gtk::DropDown,
     files_label: gtk::Label,
+    selection_rows: gtk::Box,
     local_files: gtk::Box,
     draft: RefCell<Vec<PathBuf>>,
     pinned: RefCell<Option<Target>>,
@@ -479,6 +480,21 @@ async fn send_batch(
     Ok(())
 }
 const MAX_SELECTED_FILES: usize = 256;
+// Validate the whole addition before modifying an existing or interrupted batch.
+fn append_selection(draft: &mut Vec<PathBuf>, files: Vec<PathBuf>) -> Result<(), ()> {
+    let mut added = Vec::new();
+    for path in files {
+        if !draft.contains(&path) && !added.contains(&path) {
+            added.push(path);
+        }
+    }
+    if draft.len() + added.len() > MAX_SELECTED_FILES {
+        return Err(());
+    }
+    draft.extend(added);
+    Ok(())
+}
+
 impl SendControls {
     fn selected(&self) -> Option<Target> {
         let index = usize::try_from(self.picker.selected())
@@ -489,6 +505,7 @@ impl SendControls {
     fn buttons(&self) {
         let idle = !self.busy.get() && !self.stopped.get();
         self.local_files.set_sensitive(idle);
+        self.selection_rows.set_sensitive(idle);
         self.picker
             .set_sensitive(idle && !self.targets.borrow().is_empty());
         let can_send = self
@@ -497,7 +514,7 @@ impl SendControls {
         self.send
             .set_sensitive(idle && can_send && !self.draft.borrow().is_empty());
     }
-    fn show_draft(&self) {
+    fn show_draft(self: &Rc<Self>) {
         let files = self.draft.borrow();
         let label = match files.as_slice() {
             [] => tr(
@@ -518,7 +535,57 @@ impl SendControls {
             ),
         };
         self.files_label.set_text(&label);
+        while let Some(child) = self.selection_rows.first_child() {
+            self.selection_rows.remove(&child);
+        }
+        self.selection_rows.set_visible(!files.is_empty());
+        if !files.is_empty() {
+            let clear =
+                gtk::Button::with_label(tr("清空待发送文件", "Clear selection", "選択を解除"));
+            clear.set_halign(gtk::Align::End);
+            let weak = Rc::downgrade(self);
+            clear.connect_clicked(move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.remove_from_draft(None);
+                }
+            });
+            self.selection_rows.append(&clear);
+        }
+        for path in files.iter() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let label = gtk::Label::builder()
+                .label(path.file_name().unwrap_or_default().to_string_lossy())
+                .tooltip_text(path.to_string_lossy())
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .hexpand(true)
+                .xalign(0.)
+                .build();
+            let remove = gtk::Button::with_label(tr("移除", "Remove", "削除"));
+            let weak = Rc::downgrade(self);
+            let path = path.clone();
+            remove.connect_clicked(move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.remove_from_draft(Some(&path));
+                }
+            });
+            row.append(&label);
+            row.append(&remove);
+            self.selection_rows.append(&row);
+        }
         self.buttons();
+    }
+    fn remove_from_draft(self: &Rc<Self>, path: Option<&PathBuf>) {
+        if self.busy.get() || self.stopped.get() {
+            return;
+        }
+        self.draft
+            .borrow_mut()
+            .retain(|item| path.is_some_and(|path| item != path));
+        if self.draft.borrow().is_empty() {
+            self.pinned.borrow_mut().take();
+            self.picker.set_selected(0);
+        }
+        self.show_draft();
     }
     fn refresh(&self) {
         if self.stopped.get() || self.busy.get() {
@@ -632,8 +699,14 @@ impl SendControls {
             files.push(path);
         }
         if !self.stopped.get() {
-            *self.draft.borrow_mut() = files;
-            self.pinned.borrow_mut().take();
+            append_selection(&mut self.draft.borrow_mut(), files).map_err(|()| {
+                tr(
+                    "每批最多选择 256 个文件",
+                    "Select up to 256 files per batch",
+                    "一度に選択できるのは256ファイルまでです",
+                )
+                .to_owned()
+            })?;
             self.status.set_text(tr(
                 "选择已配对的接收设备，然后发送。",
                 "Choose a paired recipient, then send.",
@@ -747,6 +820,7 @@ pub(super) fn install_ui(
     let skybridge_ui::FileSelectionControls {
         local_files,
         files_label,
+        selection_rows,
         choose,
         folder,
         picker,
@@ -772,6 +846,7 @@ pub(super) fn install_ui(
         parent: parent.clone().upcast::<gtk::Window>().downgrade(),
         picker,
         files_label,
+        selection_rows,
         local_files,
         draft: RefCell::new(Vec::new()),
         pinned: RefCell::new(None),
@@ -1003,6 +1078,30 @@ mod tests {
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn subsequent_file_selections_append_in_order_and_overflow_preserves_the_batch() {
+        let mut draft = vec![PathBuf::from("first")];
+        append_selection(
+            &mut draft,
+            ["second", "first", "third", "second"]
+                .map(PathBuf::from)
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(draft, ["first", "second", "third"].map(PathBuf::from));
+        let previous = draft.clone();
+        assert!(
+            append_selection(
+                &mut draft,
+                (0..MAX_SELECTED_FILES)
+                    .map(|i| PathBuf::from(i.to_string()))
+                    .collect()
+            )
+            .is_err()
+        );
+        assert_eq!(draft, previous);
     }
 
     #[test]

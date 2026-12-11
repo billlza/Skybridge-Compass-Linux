@@ -7114,7 +7114,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     )?;
     let data_for_shutdown = desktop_data.clone();
     app.connect_shutdown(move |_| data_for_shutdown.stop());
-    let history = transfer_history::Archive::new(&transfers_page.saved_history);
+    let history = transfer_history::Archive::new(&transfers_page);
     history.enable(settings.transfer.keep_history);
     let close_history = history.clone();
     app.connect_shutdown(move |_| close_history.close());
@@ -10113,7 +10113,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         }
                     }
                     UiEvent::IncomingTransferCompleted(done) => {
-                        transfer_events_ui.record_completion(&done);
                         let settings = match runtime_settings_for_events.require_current() {
                             Ok(settings) => settings,
                             Err(error) => {
@@ -10122,7 +10121,10 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             }
                         };
                         history.enable(settings.transfer.keep_history);
-                        history.add([transfer_history::Entry::incoming(&done)]);
+                        if settings.transfer.keep_history {
+                            transfer_events_ui.record_completion(&done);
+                            history.add([transfer_history::Entry::incoming(&done)]);
+                        }
                         if !settings.transfer.notify_on_complete {
                             continue;
                         }
