@@ -23,7 +23,7 @@ if [[ ${1:-} != --session && ${1:-} != --cold-session && ${1:-} != --policy-sess
     phases=(cold-session session)
     if [[ -n ${SKYBRIDGE_QPERIAPT_LIBRARY:-} ]] && (
         source /etc/os-release
-        [[ $ID == ubuntu && ${VERSION_ID%%.*} =~ ^[0-9]+$ ]] && (( ${VERSION_ID%%.*} >= 24 ))
+        [[ $ID == ubuntu && ${VERSION_ID%%.*} =~ ^[0-9]+$ ]] && (( ${VERSION_ID%%.*} >= 22 ))
     ); then
         phases+=(policy-session)
     fi

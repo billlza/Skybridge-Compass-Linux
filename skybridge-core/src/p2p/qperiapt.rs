@@ -46,10 +46,10 @@ const PRODUCTION_POLICY_DIGEST_HEX: &str =
     "eb583259f4fd8c19ae720e0d92bcc13bad1870e337151f2c1afe180a557111c6";
 const MAX_TRUSTED_STATE_TRANSITIONS: usize = 64;
 const TRUSTED_STATE_SIZE: usize = 36;
-// The published Linux ABI2 binary requires glibc 2.34; the Ubuntu product
-// baseline is 24.04 (glibc 2.39). Unlike Apple, Linux does not need an OS 26
+// The pinned ABI2 library requires glibc 2.34. Ubuntu 22.04 ships 2.35.
+// This is independent of the GTK runtime. Linux does not need an OS 26
 // gate because the KEM is supplied by the admitted native runtime.
-const MINIMUM_UBUNTU_MAJOR: u32 = 24;
+const MINIMUM_UBUNTU_MAJOR: u32 = 22;
 const MAX_SUPPORTED_SUITES: usize = 8;
 
 static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -95,7 +95,7 @@ impl ProductionMaterial {
 #[derive(Debug, Error)]
 pub enum QPeriaptProductError {
     /// The local platform is outside the explicit beta admission matrix.
-    #[error("Q-Periapt ABI2 requires Ubuntu 24.04 or newer")]
+    #[error("Q-Periapt ABI2 requires Ubuntu 22.04 or newer")]
     UnsupportedPlatform,
     /// Embedded production material is malformed or diverged from the Mac root.
     #[error("Q-Periapt production-root material is invalid: {0}")]
@@ -183,7 +183,8 @@ pub fn qperiapt_is_environment_requested() -> bool {
 /// Whether a verified runtime session may be offered by this Ubuntu process.
 pub fn qperiapt_is_enabled_for_local_runtime() -> bool {
     qperiapt_is_requested()
-        && local_ubuntu_version().is_some_and(|version| version.major >= MINIMUM_UBUNTU_MAJOR)
+        && local_ubuntu_version()
+            .is_some_and(|version| ubuntu_version_is_eligible(&version.version_id))
         && RUNTIME_ADMITTED.load(Ordering::Acquire)
 }
 
@@ -557,7 +558,7 @@ fn windows_version_is_eligible(value: &str) -> bool {
         return false;
     }
     platform_component(components[2], 10, false)
-        .is_some_and(|build| (19_041..=i32::MAX as u32).contains(&build))
+        .is_some_and(|build| (22_621..=i32::MAX as u32).contains(&build))
 }
 
 fn platform_component(
@@ -876,8 +877,8 @@ mod tests {
         .expect("valid peer-platform contract");
         assert_eq!(contract.schema_version, 1);
         assert!(contract.native_admission_required);
-        assert_eq!(contract.handshake.len(), 66);
-        assert_eq!(contract.app.len(), 29);
+        assert_eq!(contract.handshake.len(), 74);
+        assert_eq!(contract.app.len(), 35);
         for case in contract.handshake {
             assert_eq!(
                 case.version
@@ -905,7 +906,12 @@ mod tests {
     #[test]
     fn admitted_native_platform_does_not_bypass_authenticated_q_capabilities() {
         let auth_profile = "q-periapt-abi2-policy-v1/exact-reviewed-policy";
-        for platform in ["Windows 10.0.19041", "Ubuntu 24.04", "iPadOS 27.0.1"] {
+        for platform in [
+            "Windows 10.0.22621",
+            "Ubuntu 22.04",
+            "Ubuntu 24.04",
+            "iPadOS 27.0.1",
+        ] {
             let valid = CryptoCapabilities {
                 supported_kem: vec![QPERIAPT_KEM_CAPABILITY.to_string()],
                 supported_signature: vec!["ML-DSA-65".to_string()],
@@ -1006,7 +1012,10 @@ mod tests {
             "Android 16 API36",
             "Android 16 (API36)",
             "Android 16 (API 36)",
+            "Ubuntu 22.04",
+            "Ubuntu 23.10",
             "Ubuntu 24.04",
+            "Windows 10.0.22621",
         ] {
             assert!(peer_platform_is_eligible(accepted), "{accepted}");
         }
@@ -1016,7 +1025,10 @@ mod tests {
             "Android 16",
             "Android 15 API36",
             "Android 16 API35",
-            "Ubuntu 23.10",
+            "Ubuntu 20.04",
+            "Ubuntu 22.03",
+            "Windows 10.0.19044",
+            "Windows 10.0.22620",
             "Ubuntu 24.04 suffix",
             "Windows 11",
             "linux-1.0.0",

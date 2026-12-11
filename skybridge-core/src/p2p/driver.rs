@@ -87,9 +87,9 @@ static CLASSIC_FALLBACK_TEST_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock:
 enum RuntimeCryptoProfile {
     /// Ubuntu 26+: prefer X-Wing, then ML-KEM, then classic.
     XWingPreferred,
-    /// Ubuntu 23-25: prefer ML-KEM (liboqs-tier), then classic.
+    /// Ubuntu 22-25: prefer ML-KEM (liboqs-tier), then classic.
     LiboqsPqcPreferred,
-    /// Ubuntu 20-22: classic only.
+    /// Ubuntu 20-21: classic only.
     ClassicOnly,
 }
 
@@ -1039,8 +1039,8 @@ impl HandshakeDriver {
 
     fn runtime_crypto_profile_for_ubuntu_major(major: u32) -> RuntimeCryptoProfile {
         match major {
-            0..=22 => RuntimeCryptoProfile::ClassicOnly,
-            23..=25 => RuntimeCryptoProfile::LiboqsPqcPreferred,
+            0..=21 => RuntimeCryptoProfile::ClassicOnly,
+            22..=25 => RuntimeCryptoProfile::LiboqsPqcPreferred,
             _ => RuntimeCryptoProfile::XWingPreferred,
         }
     }
@@ -1083,8 +1083,8 @@ impl HandshakeDriver {
     /// Returns the crypto suites that should be advertised via discovery on this runtime.
     ///
     /// This mirrors the runtime handshake policy:
-    /// - Ubuntu 20–22: classic-only
-    /// - Ubuntu 23–25: liboqs-tier PQC (ML-KEM) + classic
+    /// - Ubuntu 20–21: classic-only
+    /// - Ubuntu 22–25: liboqs-tier PQC (ML-KEM) + classic
     /// - Ubuntu 26+: X-Wing preferred + fallback suites
     pub fn runtime_advertised_crypto_suites() -> Vec<CryptoSuiteId> {
         let mut suites = Self::runtime_suite_order(Self::detect_runtime_crypto_profile()).to_vec();
@@ -3385,8 +3385,8 @@ mod tests {
     }
 
     async fn check_native_abi2_offer(suite: CryptoSuiteId) {
-        let initiator_id = LocalIdentity::generate("abi2-initiator".into(), &[suite]).unwrap();
-        let responder_id = LocalIdentity::generate("abi2-responder".into(), &[suite]).unwrap();
+        let initiator_id = LocalIdentity::generate("abi2-initiator-0001".into(), &[suite]).unwrap();
+        let responder_id = LocalIdentity::generate("abi2-responder-0002".into(), &[suite]).unwrap();
         let policy = HandshakePolicy::strict_pqc();
         let selection = LocalCryptoSuitePolicy::QPeriaptBetaOnly;
         let mut initiator = HandshakeDriver::new_initiator_with_peer_keys_and_crypto_policy(
@@ -3664,7 +3664,7 @@ mod tests {
         );
         assert_eq!(
             HandshakeDriver::runtime_crypto_profile_for_ubuntu_major(22),
-            RuntimeCryptoProfile::ClassicOnly
+            RuntimeCryptoProfile::LiboqsPqcPreferred
         );
         assert_eq!(
             HandshakeDriver::runtime_crypto_profile_for_ubuntu_major(23),

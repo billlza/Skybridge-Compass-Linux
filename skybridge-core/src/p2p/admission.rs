@@ -767,7 +767,10 @@ mod tests {
         }];
 
         for (platform, os_version) in [
+            ("Ubuntu", "22.04"),
+            ("Ubuntu", "23.10"),
             ("Ubuntu", "24.04"),
+            ("Windows", "10.0.22621"),
             ("macOS", "macOS 26.0"),
             ("iOS", "26.1"),
             ("Android", "Android 16 (API 36)"),
@@ -780,7 +783,8 @@ mod tests {
 
         for (platform, os_version) in [
             (None, None),
-            (Some("Ubuntu"), Some("23.10")),
+            (Some("Ubuntu"), Some("22.03")),
+            (Some("Windows"), Some("10.0.22620")),
             (Some("Windows"), Some("11")),
             (Some("Android"), Some("Android 16 (API 35)")),
             (Some("macOS"), Some("proxy macOS 26.0")),

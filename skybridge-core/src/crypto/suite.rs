@@ -23,8 +23,8 @@ use super::signature::SignatureAlgorithm;
 pub enum CryptoSuiteId {
     /// X-Wing (hybrid X25519 + ML-KEM-768) + AES-256-GCM + ML-DSA-65
     /// Preferred suite for quantum-resistant security with classic fallback
-    /// Preferred by the Ubuntu 26+ runtime profile. Ubuntu 23–25 limits negotiation to
-    /// ML-KEM suites, while Ubuntu 22 and earlier use the classic profile.
+    /// Preferred by the Ubuntu 26+ runtime profile. Ubuntu 22–25 limits negotiation to
+    /// ML-KEM suites, while Ubuntu 21 and earlier use the classic profile.
     #[serde(rename = "XWing_AES256GCM_MlDsa65")]
     XWingAes256GcmMlDsa65 = 0x0001,
 
