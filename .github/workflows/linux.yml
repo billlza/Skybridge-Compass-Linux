@@ -147,6 +147,10 @@ jobs:
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "skybridge_core" and .profile.test and .executable != null) | .executable' > "$RUNNER_TEMP/test-path"
           test "$(wc -l < "$RUNNER_TEMP/test-path")" -eq 1
           test -x "$(cat "$RUNNER_TEMP/test-path")"
+          # All-feature tests may link extra FFmpeg libraries on ARM. These
+          # must neither ship with the app nor mask missing product libraries.
+          python3 scripts/package_ubuntu_compat.py --test-libraries \
+            "$(cat "$RUNNER_TEMP/test-path")" "$RUNNER_TEMP/test-libraries"
       - name: Verify classic 20.04 and optional Q on 22.04 in clean Ubuntu userspaces
         run: |
           archive="$RUNNER_TEMP/linux-product/SkyBridge-Ubuntu-compat-$(uname -m).tar.gz"
@@ -155,6 +159,7 @@ jobs:
             if ! docker run --rm --workdir /work \
               --mount "type=bind,source=$archive,target=/tmp/compat.tar.gz,readonly" \
               --mount "type=bind,source=$(cat "$RUNNER_TEMP/test-path"),target=/tmp/handshake-tests,readonly" \
+              --mount "type=bind,source=$RUNNER_TEMP/test-libraries,target=/tmp/test-libraries,readonly" \
               --mount "type=bind,source=$GITHUB_WORKSPACE/scripts,target=/work/scripts,readonly" \
               "ubuntu:$release" bash scripts/check_ubuntu_compat.sh "$release"; then
               echo "::error::Ubuntu $release compatibility check failed"

@@ -81,4 +81,11 @@ def build(product, output):
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).absolute())
+    if sys.argv[1] == "--test-libraries":
+        test_libs = Path(sys.argv[3])
+        test_libs.mkdir()
+        for soname, source in dependencies(Path(sys.argv[2]).resolve(strict=True)):
+            if soname != "loader":
+                shutil.copyfile(source, test_libs / soname)
+    else:
+        build(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).absolute())

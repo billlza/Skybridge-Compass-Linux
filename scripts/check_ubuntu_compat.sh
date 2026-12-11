@@ -26,7 +26,7 @@ export XDG_RUNTIME_DIR=/tmp/xdg-runtime XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=
 (umask 077; mkdir "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME")
 run_test() {
     local name="p2p::driver::tests::$1"
-    "$product/runtime/loader" --inhibit-cache --library-path "$product/runtime" /tmp/handshake-tests \
+    "$product/runtime/loader" --inhibit-cache --library-path "$product/runtime:/tmp/test-libraries" /tmp/handshake-tests \
         --exact "$name" | tee /tmp/test-result
     grep -Fq "test $name ... ok" /tmp/test-result
 }
