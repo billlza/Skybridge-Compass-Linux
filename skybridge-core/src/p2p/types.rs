@@ -185,6 +185,20 @@ impl HandshakePolicy {
         }
     }
 
+    /// Bind the same offer policy to the KEM context and signed MessageA.
+    pub(super) fn for_offer(self, suites: &[CryptoSuiteId]) -> Self {
+        if suites == [CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65] {
+            Self {
+                require_pqc: true,
+                allow_classic_fallback: false,
+                minimum_tier: CryptoTier::QPeriaptPqc,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// Check if a suite is allowed by policy
     pub fn allows_suite(&self, suite: CryptoSuiteId) -> bool {
         if self.require_pqc && !suite.is_pqc() {

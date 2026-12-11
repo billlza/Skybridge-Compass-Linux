@@ -768,8 +768,8 @@ impl Default for TransferSettings {
             save_location,
             compression: CompressionStrategy::Adaptive,
             zstd_level: 10,
-            chunk_size_kib: CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES / 1024,
-            max_concurrent: 4,
+            chunk_size_kib: 128,
+            max_concurrent: 3,
             max_parallel_chunks: 4,
             enable_resume: true,
             verify_chunks: true,
@@ -777,7 +777,7 @@ impl Default for TransferSettings {
             confirm_overwrite: true,
             rate_limit_mib_per_sec: 0,
             notify_on_complete: true,
-            keep_history: false,
+            keep_history: true,
             keep_awake: false,
             scan_files: false,
             scan_level: Default::default(),
@@ -1861,25 +1861,34 @@ mod tests {
     }
 
     #[test]
-    fn transfer_chunk_size_defaults_to_cross_platform_wire_maximum() {
+    fn new_transfer_settings_follow_mac_defaults_without_changing_saved_preferences() {
         let settings = TransferSettings::default();
+        assert_eq!(settings.chunk_size_kib, 128);
+        assert_eq!(settings.chunk_size_bytes(), 128 * 1024);
+        assert_eq!(settings.max_concurrent, 3);
+        assert!(settings.keep_history);
+        assert!(!settings.auto_accept_trusted && settings.confirm_overwrite);
+
+        let mut saved = settings_value();
+        saved["chunk_size_kib"] = serde_json::json!(512);
+        saved["max_concurrent"] = serde_json::json!(8);
+        saved["keep_history"] = serde_json::json!(false);
+        let restored: TransferSettings = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(
-            settings.chunk_size_kib,
-            CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES / 1024
-        );
-        assert_eq!(
-            settings.chunk_size_bytes(),
+            restored.chunk_size_bytes(),
             CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES
         );
+        assert_eq!(restored.max_concurrent, 8);
+        assert!(!restored.keep_history);
+        saved.as_object_mut().unwrap().remove("keep_history");
+        let legacy: TransferSettings = serde_json::from_value(saved).unwrap();
+        assert!(!legacy.keep_history);
     }
 
     #[test]
     fn transfer_settings_serialize_only_the_kib_field() {
         let value = settings_value();
-        assert_eq!(
-            value["chunk_size_kib"],
-            CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES / 1024
-        );
+        assert_eq!(value["chunk_size_kib"], 128);
         assert!(value.get("chunk_size_mb").is_none());
     }
 

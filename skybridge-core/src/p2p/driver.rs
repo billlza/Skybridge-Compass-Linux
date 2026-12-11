@@ -1983,6 +1983,7 @@ impl HandshakeDriver {
     fn build_key_shares(
         &mut self,
         suites: &[CryptoSuiteId],
+        offer_policy: HandshakePolicy,
         client_nonce: &[u8; 32],
         capabilities: &CryptoCapabilities,
         identity_public_key: &[u8],
@@ -2006,7 +2007,7 @@ impl HandshakeDriver {
                                 suite: *suite,
                                 client_nonce,
                                 recipient_public_key: &peer_pub,
-                                policy: self.policy,
+                                policy: offer_policy,
                                 offered_suites: suites,
                                 capabilities,
                                 identity_public_key,
@@ -2166,8 +2167,10 @@ impl HandshakeDriver {
             secure_enclave_public_key: None,
         }
         .encode();
+        let offer_policy = self.policy.for_offer(&offered_suites);
         let key_shares = self.build_key_shares(
             &offered_suites,
+            offer_policy,
             &client_nonce,
             &capabilities,
             &identity_public_key,
@@ -2179,7 +2182,7 @@ impl HandshakeDriver {
             key_shares,
             client_nonce,
             capabilities,
-            policy: self.policy,
+            policy: offer_policy,
             identity_public_key,
             initiator_contribution: offered_suites
                 .iter()
@@ -3354,6 +3357,65 @@ mod tests {
         assert!(initiator.state().is_established());
     }
 
+    #[test]
+    fn offer_policy_keeps_pop_and_does_not_change_other_offers() {
+        let policy = HandshakePolicy {
+            require_secure_enclave_pop: true,
+            ..HandshakePolicy::default_policy()
+        };
+        let q = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
+        let ml = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let strict = policy.for_offer(&[q]);
+        assert_eq!(strict.minimum_tier, crate::p2p::CryptoTier::QPeriaptPqc);
+        assert!(
+            strict.require_secure_enclave_pop
+                && strict.require_pqc
+                && !strict.allow_classic_fallback
+        );
+        assert_eq!(
+            policy.for_offer(&[ml]).encode_bytes(),
+            policy.encode_bytes()
+        );
+        assert_eq!(
+            HandshakePolicy::strict_pqc()
+                .for_offer(&[ml])
+                .encode_bytes(),
+            HandshakePolicy::strict_pqc().encode_bytes()
+        );
+    }
+
+    async fn check_native_abi2_offer(suite: CryptoSuiteId) {
+        let initiator_id = LocalIdentity::generate("abi2-initiator".into(), &[suite]).unwrap();
+        let responder_id = LocalIdentity::generate("abi2-responder".into(), &[suite]).unwrap();
+        let policy = HandshakePolicy::strict_pqc();
+        let selection = LocalCryptoSuitePolicy::QPeriaptBetaOnly;
+        let mut initiator = HandshakeDriver::new_initiator_with_peer_keys_and_crypto_policy(
+            initiator_id,
+            policy,
+            selection,
+            responder_id.kem_public_key_map(),
+        )
+        .unwrap();
+        let mut responder =
+            HandshakeDriver::new_responder_with_crypto_policy(responder_id, policy, selection)
+                .unwrap();
+        let offer = initiator.start().await.unwrap();
+        let HandshakeMessage::MessageA(a) = &offer else {
+            panic!("expected a signed ABI2 offer")
+        };
+        assert_eq!(a.supported_suites, [suite.wire_id()]);
+        assert_eq!(a.policy.minimum_tier, crate::p2p::CryptoTier::QPeriaptPqc);
+        assert!(a.policy.require_pqc && !a.policy.allow_classic_fallback);
+        let reply = responder.process_message(offer).await.unwrap().unwrap();
+        let finished = initiator.process_message(reply).await.unwrap().unwrap();
+        if let Some(ack) = responder.process_message(finished).await.unwrap() {
+            initiator.process_message(ack).await.unwrap();
+        }
+        assert!(initiator.state().is_established() && responder.state().is_established());
+        assert_eq!(initiator.session_keys().unwrap().suite_id, suite);
+        assert_eq!(responder.session_keys().unwrap().suite_id, suite);
+    }
+
     #[tokio::test]
     async fn responder_capabilities_follow_the_frozen_session_after_identity_restore() {
         let suite = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
@@ -3363,6 +3425,7 @@ mod tests {
         // real ABI2 identity. Every run also has a stored ML-KEM-FS alias.
         if std::env::var_os("SKYBRIDGE_TEST_RETAINED_ABI2").is_some() {
             crate::p2p::prepare_qperiapt_production_runtime().unwrap();
+            check_native_abi2_offer(abi2).await;
             provisioned.push(abi2);
         }
         let responder_id =

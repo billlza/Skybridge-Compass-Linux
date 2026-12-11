@@ -33,7 +33,7 @@ use crate::webrtc::{
 };
 
 use super::AppSecurePacketType;
-use super::join_bootstrap::JoinBootstrap;
+use super::join_bootstrap::{JoinBootstrap, local_join_inventory};
 use super::screen_channel::ScreenChannelDecoder;
 use super::session::{DataChannelLane, TeardownCoordinator};
 
@@ -327,6 +327,7 @@ pub struct WebRtcCrossNetworkHandle {
     session: Arc<WebRtcSession>,
     local_device_id: String,
     local_protocol_fingerprint: String,
+    local_join_keys: Vec<crate::p2p::KemPublicKeyInfo>,
     channel: Arc<Mutex<CrossNetworkChannel>>,
     channel_send_lock: Arc<Mutex<()>>,
     rekey_notify: Arc<Notify>,
@@ -1593,30 +1594,25 @@ impl WebRtcCrossNetworkManager {
             );
         // Build and validate the protocol channel before acquiring signaling or WebRTC resources.
         // The exact allowlist is applied once, while the initiator driver is still idle.
-        let channel = Arc::new(Mutex::new(build_initial_channel(
+        let channel = build_initial_channel(
             role,
             identity,
             security_policy,
             control_path_signing_algorithm,
             exact_offered_suites,
-        )?));
+        )?;
+        let local_join_keys = local_join_inventory(
+            control_path_signing_algorithm,
+            channel.advertised_pqc_kem_public_keys(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let channel = Arc::new(Mutex::new(channel));
 
         let local_join_payload = WebRtcSignalingPayload {
             protocol_signing_algorithm: Some(control_path_signing_algorithm.protocol_name().into()),
             protocol_public_key_fingerprint: Some(local_protocol_fingerprint.clone()),
             protocol_public_key_bytes: Some(local_signing_key),
-            kem_public_keys: Some(
-                channel
-                    .lock()
-                    .await
-                    .advertised_pqc_kem_public_keys()
-                    .into_iter()
-                    .map(|(suite, public_key)| crate::p2p::KemPublicKeyInfo {
-                        suite_wire_id: suite.wire_id(),
-                        public_key,
-                    })
-                    .collect(),
-            ),
+            kem_public_keys: Some(local_join_keys.clone()),
             join_receipt_version: (control_path_signing_algorithm == SignatureAlgorithm::MlDsa65)
                 .then_some(1),
             platform: Some("Ubuntu".into()),
@@ -2775,6 +2771,7 @@ impl WebRtcCrossNetworkManager {
             session,
             local_device_id,
             local_protocol_fingerprint,
+            local_join_keys,
             channel,
             channel_send_lock,
             rekey_notify,
@@ -3006,18 +3003,9 @@ impl WebRtcCrossNetworkHandle {
                 .is_some_and(|keys| keys.transcript_hash == transcript)
     }
 
-    /// Return the exact PQC KEM capability bundle permitted by this frozen session.
+    /// Echo the exact local JOIN even if the channel has since rekeyed.
     pub async fn advertised_pqc_kem_public_keys(&self) -> Vec<crate::p2p::KemPublicKeyInfo> {
-        self.channel
-            .lock()
-            .await
-            .advertised_pqc_kem_public_keys()
-            .into_iter()
-            .map(|(suite, public_key)| crate::p2p::KemPublicKeyInfo {
-                suite_wire_id: suite.wire_id(),
-                public_key,
-            })
-            .collect()
+        self.local_join_keys.clone()
     }
 
     /// Return the ordered suite set permitted by this frozen session.

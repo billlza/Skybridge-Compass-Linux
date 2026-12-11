@@ -7,6 +7,35 @@ use crate::crypto::{
 };
 use std::collections::HashMap;
 
+/// Build the local publication once. Unlike a peer capability list, every entry
+/// must be supported, unique and backed by the session's own public material.
+pub(super) fn local_join_inventory(
+    algorithm: SignatureAlgorithm,
+    mut keys: Vec<(CryptoSuiteId, Vec<u8>)>,
+) -> Result<Vec<crate::p2p::KemPublicKeyInfo>, &'static str> {
+    if keys.is_empty() == algorithm.is_pqc() || keys.len() > 16 {
+        return Err("local JOIN KEM inventory does not match its authority");
+    }
+    keys.sort_unstable_by_key(|(suite, _)| suite.wire_id());
+    if keys.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err("duplicate local JOIN KEM suite");
+    }
+    keys.into_iter()
+        .map(|(suite, public_key)| {
+            if !suite.is_negotiable()
+                || !suite.is_pqc()
+                || CryptoSuite::from_id(suite).kem.public_key_size() != Some(public_key.len())
+            {
+                return Err("invalid local JOIN KEM material");
+            }
+            Ok(crate::p2p::KemPublicKeyInfo {
+                suite_wire_id: suite.wire_id(),
+                public_key,
+            })
+        })
+        .collect()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct JoinBootstrap {
     pub algorithm: SignatureAlgorithm,
@@ -227,6 +256,40 @@ mod tests {
         join.receipt_nonce = None;
         assert!(join.receipt_transcript("room-vector", a, b).is_err());
     }
+    #[test]
+    fn local_join_inventory_is_canonical_and_rejects_incomplete_or_duplicate_keys() {
+        let signer = SignatureAlgorithm::MlDsa65;
+        let ml = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let q = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
+        let ml_key = vec![4; 1184];
+        let q_key = vec![5; CryptoSuite::from_id(q).kem.public_key_size().unwrap()];
+        let keys =
+            local_join_inventory(signer, vec![(ml, ml_key.clone()), (q, q_key.clone())]).unwrap();
+        let join = WebRtcSignalingPayload {
+            kem_public_keys: Some(keys.clone()),
+            ..Default::default()
+        };
+        let wire = serde_json::to_vec(&join).unwrap();
+        let decoded: WebRtcSignalingPayload = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded.kem_public_keys.as_deref(), Some(keys.as_slice()));
+        assert_eq!(keys[0].suite_wire_id, q.wire_id());
+        assert_eq!(keys[0].public_key, q_key);
+        assert_eq!(keys[1].suite_wire_id, ml.wire_id());
+        assert_eq!(keys[1].public_key, ml_key);
+        assert_eq!(
+            local_join_inventory(signer, vec![(q, q_key)]).unwrap(),
+            keys[..1]
+        );
+        assert!(local_join_inventory(signer, vec![]).is_err());
+        assert!(local_join_inventory(signer, vec![(ml, vec![0; 1183])]).is_err());
+        assert!(local_join_inventory(signer, vec![(ml, ml_key.clone()), (ml, ml_key)]).is_err());
+        assert!(
+            local_join_inventory(SignatureAlgorithm::Ed25519, vec![])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn join_material_is_bound_to_the_exact_authority_and_supported_kem_shape() {
         let algorithm = SignatureAlgorithm::MlDsa65;
