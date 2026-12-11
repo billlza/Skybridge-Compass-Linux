@@ -53,6 +53,7 @@ def select(window, page, category=None):
     deadline = time.monotonic() + 7
     clicked = False
     stable = None
+    stable_since = None
     while time.monotonic() < deadline:
         data = controls()
         if data["page"] == page and "nav-" + page in data["selected"]:
@@ -73,10 +74,16 @@ def select(window, page, category=None):
                         )
                         command("xdotool", "mousemove", "--window", window, "1", "1")
                         clicked = True
-            elif stable == data:
+                stable = stable_since = None
+            elif stable != data:
+                stable, stable_since = data, time.monotonic()
+            elif stable_since is not None and time.monotonic() - stable_since >= 0.45:
+                # The selected row can update before GTK lays out its controls.
+                # Require a continuous quiet interval before checking both sides
+                # of the capture. A change during capture still fails the run.
                 return data
-            else:
-                stable = data
+        else:
+            stable = stable_since = None
         time.sleep(0.15)
     raise ValueError(f"Selection did not settle for {page}/{category}")
 
@@ -161,8 +168,10 @@ def main():
                 capture_pixels(args.window, width, height).save(
                     stem.with_suffix(".png")
                 )
-                if controls() != data:
-                    raise ValueError(f"Window changed during capture of {scene}")
+                after = controls()
+                if after != data:
+                    changed = sorted(key for key in data.keys() | after.keys() if data.get(key) != after.get(key))
+                    raise ValueError(f"Window changed during capture of {scene}: {changed}")
                 stem.with_suffix(".json").write_text(json.dumps(data, allow_nan=False))
     finally:
         if previous_category is not None:
