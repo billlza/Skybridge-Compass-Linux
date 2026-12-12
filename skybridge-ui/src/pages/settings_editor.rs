@@ -378,7 +378,26 @@ impl SettingsChange {
                 }
                 settings.security.set_desktop_mode(*mode);
             }
-            Self::WebRtcSuite(v) => settings.security.webrtc_suite = *v,
+            Self::WebRtcSuite(next) => {
+                // Check the current settings, not the snapshot used to build
+                // the picker. Another change may have locked all transports.
+                if !webrtc_override_editable(&settings.security) {
+                    return Err(tr(
+                        "此握手策略不允许单独更改 WebRTC。",
+                        "This handshake policy does not allow a separate WebRTC choice.",
+                        "現在の方針では WebRTC の方式を個別に変更できません。",
+                    )
+                    .to_owned());
+                }
+                if next.is_some_and(|suite| !webrtc_suite_available(suite)) {
+                    return Err(tr(
+                        "当前系统或运行库不支持此 WebRTC 方式。已保留原设置。",
+                        "This WebRTC suite is unavailable on this system. The previous setting was kept.",
+                        "この環境ではこの WebRTC 方式を利用できないため、以前の設定を維持しました。",
+                    ).to_owned());
+                }
+                settings.security.webrtc_suite = *next;
+            }
             Self::NetworkStageLog(v) => settings.developer.save_network_stages = *v,
             Self::VerboseLogging(value) => {
                 settings.developer.log_level = if *value {
@@ -1104,7 +1123,7 @@ fn desktop_handshake_controls(
 
     let extra = gtk::Box::new(gtk::Orientation::Vertical, 6);
     parent.append(&extra);
-    if matches!(current, Automatic | Compatible) {
+    if webrtc_override_editable(policy) {
         webrtc_suite_controls(&extra, policy, handler, status);
     }
     // After a committed all-transport change the old WebRTC picker must not
@@ -1120,98 +1139,74 @@ fn desktop_handshake_controls(
     });
 }
 
+fn webrtc_override_editable(policy: &crate::SecuritySettings) -> bool {
+    use crate::DesktopHandshakeMode::*;
+    matches!(policy.desktop_mode(), Automatic | Compatible)
+        && !skybridge_core::p2p::qperiapt_is_environment_requested()
+}
+
+fn webrtc_suite_available(suite: crate::WebRtcPqcSuite) -> bool {
+    // Q admission is owned by the all-transport setting and authenticated
+    // runtime. It cannot be requested through a WebRTC-only override.
+    suite != crate::WebRtcPqcSuite::QPeriaptAbi2
+        && crate::DesktopHandshakeMode::Only(suite).available()
+}
+
+fn webrtc_suite_options(
+    saved: Option<crate::WebRtcPqcSuite>,
+) -> Vec<(Option<crate::WebRtcPqcSuite>, String)> {
+    use crate::WebRtcPqcSuite::*;
+    let mut options = vec![(
+        None,
+        tr(
+            "遵循全局握手策略",
+            "Use the desktop policy",
+            "全体の接続方針に従う",
+        )
+        .to_owned(),
+    )];
+    for (suite, name) in [(MlKem768, "ML-KEM-768"), (XWing, "X-Wing")] {
+        if webrtc_suite_available(suite) {
+            options.push((Some(suite), name.to_owned()));
+        } else if saved == Some(suite) {
+            // Display the exact persisted requirement. The write boundary
+            // refuses a new unsupported requirement even from a stale picker.
+            let label = tr("不可用", "Unavailable", "利用不可");
+            options.push((saved, format!("{name} · {label}")));
+        }
+    }
+    options
+}
+
 fn webrtc_suite_controls(
     parent: &gtk::Box,
     policy: &crate::SecuritySettings,
     handler: &ChangeHandler,
     status: &gtk::Label,
 ) {
-    use crate::WebRtcPqcSuite::*;
-    if !policy.enable_pqc {
-        let label = gtk::Label::new(Some(tr(
-            "本机策略未开放后量子套件",
-            "The local policy does not admit PQC suites",
-            "ローカル方針でPQCは許可されていません",
-        )));
-        label.set_halign(gtk::Align::Start);
-        parent.append(&label);
+    let options = webrtc_suite_options(policy.webrtc_suite);
+    if options.len() == 1 {
+        // No manual override available and nothing saved to recover.
         return;
     }
-    let choices = if policy.prefer_qperiapt_beta {
-        vec![(QPeriaptAbi2, "Q-Periapt ABI2 (Beta)")]
-    } else {
-        vec![(MlKem768, "ML-KEM-768"), (XWing, "X-Wing")]
-    };
-    let labels: Vec<_> = choices.iter().map(|(_, s)| *s).collect();
-    let automatic = gtk::CheckButton::with_label(tr(
-        "WebRTC 自动选择（推荐）",
-        "Choose a WebRTC suite automatically",
-        "WebRTC の暗号方式を自動選択",
-    ));
-    automatic.set_active(policy.webrtc_suite.is_none());
-    parent.append(&automatic);
-    let select = gtk::DropDown::from_strings(&labels);
-    select.set_halign(gtk::Align::Start);
-    select.update_property(&[gtk::accessible::Property::Label(tr(
-        "指定 WebRTC 后量子套件",
-        "Required WebRTC PQC suite",
-        "WebRTC の必須 PQC 方式",
-    ))]);
-    let initial = policy
-        .webrtc_suite
-        .and_then(|old| choices.iter().position(|(v, _)| *v == old))
-        .unwrap_or(0) as u32;
-    select.set_selected(initial);
-    select.set_visible(!automatic.is_active());
-    parent.append(&select);
-    let handler = handler.clone();
-    let status = status.clone();
-    let committed = Rc::new(Cell::new(policy.webrtc_suite));
-    let restoring = Rc::new(Cell::new(false));
-    let save = Rc::new(
-        move |automatic: &gtk::CheckButton, select: &gtk::DropDown| {
-            if restoring.get() {
-                return;
-            }
-            let Some((selected, _)) = choices.get(select.selected() as usize) else {
-                return;
-            };
-            let next = (!automatic.is_active()).then_some(*selected);
-            if next != committed.get() {
-                if submit(&handler, &status, SettingsChange::WebRtcSuite(next)) {
-                    committed.set(next);
-                } else {
-                    restoring.set(true);
-                    automatic.set_active(committed.get().is_none());
-                    if let Some(i) = choices
-                        .iter()
-                        .position(|(v, _)| Some(*v) == committed.get())
-                    {
-                        select.set_selected(i as u32);
-                    }
-                    restoring.set(false);
-                }
-            }
-            select.set_visible(!automatic.is_active());
-        },
+    let title = tr("WebRTC 握手方式", "WebRTC handshake", "WebRTC の接続方式");
+    let picker = preference_picker(
+        title,
+        policy.webrtc_suite,
+        options,
+        SettingsChange::WebRtcSuite,
+        handler,
+        status,
     );
-    automatic.connect_toggled({
-        let save = save.clone();
-        let select = select.downgrade();
-        move |automatic| {
-            if let Some(select) = select.upgrade() {
-                save(automatic, &select);
-            }
-        }
-    });
-    select.connect_selected_notify({
-        let automatic = automatic.downgrade();
-        move |select| {
-            if let Some(automatic) = automatic.upgrade() {
-                save(&automatic, select);
-            }
-        }
-    });
+    picker.set_halign(gtk::Align::Start);
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    label.set_mnemonic_widget(Some(&picker));
+    parent.append(&label);
+    parent.append(&picker);
 }
 
 fn reset_button(parent: &gtk::Box, title: &str, action: &str) {
@@ -3022,6 +3017,80 @@ fn build_monitor_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn webrtc_choices_keep_a_saved_requirement_visible_without_recommending_an_unavailable_suite() {
+        use crate::WebRtcPqcSuite::*;
+        let offered = webrtc_suite_options(None);
+        assert_eq!(offered[0].0, None);
+        assert!(!offered.iter().any(|(v, _)| *v == Some(QPeriaptAbi2)));
+        for suite in [MlKem768, XWing] {
+            let available = crate::DesktopHandshakeMode::Only(suite).available();
+            assert_eq!(offered.iter().any(|(v, _)| *v == Some(suite)), available);
+            let saved = webrtc_suite_options(Some(suite));
+            let labels = saved
+                .iter()
+                .filter(|(v, _)| *v == Some(suite))
+                .collect::<Vec<_>>();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].1.contains(" · "), !available);
+
+            let mut settings = AppSettings::default();
+            settings.security.webrtc_suite = Some(suite);
+            settings.validate().unwrap();
+            let original = settings.security.exact_webrtc_suites();
+            SettingsChange::VideoBitrate(24)
+                .apply(&mut settings)
+                .unwrap();
+            assert_eq!(settings.security.exact_webrtc_suites(), original);
+            if !skybridge_core::p2p::qperiapt_is_environment_requested() {
+                SettingsChange::WebRtcSuite(None)
+                    .apply(&mut settings)
+                    .unwrap();
+                assert_eq!(settings.security.exact_webrtc_suites(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn webrtc_cannot_save_an_unavailable_override_or_change_an_exact_desktop_policy() {
+        use crate::{DesktopHandshakeMode::*, WebRtcPqcSuite::*};
+        for suite in [MlKem768, XWing, QPeriaptAbi2] {
+            let mut settings = AppSettings::default();
+            let previous = serde_json::to_value(&settings.security).unwrap();
+            let applied = SettingsChange::WebRtcSuite(Some(suite)).apply(&mut settings);
+            if suite == QPeriaptAbi2
+                || !Only(suite).available()
+                || skybridge_core::p2p::qperiapt_is_environment_requested()
+            {
+                assert!(
+                    applied.is_err(),
+                    "unavailable WebRTC override was accepted: {suite:?}"
+                );
+                assert_eq!(serde_json::to_value(&settings.security).unwrap(), previous);
+            } else {
+                applied.unwrap();
+                assert_eq!(
+                    settings.security.exact_webrtc_suites(),
+                    Some(vec![suite.suite_id()])
+                );
+                SettingsChange::WebRtcSuite(None)
+                    .apply(&mut settings)
+                    .unwrap();
+                assert_eq!(serde_json::to_value(&settings.security).unwrap(), previous);
+            }
+            for mode in [ClassicOnly, Only(XWing), Only(MlKem768), Only(QPeriaptAbi2)] {
+                settings.security.set_desktop_mode(mode);
+                let saved = serde_json::to_value(&settings.security).unwrap();
+                assert!(
+                    SettingsChange::WebRtcSuite(Some(suite))
+                        .apply(&mut settings)
+                        .is_err()
+                );
+                assert_eq!(serde_json::to_value(&settings.security).unwrap(), saved);
+            }
+        }
+    }
+
     #[test]
     fn a_setting_patch_preserves_unrelated_identity_and_security() {
         let mut settings = AppSettings::default();

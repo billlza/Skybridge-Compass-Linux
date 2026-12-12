@@ -51,6 +51,82 @@ fn resolved_family(label: &gtk::Label) -> Result<String, Box<dyn std::error::Err
         .to_string())
 }
 
+fn check_webrtc_picker() -> Result<(), Box<dyn std::error::Error>> {
+    use skybridge_ui::{DesktopHandshakeMode::*, WebRtcPqcSuite::*};
+    let mut original = AppSettings::default();
+    original.security.webrtc_suite = Some(XWing);
+    original.validate()?;
+    let page = SettingsPage::new(&original)?;
+    let title = skybridge_ui::utils::localized_text(
+        "WebRTC 握手方式",
+        "WebRTC handshake",
+        "WebRTC の接続方式",
+    );
+    let find = || {
+        descendants(page.widget.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .find(|l| l.text().as_str() == title)
+            .and_then(|label| label.mnemonic_widget())
+            .and_then(|widget| widget.downcast::<gtk::DropDown>().ok())
+    };
+    if skybridge_core::p2p::qperiapt_is_environment_requested() {
+        assert!(
+            find().is_none(),
+            "environment requires Q on every transport"
+        );
+        return Ok(());
+    }
+    let picker = find().ok_or("missing WebRTC suite picker")?;
+    let saved = picker.selected();
+    assert_ne!(saved, 0, "an explicit choice must survive loading");
+    let model = picker
+        .model()
+        .and_then(|m| m.downcast::<gtk::StringList>().ok())
+        .ok_or("missing suite list")?;
+    let label = model.string(saved).ok_or("missing saved X-Wing")?;
+    assert!(label.starts_with("X-Wing"));
+    assert_eq!(label.contains(" · "), !Only(XWing).available());
+    assert_eq!(model.n_items(), 2 + u32::from(Only(MlKem768).available()));
+
+    let state = Rc::new(RefCell::new(original));
+    let edits = Rc::new(Cell::new(0u32));
+    let current = state.clone();
+    let writes = edits.clone();
+    page.connect_settings_changed(move |change| {
+        assert!(matches!(change, SettingsChange::WebRtcSuite(_)));
+        writes.set(writes.get() + 1);
+        change.apply(&mut current.borrow_mut())
+    });
+    picker.set_selected(0);
+    assert_eq!(edits.get(), 1);
+    assert_eq!(state.borrow().security.webrtc_suite, None);
+    if !Only(XWing).available() {
+        picker.set_selected(saved);
+        assert_eq!(edits.get(), 2, "rollback resubmitted a failed edit");
+        assert_eq!(picker.selected(), 0);
+        assert_eq!(state.borrow().security.webrtc_suite, None);
+    }
+
+    // The settings model can change before an old widget is retired.
+    state.borrow_mut().security.set_desktop_mode(ClassicOnly);
+    let before = edits.get();
+    picker.set_selected(saved);
+    assert_eq!(edits.get(), before + 1);
+    assert_eq!(picker.selected(), 0);
+    assert_eq!(state.borrow().security.desktop_mode(), ClassicOnly);
+    assert_eq!(state.borrow().security.webrtc_suite, None);
+    page.reload_editor(&state.borrow())?;
+    assert!(
+        find().is_none(),
+        "unexpected override for exact desktop policy"
+    );
+    println!(
+        "WEBRTC_PICKER_VERIFIED: saved choice, explicit clear and rollback after policy change"
+    );
+    Ok(())
+}
+
 fn check_desktop_font() -> Result<(), Box<dyn std::error::Error>> {
     let settings = gtk::Settings::default().ok_or("missing GTK settings")?;
     let original = settings.gtk_font_name();
@@ -473,6 +549,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|w| w.has_css_class("device-row-icon"))
             .all(|w| w.is_visible())
     );
+    check_webrtc_picker()?;
     let settings = AppSettings::default();
     let settings_page = SettingsPage::new(&settings)?;
     let controls = descendants(settings_page.widget.upcast_ref());
