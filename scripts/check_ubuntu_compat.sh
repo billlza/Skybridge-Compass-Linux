@@ -12,6 +12,8 @@ if (( EUID == 0 )); then
       ca-certificates gsettings-desktop-schemas > /tmp/desktop-packages.log
     # Give this disposable container a normal desktop login, home and bus identity.
     dbus-uuidgen --ensure
+    # Minimal containers do not run the boot-time X11 directory setup.
+    if [[ ! -e /tmp/.X11-unix ]]; then install -d -m 1777 /tmp/.X11-unix; fi
     useradd --create-home --shell /bin/bash desktop
     exec runuser -u desktop -- bash "$0" "$@"
 fi
@@ -35,6 +37,10 @@ case "$VERSION_ID" in
     20.04)
         # The ordinary client must also launch when the optional ABI is absent.
         mv "$SKYBRIDGE_QPERIAPT_LIBRARY" /tmp/unused-abi2.so
+        # Keep the container unprivileged. Only the isolated credential
+        # service receives this dependency path, never the application.
+        export SKYBRIDGE_TEST_KEYRING_LOADER="$product/runtime/loader"
+        echo 'Ubuntu 20.04 app with the Ubuntu 24.04 test Secret Service'
         phase=--cold-session ;;
     22.04)
         run_test test_handshake_v2_fs_pqc

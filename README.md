@@ -51,7 +51,7 @@ Choose the archive for your architecture. Extract it, verify `sha256sum --check 
 | 24.04–25 | `SkyBridge-Linux-*.tar.gz` | ML-KEM-768 and ML-DSA-65 | Requires runtime admission |
 | 26+ | `SkyBridge-Linux-*.tar.gz` | X-Wing or ML-KEM under the selected policy | Requires runtime admission |
 
-The desktop needs a working display and desktop services. Camera, audio, capture and network access depend on the host. A strict PQC or Q-only connection fails when no permitted suite is available. A failed policy or identity check never triggers a weaker retry. The compatibility jobs check clean 20.04 and 22.04 userspaces on a newer kernel. Other point releases and physical desktops require independent verification.
+The desktop needs a working display and desktop services. Camera, audio, capture and network access depend on the host. A strict PQC or Q-only connection fails when no permitted suite is available. A failed policy or identity check never triggers a weaker retry. The compatibility jobs check 20.04 and 22.04 userspaces on a newer kernel. In the 20.04 container the distro keyring daemon cannot start under default Docker permissions. That check runs a separate Ubuntu 24.04 GNOME Secret Service inside the container and verifies actual credential writes and reads. The 22.04 check uses the distro daemon. Neither service is bundled. The stock 20.04 keyring and physical desktops require independent verification.
 
 ## Source build requirements
 

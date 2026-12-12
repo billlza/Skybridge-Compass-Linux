@@ -57,10 +57,16 @@ trap cleanup EXIT
 
 # Follow a desktop login's two phases in a disposable session. Supply the
 # temporary login password before starting the Secret Service component.
+keyring=(gnome-keyring-daemon)
+if [[ -n ${SKYBRIDGE_TEST_KEYRING_LOADER:-} ]]; then
+    keyring=("$SKYBRIDGE_TEST_KEYRING_LOADER" --inhibit-cache --library-path /opt/test-secret-service
+             /opt/test-secret-service/gnome-keyring-daemon)
+    unset SKYBRIDGE_TEST_KEYRING_LOADER
+fi
 export GNOME_KEYRING_CONTROL="$XDG_RUNTIME_DIR/keyring"
 mkdir -m 700 -p "$GNOME_KEYRING_CONTROL"
 printf '%s' 'skybridge-disposable-validation' | \
-    gnome-keyring-daemon --foreground --login --control-directory="$GNOME_KEYRING_CONTROL" \
+    "${keyring[@]}" --foreground --login --control-directory="$GNOME_KEYRING_CONTROL" \
     > "$XDG_RUNTIME_DIR/keyring.log" 2>&1 &
 keyring_pid=$!
 for ((attempt = 0; attempt < 100; attempt++)); do
@@ -73,7 +79,7 @@ if [[ ! -S "$GNOME_KEYRING_CONTROL/control" ]]; then
     tail -n 10 "$XDG_RUNTIME_DIR/keyring.log" >&2
     exit 1
 fi
-timeout 15 gnome-keyring-daemon --start --components=secrets --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
+timeout 15 "${keyring[@]}" --start --components=secrets --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
 if ! gdbus wait --session --timeout 15 org.freedesktop.secrets; then
     echo "Secret Service did not acquire its session bus name" >&2
     tail -n 10 "$XDG_RUNTIME_DIR/keyring.log" >&2
