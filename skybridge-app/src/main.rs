@@ -1856,6 +1856,7 @@ enum UiEvent {
         prompt_id: String,
         sender_device_id: Option<String>,
         sender_device_name: Option<String>,
+        clipboard: bool,
         decision_tx: tokio::sync::oneshot::Sender<bool>,
     },
     #[cfg(feature = "webrtc")]
@@ -1902,6 +1903,7 @@ struct PendingIncomingTransfer {
 struct PendingRemoteControl {
     sender_device_id: Option<String>,
     sender_device_name: Option<String>,
+    clipboard: bool,
     decision_tx: tokio::sync::oneshot::Sender<bool>,
     notification_id: String,
 }
@@ -3841,27 +3843,43 @@ fn present_remote_control_dialog(
         (
             entry.sender_device_id.clone(),
             entry.sender_device_name.clone(),
+            entry.clipboard,
         )
     });
-    let Some((sender_device_id, sender_device_name)) = entry else {
+    let Some((sender_device_id, sender_device_name, clipboard)) = entry else {
         return;
     };
 
     parent.present();
 
+    use skybridge_ui::utils::localized_text as tr;
     let sender = sender_device_name
         .or(sender_device_id)
-        .unwrap_or_else(|| "Unknown device".to_string());
-    let details = format!(
-        "{} wants to control this device. Verified fingerprint matches trusted peer.",
-        sender
-    );
+        .unwrap_or_else(|| tr("未知设备", "Unknown device", "不明な端末").into());
+    let description = if clipboard {
+        tr(
+            "此设备请求键鼠控制，并双向同步新复制的文字和图片。",
+            "This device is requesting keyboard and mouse control and two-way sharing of newly copied text and images.",
+            "この端末がキーとマウスの操作、新しくコピーしたテキストと画像の双方向共有を要求しています。",
+        )
+    } else {
+        tr(
+            "此设备请求使用键盘和鼠标控制本机。",
+            "This device is requesting keyboard and mouse control.",
+            "この端末がキーとマウスの操作を要求しています。",
+        )
+    };
+    let details = format!("{sender}\n{description}");
     *active_prompt.borrow_mut() = ActivePrompt::RemoteReview { prompt_id };
     prompt_overlay.configure(
-        "Remote Control Request",
+        tr(
+            "远程控制请求",
+            "Remote control request",
+            "リモート操作の要求",
+        ),
         &details,
-        "Decline",
-        "Allow",
+        tr("仅查看", "View only", "閲覧のみ"),
+        tr("允许", "Allow", "許可"),
         false,
     );
     prompt_overlay.show();
@@ -10465,6 +10483,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         prompt_id,
                         sender_device_id,
                         sender_device_name,
+                        clipboard,
                         decision_tx,
                     } => {
                         let notification_id = format!("remote-control-{prompt_id}");
@@ -10477,28 +10496,34 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             .clone()
                             .or(sender_device_id.clone())
                             .unwrap_or_else(|| "Unknown device".to_string());
-                        let body = format!("Remote control request from {}", sender);
+                        use skybridge_ui::utils::localized_text as tr;
+                        let title = if clipboard {
+                            tr("控制与剪贴板请求", "Control and clipboard request", "操作とクリップボードの要求")
+                        } else {
+                            tr("远程控制请求", "Remote control request", "リモート操作の要求")
+                        };
 
                         pending_remote.borrow_mut().insert(
                             prompt_id.clone(),
                             PendingRemoteControl {
                                 sender_device_id,
                                 sender_device_name,
+                                clipboard,
                                 decision_tx,
                                 notification_id: notification_id.clone(),
                             },
                         );
 
                         let target = prompt_id.to_variant();
-                        let notif = gio::Notification::new("Remote control request");
-                        notif.set_body(Some(&body));
+                        let notif = gio::Notification::new(title);
+                        notif.set_body(Some(&sender));
                         notif.add_button_with_target_value(
-                            "Review",
+                            tr("查看请求", "Review", "確認"),
                             "app.remote-review",
                             Some(&target),
                         );
                         notif.add_button_with_target_value(
-                            "Decline",
+                            tr("仅查看", "View only", "閲覧のみ"),
                             "app.remote-decline",
                             Some(&target),
                         );

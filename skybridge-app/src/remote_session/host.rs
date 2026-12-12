@@ -15,6 +15,46 @@ use skybridge_core::webrtc::{
 };
 use tokio::sync::watch;
 
+const DESKTOP_DECISION_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenApproval {
+    Declined,
+    View,
+    Control,
+}
+
+impl ScreenApproval {
+    fn accept(
+        self,
+        config: &StreamConfigurationWire,
+        ack: &mut StreamConfigurationAckWire,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Declined => Err("a declined screen cannot be acknowledged".into()),
+            Self::View => {
+                ack.keyboard_code_namespace = None;
+                ack.control_access = Some(skybridge_core::webrtc::RemoteControlAccessWire {
+                    version: 1,
+                    revision: 1,
+                    role: "observer".into(),
+                    lease: None,
+                });
+                Ok(false)
+            }
+            Self::Control => {
+                if config.keyboard_code_namespace.as_deref()
+                    != Some(skybridge_core::remote::keyboard::KEYBOARD_NAMESPACE)
+                {
+                    return Err("the viewer has not negotiated physical input".into());
+                }
+                ack.keyboard_code_namespace = config.keyboard_code_namespace.clone();
+                Ok(config.clipboard_sync_enabled)
+            }
+        }
+    }
+}
+
 enum HostInput {
     Key(KeyboardEventWire),
     Mouse(MouseEventWire),
@@ -27,7 +67,7 @@ pub(super) struct Host {
     commands: mpsc::Sender<InputRequest>,
     stop: watch::Sender<bool>,
     activate: watch::Sender<bool>,
-    ready: oneshot::Receiver<Result<bool, String>>,
+    ready: oneshot::Receiver<Result<ScreenApproval, String>>,
     worker: Option<tokio::task::JoinHandle<Result<(), String>>>,
     staged: StreamConfigurationNegotiator,
     config: StreamConfigurationWire,
@@ -130,11 +170,12 @@ impl SessionRemote {
             return Err("viewer audio preparation is still active".into());
         }
         let settings = state.runtime_settings.require_current()?;
-        if !settings.remote_desktop.allow_screen_sharing {
-            return Err("local screen sharing is disabled".into());
-        }
-        if config.clipboard_sync_enabled && !clipboard_allowed(&settings) {
-            return Err("local clipboard synchronization is disabled".into());
+        if !config.is_stop_request() && !settings.remote_desktop.allow_screen_sharing {
+            // Stop only the requested screen. Other room services retain
+            // their own authorization and completion rules.
+            send_screen_stop(handle).await?;
+            self.entry.snapshot.lock().status = "本机已关闭屏幕共享".into();
+            return Ok(());
         }
         if config.audio_redirection_enabled == Some(true)
             && !settings.remote_desktop.audio_redirection
@@ -174,6 +215,7 @@ impl SessionRemote {
             } => {
                 if let Some(host) = self.host.as_ref()
                     && !host.committed
+                    && !stop_requested
                 {
                     if host.config == config {
                         return Ok(());
@@ -226,12 +268,22 @@ impl SessionRemote {
         };
         if !host.committed {
             match host.ready.try_recv() {
-                Ok(Ok(input)) => {
+                Ok(Ok(ScreenApproval::Declined)) => {
+                    self.close_host().await?;
+                    send_screen_stop(handle).await?;
+                    self.entry.snapshot.lock().status = "本次未共享屏幕".into();
+                    return Ok(());
+                }
+                Ok(Ok(approval)) => {
                     super::super::exact_trusted_webrtc_peer(handle, state).await?;
-                    if input {
-                        host.acknowledgement.keyboard_code_namespace =
-                            host.config.keyboard_code_namespace.clone();
+                    let settings = state.runtime_settings.require_current()?;
+                    if !still_allowed(&settings, &host.config, approval) {
+                        self.close_host().await?;
+                        send_screen_stop(handle).await?;
+                        self.entry.snapshot.lock().status = "本次共享权限已变更".into();
+                        return Ok(());
                     }
+                    let clipboard = approval.accept(&host.config, &mut host.acknowledgement)?;
                     send(
                         handle,
                         RemoteMessageTypeWire::StreamConfigurationAck,
@@ -247,8 +299,15 @@ impl SessionRemote {
                         .checked_add(1)
                         .ok_or("stream generation exhausted")?;
                     snapshot.revision = TrustStore::revision();
-                    snapshot.clipboard = host.config.clipboard_sync_enabled;
-                    snapshot.status = "正在共享本机屏幕".into();
+                    snapshot.clipboard = clipboard;
+                    snapshot.status = if clipboard {
+                        "正在共享屏幕、控制和剪贴板"
+                    } else if approval == ScreenApproval::Control {
+                        "正在共享屏幕并允许控制"
+                    } else {
+                        "正在共享屏幕，仅限查看"
+                    }
+                    .into();
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -329,7 +388,26 @@ fn scale_frame(mut frame: CapturedFrame, size: (u32, u32)) -> Result<CapturedFra
     Ok(frame)
 }
 
+// Capture backends number their own samples differently. The desktop
+// protocol counts only emitted pictures, starting at one in each stream.
+#[derive(Default)]
+struct PictureSequence(u64);
+
+impl PictureSequence {
+    fn advance(&mut self, sync: bool) -> Result<u64, String> {
+        if self.0 == 0 && !sync {
+            return Err("desktop did not begin with a complete keyframe".into());
+        }
+        self.0 = self
+            .0
+            .checked_add(1)
+            .ok_or("desktop frame sequence exhausted")?;
+        Ok(self.0)
+    }
+}
+
 struct Resources {
+    pictures: PictureSequence,
     capturer: ScreenCapturer,
     frames: mpsc::Receiver<CapturedFrame>,
     encoder: UnifiedEncoder,
@@ -477,20 +555,43 @@ impl Resources {
         Ok(())
     }
 }
+fn can_control(settings: &crate::AppSettings, config: &StreamConfigurationWire) -> bool {
+    settings.remote_desktop.allow_control
+        && config.keyboard_code_namespace.as_deref()
+            == Some(skybridge_core::remote::keyboard::KEYBOARD_NAMESPACE)
+        && (!config.clipboard_sync_enabled || clipboard_allowed(settings))
+}
+
+fn still_allowed(
+    settings: &crate::AppSettings,
+    config: &StreamConfigurationWire,
+    decision: ScreenApproval,
+) -> bool {
+    settings.remote_desktop.allow_screen_sharing
+        && (decision == ScreenApproval::View
+            || (decision == ScreenApproval::Control && can_control(settings, config)))
+        && (config.audio_redirection_enabled != Some(true)
+            || settings.remote_desktop.audio_redirection)
+}
+
 async fn approve(
     config: &StreamConfigurationWire,
     state: &super::super::WebRtcSessionState,
     handle: &Arc<WebRtcCrossNetworkHandle>,
     stopped: &mut watch::Receiver<bool>,
-) -> Result<bool, String> {
+) -> Result<ScreenApproval, String> {
     let peer = super::super::exact_trusted_webrtc_peer(handle, state).await?;
     let settings = state.runtime_settings.require_current()?;
-    let input = settings.remote_desktop.allow_control
-        && config.keyboard_code_namespace.as_deref()
-            == Some(skybridge_core::remote::keyboard::KEYBOARD_NAMESPACE);
-    if !settings.remote_desktop.require_confirmation {
-        return Ok(input);
+    let input = can_control(&settings, config);
+    if !settings.remote_desktop.require_confirmation && !(input && config.clipboard_sync_enabled) {
+        return Ok(if input {
+            ScreenApproval::Control
+        } else {
+            ScreenApproval::View
+        });
     }
+    // The second decision uses the time left on this invitation.
+    let deadline = tokio::time::Instant::now() + DESKTOP_DECISION_TIMEOUT;
     let id = super::super::new_local_prompt_id();
     let (decision_tx, decision) = oneshot::channel();
     state
@@ -505,14 +606,14 @@ async fn approve(
         decision,
         Some(stopped),
         &state.runtime_settings,
-        tokio::time::Instant::now() + super::super::INBOUND_APPROVAL_DEADLINE,
+        deadline,
     )
     .await;
     let _ = state
         .ui_tx
         .try_send(super::super::UiEvent::ScreenSharingDismissed { connection_id: id });
-    if !result? {
-        return Err("local user declined screen sharing".into());
+    if *stopped.borrow() || !result? {
+        return Ok(ScreenApproval::Declined);
     }
     if input {
         let id = super::super::new_local_prompt_id();
@@ -523,6 +624,7 @@ async fn approve(
                 prompt_id: id.clone(),
                 sender_device_id: Some(peer.device_id),
                 sender_device_name: None,
+                clipboard: config.clipboard_sync_enabled,
                 decision_tx,
             })
             .map_err(|_| "input permission UI is unavailable")?;
@@ -530,21 +632,26 @@ async fn approve(
             decision,
             Some(stopped),
             &state.runtime_settings,
-            tokio::time::Instant::now() + super::super::INBOUND_APPROVAL_DEADLINE,
+            deadline,
         )
         .await;
         let _ = state
             .ui_tx
             .try_send(super::super::UiEvent::RemoteControlDismissed { prompt_id: id });
-        return result;
+        if *stopped.borrow() {
+            return Ok(ScreenApproval::Declined);
+        }
+        if result? {
+            return Ok(ScreenApproval::Control);
+        }
     }
-    Ok(false)
+    Ok(ScreenApproval::View)
 }
 struct WorkerControl {
     inputs: mpsc::Receiver<InputRequest>,
     stopped: watch::Receiver<bool>,
     activated: watch::Receiver<bool>,
-    ready: Option<oneshot::Sender<Result<bool, String>>>,
+    ready: Option<oneshot::Sender<Result<ScreenApproval, String>>>,
 }
 async fn run_host(
     config: StreamConfigurationWire,
@@ -553,16 +660,32 @@ async fn run_host(
     mut control: WorkerControl,
     #[cfg(feature = "audio")] media: MediaAccess,
 ) -> Result<(), String> {
+    let approval = match approve(&config, &state, &handle, &mut control.stopped).await {
+        Ok(ScreenApproval::Declined) => {
+            if let Some(ready) = control.ready.take() {
+                let _ = ready.send(Ok(ScreenApproval::Declined));
+            }
+            return Ok(());
+        }
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(ready) = control.ready.take() {
+                let _ = ready.send(Err(error.clone()));
+            }
+            return Err(error);
+        }
+    };
     let preparation = prepare(
         &config,
         &handle,
         &state,
         &mut control.stopped,
+        approval,
         #[cfg(feature = "audio")]
         media,
     )
     .await;
-    let (mut resources, first, input_allowed) = match preparation {
+    let (mut resources, first) = match preparation {
         Ok(resources) => resources,
         Err(error) => {
             if let Some(ready) = control.ready.take() {
@@ -572,7 +695,7 @@ async fn run_host(
         }
     };
     if let Some(ready) = control.ready.take() {
-        let _ = ready.send(Ok(input_allowed));
+        let _ = ready.send(Ok(approval));
     }
     let result = host_loop(&config, &handle, &state, &mut resources, first, control).await;
     let cleanup = resources.close().await;
@@ -586,13 +709,15 @@ async fn prepare(
     handle: &Arc<WebRtcCrossNetworkHandle>,
     state: &super::super::WebRtcSessionState,
     stopped: &mut watch::Receiver<bool>,
+    approval: ScreenApproval,
     #[cfg(feature = "audio")] media: MediaAccess,
-) -> Result<(Resources, CapturedFrame, bool), String> {
-    let input_allowed = approve(config, state, handle, stopped).await?;
+) -> Result<(Resources, CapturedFrame), String> {
+    super::super::exact_trusted_webrtc_peer(handle, state).await?;
+    let input_allowed = approval == ScreenApproval::Control;
     let settings = state.runtime_settings.require_current()?;
     if state.closed.load(Ordering::Acquire)
         || *stopped.borrow()
-        || !settings.remote_desktop.allow_screen_sharing
+        || !still_allowed(&settings, config, approval)
     {
         return Err("screen sharing permission was revoked".into());
     }
@@ -642,7 +767,7 @@ async fn prepare(
             Err(cleanup) => format!("{error}; {cleanup}"),
         });
     }
-    Ok((resources, first, input_allowed))
+    Ok((resources, first))
 }
 
 // Both approved carriers use the same capture session, pixel limits, physical
@@ -790,6 +915,7 @@ async fn prepare_capture(
         }
     };
     let mut resources = Resources {
+        pictures: PictureSequence::default(),
         capturer,
         frames,
         encoder,
@@ -830,7 +956,6 @@ async fn encode_capture(
     frame: CapturedFrame,
     config: &StreamConfigurationWire,
     video_policy: &skybridge_ui::settings::RemoteDesktopSettings,
-    sequence: u64,
     pacing: &mut delivery::FrameDelivery,
 ) -> Result<Option<ScreenDataWire>, String> {
     if (frame.width, frame.height) != (resources.geometry.2, resources.geometry.3) {
@@ -885,7 +1010,7 @@ async fn encode_capture(
         timestamp: now()?,
         format: Some("h264".into()),
         is_sync_frame: Some(encoded.is_keyframe),
-        sequence_number: Some(sequence),
+        sequence_number: Some(resources.pictures.advance(encoded.is_keyframe)?),
     };
     Ok(Some(payload))
 }
@@ -907,7 +1032,6 @@ async fn host_loop(
     if let Some((audio, _)) = resources.audio.as_ref() {
         audio.activate().map_err(|e| e.to_string())?;
     }
-    let mut sequence = first.frame_number;
     let mut pacing = delivery::FrameDelivery::new(std::time::Instant::now());
     let mut video_policy = state.runtime_settings.require_current()?.remote_desktop;
     let mut pending = Some(first);
@@ -922,8 +1046,8 @@ async fn host_loop(
             _ = policy.tick() => {
                 super::super::exact_trusted_webrtc_peer(handle,state).await?;
                 let settings = state.runtime_settings.require_current()?;
-                if !settings.remote_desktop.allow_screen_sharing || (resources.input.is_some() && !settings.remote_desktop.allow_control)
-                    || (config.clipboard_sync_enabled && !clipboard_allowed(&settings)) { return Err("host permission was revoked".into()); }
+                let role=if resources.input.is_some(){ScreenApproval::Control}else{ScreenApproval::View};
+                if !still_allowed(&settings,config,role) { return Err("host permission was revoked".into()); }
                 video_policy = settings.remote_desktop;
                 #[cfg(feature="audio")]
                 if let Some((audio,transcript)) = resources.audio.as_ref() {
@@ -940,12 +1064,11 @@ async fn host_loop(
             }
             frame = async { match pending.take() { Some(frame) => Some(frame), None => resources.frames.recv().await } } => {
                 let frame = frame.ok_or("capture frame stream ended unexpectedly")?;
-                let Some(payload) = encode_capture(resources,frame,config,&video_policy,sequence,&mut pacing).await? else{continue;};
+                let Some(payload) = encode_capture(resources,frame,config,&video_policy,&mut pacing).await? else{continue;};
                 if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) { return Ok(()); }
                 let sent_at = std::time::Instant::now();
                 let bytes = send_counted(handle, RemoteMessageTypeWire::ScreenData, &payload).await?;
                 pacing.delivered(sent_at,std::time::Instant::now(),bytes,video_policy.bandwidth_limit_mbps,video_policy.adaptive_bandwidth,resources.encoder.config().framerate);
-                sequence = sequence.checked_add(1).ok_or("screen sequence exhausted")?;
             }
         }
     }
@@ -954,6 +1077,79 @@ async fn host_loop(
 #[cfg(test)]
 mod video_size_tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_or_view_only_decision_never_commits_input_or_clipboard() {
+        let config = StreamConfigurationWire::viewer(30, true, 100.);
+        let mut ack = StreamConfigurationAckWire::accepting(
+            &config,
+            config.stream_configuration_transaction.unwrap(),
+            101.,
+        );
+        ack.keyboard_code_namespace = None;
+        assert!(ScreenApproval::Declined.accept(&config, &mut ack).is_err());
+        assert!(ack.keyboard_code_namespace.is_none());
+        assert!(!ScreenApproval::View.accept(&config, &mut ack).unwrap());
+        assert!(!ack.validate_request(&config).unwrap());
+        let role = ack.control_access.as_ref().unwrap();
+        assert_eq!(role.role, "observer");
+        assert!(role.lease.is_none());
+        let json = serde_json::to_value(&ack).unwrap();
+        assert!(json.get("keyboardCodeNamespace").is_none());
+        assert_eq!(json["controlAccess"]["role"], "observer");
+    }
+
+    #[test]
+    fn controller_needs_the_negotiated_keyboard_and_continuing_local_permission() {
+        let mut settings = crate::AppSettings::default();
+        settings.remote_desktop.allow_screen_sharing = true;
+        settings.remote_desktop.allow_control = true;
+        let mut config = StreamConfigurationWire::viewer(30, false, 100.);
+        let mut ack = StreamConfigurationAckWire::accepting(
+            &config,
+            config.stream_configuration_transaction.unwrap(),
+            101.,
+        );
+        assert!(still_allowed(&settings, &config, ScreenApproval::Control));
+        assert!(!ScreenApproval::Control.accept(&config, &mut ack).unwrap());
+        assert!(ack.validate_request(&config).unwrap());
+        settings.remote_desktop.allow_control = false;
+        assert!(!still_allowed(&settings, &config, ScreenApproval::Control));
+        assert!(still_allowed(&settings, &config, ScreenApproval::View));
+        settings.remote_desktop.allow_control = true;
+        config.clipboard_sync_enabled = true;
+        settings
+            .device
+            .capabilities
+            .retain(|cap| *cap != skybridge_core::discovery::DeviceCapability::Clipboard);
+        assert!(!can_control(&settings, &config));
+        assert!(still_allowed(&settings, &config, ScreenApproval::View));
+        settings
+            .device
+            .capabilities
+            .push(skybridge_core::discovery::DeviceCapability::Clipboard);
+        assert!(can_control(&settings, &config));
+        assert!(ScreenApproval::Control.accept(&config, &mut ack).unwrap());
+        config.keyboard_code_namespace = None;
+        assert!(!can_control(&settings, &config));
+        assert!(ScreenApproval::Control.accept(&config, &mut ack).is_err());
+        settings.remote_desktop.allow_screen_sharing = false;
+        assert!(!still_allowed(&settings, &config, ScreenApproval::View));
+        assert!(!still_allowed(&settings, &config, ScreenApproval::Declined));
+    }
+
+    #[test]
+    fn a_new_encoded_stream_starts_with_sync_picture_one_and_never_wraps() {
+        let mut sequence = PictureSequence::default();
+        assert!(sequence.advance(false).is_err());
+        assert_eq!(sequence.advance(true).unwrap(), 1);
+        assert_eq!(sequence.advance(false).unwrap(), 2);
+        assert_eq!(sequence.advance(true).unwrap(), 3);
+        assert_eq!(PictureSequence::default().advance(true).unwrap(), 1);
+        let mut full = PictureSequence(u64::MAX);
+        assert!(full.advance(true).is_err());
+        assert_eq!(full.0, u64::MAX);
+    }
 
     #[test]
     fn output_caps_preserve_the_monitor_aspect_ratio_and_never_upscale() {

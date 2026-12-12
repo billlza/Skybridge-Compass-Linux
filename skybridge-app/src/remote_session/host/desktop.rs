@@ -7,7 +7,6 @@ use skybridge_ui::settings::RemoteDesktopSettings;
 pub(in crate::remote_session) struct DesktopMedia {
     resources: Resources,
     first: Option<CapturedFrame>,
-    sequence: u64,
     pacing: delivery::FrameDelivery,
 }
 
@@ -26,7 +25,6 @@ impl DesktopMedia {
         Ok(Self {
             resources,
             first: Some(first),
-            sequence: 1,
             pacing: delivery::FrameDelivery::new(std::time::Instant::now()),
         })
     }
@@ -48,25 +46,7 @@ impl DesktopMedia {
         config: &StreamConfigurationWire,
         policy: &RemoteDesktopSettings,
     ) -> Result<Option<ScreenDataWire>, String> {
-        let screen = encode_capture(
-            &mut self.resources,
-            frame,
-            config,
-            policy,
-            self.sequence,
-            &mut self.pacing,
-        )
-        .await?;
-        if let Some(picture) = &screen {
-            if self.sequence == 1 && picture.is_sync_frame != Some(true) {
-                return Err("desktop did not begin with a complete keyframe".into());
-            }
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or("desktop frame sequence exhausted")?;
-        }
-        Ok(screen)
+        encode_capture(&mut self.resources, frame, config, policy, &mut self.pacing).await
     }
 
     pub(in crate::remote_session) fn request_refresh(&mut self) {

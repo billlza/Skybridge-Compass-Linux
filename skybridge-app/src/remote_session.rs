@@ -486,11 +486,7 @@ impl SessionRemote {
             None => return Err("unsolicited stream acknowledgement".into()),
         };
         let keyboard = ack.validate_request(config).map_err(str::to_string)?;
-        let clipboard = config.clipboard_sync_enabled
-            && ack
-                .control_access
-                .as_ref()
-                .is_none_or(|access| access.role == "controller");
+        let clipboard = config.clipboard_sync_enabled && keyboard;
         let (config, _) = self
             .pending
             .take()
@@ -542,7 +538,8 @@ impl SessionRemote {
             .is_some_and(|(_, deadline)| tokio::time::Instant::now() >= *deadline)
         {
             self.stop(handle).await?;
-            return Err("remote stream acknowledgement timed out".into());
+            self.entry.snapshot.lock().status = "远程屏幕请求超时".into();
+            return Ok(());
         }
         if self.committed.is_some() {
             super::exact_trusted_webrtc_peer(handle, state).await?;
@@ -590,11 +587,7 @@ impl SessionRemote {
         self.close_host().await?;
         #[cfg(feature = "audio")]
         self.close_audio().await?;
-        let mut config = StreamConfigurationWire::viewer(1, false, now()?);
-        config.target_frame_rate = 0;
-        config.screen_frame_transport = Some("stopped".into());
-        config.refresh_strategy = Some("stop".into());
-        send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await
+        send_screen_stop(handle).await
     }
     fn retire(&mut self) {
         self.last_source_pointer = None;
@@ -634,6 +627,13 @@ impl SessionRemote {
         audio_result?;
         Ok(())
     }
+}
+async fn send_screen_stop(handle: &WebRtcCrossNetworkHandle) -> Result<(), String> {
+    let mut config = StreamConfigurationWire::viewer(1, false, now()?);
+    config.target_frame_rate = 0;
+    config.screen_frame_transport = Some("stopped".into());
+    config.refresh_strategy = Some("stop".into());
+    send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await
 }
 fn clipboard_allowed(settings: &super::AppSettings) -> bool {
     settings
