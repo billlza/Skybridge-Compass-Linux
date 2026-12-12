@@ -48,6 +48,16 @@ run_test() {
     grep -Fq 'Installed audio profile both, verified 32 FLAC and 24 ALAC PCM pairs, 4 invalid inputs denied' /tmp/audio-result
     grep -Fq 'overlapping_receivers_do_not_alias_a_later_decoder_file ... ok' /tmp/audio-result
     grep -Fq 'compressed_files_use_real_approval_and_receipts_but_never_substitute_for_output ... ok' /tmp/audio-result
+    grep -Fq 'encrypted_mobile_capture_must_pass_roster_and_one_stream_consent ... ok' /tmp/audio-result
+    grep -Fq 'original_wave_has_a_private_receipt_and_never_claims_missing_hardware_playback ... ok' /tmp/audio-result
+    # One live stream, one WAVE and three compressed inputs per suite.
+    test "$(grep -Fc 'Audio MAIN negotiated X25519Aes256GcmEd25519 with Ed25519' /tmp/audio-result)" -eq 5
+    if [[ "$VERSION_ID" == 22.04 ]]; then
+        test "$(grep -Fc 'Audio MAIN negotiated MlKem768Aes256GcmMlDsa65 with MlDsa65' /tmp/audio-result)" -eq 5
+        test "$(grep -Fc 'Audio MAIN negotiated ' /tmp/audio-result)" -eq 10
+    else
+        test "$(grep -Fc 'Audio MAIN negotiated ' /tmp/audio-result)" -eq 5
+    fi
 )
 run_test test_handshake_classic
 case "$VERSION_ID" in

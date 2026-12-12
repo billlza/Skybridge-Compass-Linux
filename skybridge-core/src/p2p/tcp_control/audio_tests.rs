@@ -18,6 +18,20 @@ use uuid::Uuid;
 
 const LIMIT: usize = DEFAULT_MAX_CONTROL_FRAME_SIZE;
 
+// Every supported release must exercise an exact classic connection. On
+// Ubuntu 22+ also keep the exact ML-KEM tests. Derive the expected matrix
+// independently of the driver's current advertisement so omissions fail.
+fn audio_suites() -> &'static [CryptoSuiteId] {
+    if crate::platform::local_ubuntu_version().is_some_and(|v| v.major < 22) {
+        &[CryptoSuiteId::X25519Aes256GcmEd25519]
+    } else {
+        &[
+            CryptoSuiteId::X25519Aes256GcmEd25519,
+            CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
+        ]
+    }
+}
+
 struct Pair {
     channel: CrossNetworkChannel,
     source: Option<(String, SessionKeys, u16)>,
@@ -31,15 +45,15 @@ struct Pair {
     events: mpsc::UnboundedReceiver<TcpControlEvent>,
 }
 impl Pair {
-    async fn open(output: Option<Endpoint>) -> Self {
-        let suite = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+    async fn open(suite: CryptoSuiteId, output: Option<Endpoint>) -> Self {
+        let signature = CryptoSuite::from_id(suite).signature;
         let local = LocalIdentity::generate(Uuid::new_v4().to_string(), &[suite]).unwrap();
         let remote = LocalIdentity::generate(Uuid::new_v4().to_string(), &[suite]).unwrap();
         let authority = |key: &LocalIdentity| {
             ProtocolIdentityBinding::new(
                 key.device_id(),
-                SignatureAlgorithm::MlDsa65,
-                key.signing_public_key(SignatureAlgorithm::MlDsa65).unwrap(),
+                signature,
+                key.signing_public_key(signature).unwrap(),
             )
             .unwrap()
             .account_target()
@@ -82,7 +96,7 @@ impl Pair {
         channel.set_peer_device_id(Some(local.device_id().to_owned()));
         channel.set_peer_kem_public_keys(local.kem_public_key_map());
         channel.set_expected_peer_authority(
-            SignatureAlgorithm::MlDsa65,
+            signature,
             authority(&local).protocol_public_key_fingerprint,
         );
         let extension = SoaExtension {
@@ -121,6 +135,10 @@ impl Pair {
                 }
             }
         };
+        assert_eq!(keys.suite_id(), suite);
+        if std::env::var_os("SKYBRIDGE_TEST_AUDIO_PROFILE").is_some() {
+            println!("Audio MAIN negotiated {suite:?} with {signature:?}");
+        }
         let identity = build_pairing_identity_exchange(
             &remote,
             pair.channel.advertised_pqc_kem_public_keys(),
@@ -281,8 +299,14 @@ impl Pair {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encrypted_mobile_capture_must_pass_roster_and_one_stream_consent() {
+    for &suite in audio_suites() {
+        check_mobile_consent(suite).await;
+    }
+}
+
+async fn check_mobile_consent(suite: CryptoSuiteId) {
     tokio::time::timeout(Duration::from_secs(18), async {
-        let mut pair = Pair::open(None).await;
+        let mut pair = Pair::open(suite, None).await;
         for _ in 0..2 {
             let stream = Uuid::new_v4();
             pair.audio(announcement(stream)).await;
@@ -306,10 +330,16 @@ async fn encrypted_mobile_capture_must_pass_roster_and_one_stream_consent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_playback() {
+    for &suite in audio_suites() {
+        check_wave_receipt(suite).await;
+    }
+}
+
+async fn check_wave_receipt(suite: CryptoSuiteId) {
     use crate::media::playback::tests::{file_accept, original, removed_hardware, removed_stop};
     use crate::transfer::classic::audio::offer_test_original;
     tokio::time::timeout(Duration::from_secs(24), async {
-        let mut pair = Pair::open(Some(removed_hardware())).await;
+        let mut pair = Pair::open(suite, Some(removed_hardware())).await;
         let stream = Uuid::new_v4();
         let transfer = Uuid::new_v4();
         let mut bytes = hex::decode(concat!(
@@ -346,6 +376,12 @@ async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_p
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compressed_files_use_real_approval_and_receipts_but_never_substitute_for_output() {
+    for &suite in audio_suites() {
+        check_compressed_receipts(suite).await;
+    }
+}
+
+async fn check_compressed_receipts(suite: CryptoSuiteId) {
     use crate::media::playback::tests::{file_accept, file_stop, original, removed_hardware};
     use crate::transfer::classic::audio::offer_test_original;
     let fixtures = std::env::var_os("SKYBRIDGE_TEST_AUDIO_FIXTURES")
@@ -359,7 +395,7 @@ async fn compressed_files_use_real_approval_and_receipts_but_never_substitute_fo
             ("flac-decoder-v1/reference-true32-stereo.flac", true, false),
             ("flac-decoder-v1/valid-crc-wrong-pcm-md5.flac", true, true),
         ] {
-            let mut pair = Pair::open(Some(removed_hardware())).await;
+            let mut pair = Pair::open(suite, Some(removed_hardware())).await;
             if let Some(profile) = std::env::var_os("SKYBRIDGE_TEST_AUDIO_PROFILE") {
                 assert_eq!(
                     pair.file_roles,
