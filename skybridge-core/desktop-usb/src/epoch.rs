@@ -4,7 +4,7 @@ use crate::invalid;
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
-    sync::oneshot,
+    sync::{Mutex, oneshot},
     time::{Instant, timeout},
 };
 
@@ -62,6 +62,20 @@ impl Record {
         }
         wire.push(0x7e);
         Ok(wire)
+    }
+
+    // Control and data share the OUT endpoint. Own it through the last
+    // fragment and flush, including time waiting for it in the write budget.
+    async fn write_to(&self, writer: &Mutex<impl AsyncWrite + Unpin>) -> io::Result<()> {
+        let bytes = self.encode()?;
+        timeout(WRITE, async {
+            let mut writer = writer.lock().await;
+            for part in bytes.chunks(MAX) {
+                writer.write_all(part).await?;
+            }
+            writer.flush().await
+        })
+        .await?
     }
 }
 
@@ -253,33 +267,24 @@ impl Client {
             )),
         }
     }
-    async fn send(
+    async fn send_control(
         &mut self,
-        writer: &mut (impl AsyncWrite + Unpin),
+        writer: &Mutex<impl AsyncWrite + Unpin>,
         kind: u8,
         recipient: Nonce,
-        body: Vec<u8>,
     ) -> io::Result<()> {
-        if kind != DATA {
-            self.sent += 1;
-            if self.sent > 64 {
-                return Err(invalid("USB outbound control budget exceeded"));
-            }
+        self.sent += 1;
+        if self.sent > 64 {
+            return Err(invalid("USB outbound control budget exceeded"));
         }
-        let bytes = Record {
+        Record {
             kind,
             sender: self.local,
             recipient,
-            body,
+            body: vec![],
         }
-        .encode()?;
-        timeout(WRITE, async {
-            for part in bytes.chunks(MAX) {
-                writer.write_all(part).await?;
-            }
-            writer.flush().await
-        })
-        .await??;
+        .write_to(writer)
+        .await?;
         if kind == OFFER {
             self.started = true;
         }
@@ -294,22 +299,56 @@ enum Effect {
     Discard,
 }
 
-// A single writer owns the physical link. Inbound frames are not delivered before the
-// matching ACCEPT has actually flushed. Bytes arriving during a write stay in the bounded
-// native reader until the same owner can process them. No dispatch is retried after a write.
+// Keep polling the IN endpoint when OUT is full, and vice versa. The two
+// futures share one owner. A failure or cancellation drops both immediately.
 pub(super) async fn run(
-    mut reader: impl AsyncRead + Unpin,
-    mut writer: impl AsyncWrite + Unpin,
-    mut data: DuplexStream,
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+    data: DuplexStream,
     ready: oneshot::Sender<()>,
+) -> io::Result<()> {
+    let writer = Mutex::new(writer);
+    let (mut outgoing, incoming) = tokio::io::split(data);
+    let (activate, active) = oneshot::channel();
+    let input = receive_records(reader, &writer, incoming, ready, activate);
+    let output = async {
+        // The owner fixes these nonces once. A restart retires this link.
+        let (sender, recipient) = active.await.map_err(|_| io::ErrorKind::Interrupted)?;
+        let mut bytes = [0; MAX];
+        loop {
+            let n = outgoing.read(&mut bytes).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            Record {
+                kind: DATA,
+                sender,
+                recipient,
+                body: bytes[..n].to_vec(),
+            }
+            .write_to(&writer)
+            .await?;
+        }
+    };
+    tokio::select! {
+        result = input => result,
+        result = output => result,
+    }
+}
+
+async fn receive_records(
+    mut reader: impl AsyncRead + Unpin,
+    writer: &Mutex<impl AsyncWrite + Unpin>,
+    mut data: impl AsyncWrite + Unpin,
+    ready: oneshot::Sender<()>,
+    activate: oneshot::Sender<(Nonce, Nonce)>,
 ) -> io::Result<()> {
     let mut nonce = NONE;
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let mut client = Client::new(nonce)?;
-    let mut ready = Some(ready);
+    let mut ready = Some((ready, activate));
     let mut decoder = Decoder::default();
     let mut inbound = [0; MAX];
-    let mut outbound = [0; MAX];
     let deadline = Instant::now() + START;
     let mut next_offer = Instant::now();
     let mut last_input = Instant::now();
@@ -322,48 +361,64 @@ pub(super) async fn run(
         } else {
             next_offer.min(deadline)
         };
-        tokio::select! {
+        let n = tokio::select! {
             biased;
-            _=tokio::time::sleep_until(wake)=>{
-                if client.ready || Instant::now()>=deadline{return Err(io::ErrorKind::TimedOut.into());}
-                tokio::time::timeout_at(deadline,client.send(&mut writer,OFFER,NONE,vec![])).await??;
-                next_offer=Instant::now()+Duration::from_millis(500);
-            }
-            result=reader.read(&mut inbound)=>{
-                let n=result?;
-                if n==0{return Err(io::ErrorKind::UnexpectedEof.into());}
-                if !client.ready{
-                    client.bytes+=n;
-                    if client.bytes>1_048_576{return Err(invalid("USB startup byte limit"));}
+            _ = tokio::time::sleep_until(wake) => {
+                if client.ready || Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
-                for b in &inbound[..n]{
-                    let Some(record)=decoder.feed(*b,!client.ready)? else {continue};
-                    if !client.ready && client.received+decoder.discarded>=128{return Err(invalid("USB startup record limit"));}
-                    match client.accept(record)?{
-                        Effect::Accept(peer)=>{
-                            let end=if client.ready{Instant::now()+WRITE}else{deadline};
-                            tokio::time::timeout_at(end,client.send(&mut writer,ACCEPT,peer,vec![])).await??;
+                tokio::time::timeout_at(deadline, client.send_control(writer, OFFER, NONE)).await??;
+                next_offer = Instant::now() + Duration::from_millis(500);
+                continue;
+            }
+            result = reader.read(&mut inbound) => result?,
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if !client.ready {
+            client.bytes += n;
+            if client.bytes > 1_048_576 {
+                return Err(invalid("USB startup byte limit"));
+            }
+        }
+        for b in &inbound[..n] {
+            let Some(record) = decoder.feed(*b, !client.ready)? else {
+                continue;
+            };
+            if !client.ready && client.received + decoder.discarded >= 128 {
+                return Err(invalid("USB startup record limit"));
+            }
+            match client.accept(record)? {
+                Effect::Accept(peer) => {
+                    let end = if client.ready {
+                        Instant::now() + WRITE
+                    } else {
+                        deadline
+                    };
+                    tokio::time::timeout_at(end, client.send_control(writer, ACCEPT, peer))
+                        .await??;
+                }
+                Effect::Ready => {
+                    if let Some((report, activate)) = ready.take() {
+                        if Instant::now() >= deadline {
+                            return Err(io::ErrorKind::TimedOut.into());
                         }
-                        Effect::Ready=>{
-                            if let Some(report)=ready.take(){
-                                if Instant::now()>=deadline{return Err(io::ErrorKind::TimedOut.into());}
-                                last_input=Instant::now();
-                                report.send(()).map_err(|_|io::ErrorKind::Interrupted)?;
-                            }
-                        }
-                        Effect::Payload(bytes)=>{
-                            last_input=Instant::now();
-                            timeout(WRITE,data.write_all(&bytes)).await??;
-                        }
-                        Effect::Discard=>{}
+                        last_input = Instant::now();
+                        let peer = client
+                            .selected
+                            .ok_or_else(|| invalid("missing active USB generation"))?;
+                        report.send(()).map_err(|_| io::ErrorKind::Interrupted)?;
+                        activate
+                            .send((client.local, peer))
+                            .map_err(|_| io::ErrorKind::Interrupted)?;
                     }
                 }
-            }
-            result=data.read(&mut outbound), if client.ready=>{
-                let n=result?;
-                if n==0{return Ok(());}
-                let peer=client.selected.ok_or_else(||invalid("missing active USB generation"))?;
-                client.send(&mut writer,DATA,peer,outbound[..n].to_vec()).await?;
+                Effect::Payload(bytes) => {
+                    last_input = Instant::now();
+                    timeout(WRITE, data.write_all(&bytes)).await??;
+                }
+                Effect::Discard => {}
             }
         }
     }
@@ -459,6 +514,115 @@ mod tests {
         }
     }
 
+    fn reply(recipient: Nonce, kind: u8, body: Vec<u8>) -> Vec<u8> {
+        Record {
+            sender: [7; 32],
+            recipient,
+            kind,
+            body,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    async fn acknowledge(peer: &mut DuplexStream, decoder: &mut Decoder) -> Nonce {
+        let offer = read(peer, decoder).await;
+        assert_eq!(offer.kind, OFFER);
+        peer.write_all(&reply(offer.sender, SELECT, vec![]))
+            .await
+            .unwrap();
+        let accept = read(peer, decoder).await;
+        assert_eq!(
+            (accept.kind, accept.sender, accept.recipient),
+            (ACCEPT, offer.sender, [7; 32])
+        );
+        offer.sender
+    }
+
+    #[tokio::test]
+    async fn close_retires_pending_writes_before_and_after_ready() {
+        for connected in [false, true] {
+            timeout(Duration::from_secs(3), async {
+                let (physical, mut peer) = tokio::io::duplex(256);
+                let (reader, writer) = tokio::io::split(physical);
+                let (bytes, mut app) = tokio::io::duplex(32768);
+                let (ready, mut notice) = oneshot::channel();
+                app.write_all(&[0x7e; MAX]).await.unwrap();
+                let exchange = async {
+                    let mut decoder = Decoder::default();
+                    let host = acknowledge(&mut peer, &mut decoder).await;
+                    assert_eq!(notice.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                    if connected {
+                        peer.write_all(&reply(host, READY, vec![])).await.unwrap();
+                        (&mut notice).await.unwrap();
+                        assert_eq!(peer.read_u8().await.unwrap(), 0x7e);
+                    }
+                    peer.write_all(&reply(host, CLOSE, vec![])).await.unwrap();
+                    let mut rest = Vec::new();
+                    peer.read_to_end(&mut rest).await.unwrap();
+                    if !connected {
+                        assert!(rest.is_empty());
+                        assert!(notice.await.is_err());
+                    }
+                    assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+                };
+                let (result, ()) = tokio::join!(run(reader, writer, bytes, ready), exchange);
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(error.to_string(), "USB peer closed link");
+            })
+            .await
+            .expect("a closed link must interrupt a pending native write");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_peer_payload_while_native_bulk_write_is_backpressured() {
+        // The two USB bulk endpoints are independent. Force a write to span
+        // multiple native reads and require the incoming direction to progress
+        // before the peer makes any more room on the outgoing endpoint.
+        let (physical, mut peer) = tokio::io::duplex(256);
+        let (reader, writer) = tokio::io::split(physical);
+        let (bytes, mut app) = tokio::io::duplex(32768);
+        let (ready, connected) = oneshot::channel();
+        let exchange = async {
+            let mut decoder = Decoder::default();
+            let host_nonce = acknowledge(&mut peer, &mut decoder).await;
+            peer.write_all(&reply(host_nonce, READY, vec![]))
+                .await
+                .unwrap();
+            connected.await.unwrap();
+
+            let outgoing = vec![0x7d; MAX];
+            let incoming = vec![0x7e; MAX];
+            app.write_all(&outgoing).await.unwrap();
+            let start = peer.read_u8().await.unwrap();
+            assert_eq!(start, 0x7e);
+            assert!(decoder.feed(start, false).unwrap().is_none());
+            peer.write_all(&reply(host_nonce, DATA, incoming.clone()))
+                .await
+                .unwrap();
+            let mut received = vec![0; MAX];
+            app.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, incoming);
+            let mut sent = Vec::new();
+            while sent.len() < outgoing.len() {
+                let next = read(&mut peer, &mut decoder).await;
+                assert_eq!(
+                    (next.kind, next.sender, next.recipient),
+                    (DATA, host_nonce, [7; 32])
+                );
+                sent.extend_from_slice(&next.body);
+            }
+            assert_eq!(sent, outgoing);
+        };
+        tokio::select! {
+            result = run(reader, writer, bytes, ready) => panic!("USB owner stopped during exchange: {result:?}"),
+            () = exchange => {}
+            _ = tokio::time::sleep(WRITE + Duration::from_secs(1)) => panic!("blocked USB read while writing"),
+        }
+    }
+
     #[tokio::test]
     async fn host_opens_one_real_yamux_stream_only_after_ready() {
         timeout(Duration::from_secs(5), async {
@@ -481,44 +645,33 @@ mod tests {
             };
             let server = async {
                 let mut decoder = Decoder::default();
-                let offer = read(&mut peer, &mut decoder).await;
-                assert_eq!(offer.kind, OFFER);
-                let reply = |kind, body| {
-                    Record {
-                        sender: [7; 32],
-                        recipient: offer.sender,
-                        kind,
-                        body,
-                    }
-                    .encode()
-                    .unwrap()
-                };
-                peer.write_all(&reply(SELECT, vec![])).await.unwrap();
-                let accept = read(&mut peer, &mut decoder).await;
-                assert_eq!(
-                    (accept.kind, accept.sender, accept.recipient),
-                    (ACCEPT, offer.sender, [7; 32])
-                );
-                peer.write_all(&reply(READY, vec![])).await.unwrap();
+                let host_nonce = acknowledge(&mut peer, &mut decoder).await;
+                peer.write_all(&reply(host_nonce, READY, vec![]))
+                    .await
+                    .unwrap();
                 let mut bytes = Vec::new();
                 while bytes.len() < 17 {
                     let next = read(&mut peer, &mut decoder).await;
                     assert_eq!(
                         (next.kind, next.sender, next.recipient),
-                        (DATA, offer.sender, [7; 32])
+                        (DATA, host_nonce, [7; 32])
                     );
                     bytes.extend_from_slice(&next.body);
                     while bytes.len() >= 12 && bytes[1] == 2 {
                         let mut pong: Vec<_> = bytes.drain(..12).collect();
                         pong[3] = 2;
-                        peer.write_all(&reply(DATA, pong)).await.unwrap();
+                        peer.write_all(&reply(host_nonce, DATA, pong))
+                            .await
+                            .unwrap();
                     }
                 }
                 assert_eq!(&bytes[..12], &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5]);
                 assert_eq!(&bytes[12..17], b"hello");
                 let mut body = vec![0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 5];
                 body.extend_from_slice(b"world");
-                peer.write_all(&reply(DATA, body)).await.unwrap();
+                peer.write_all(&reply(host_nonce, DATA, body))
+                    .await
+                    .unwrap();
             };
             tokio::join!(host, server);
         })
