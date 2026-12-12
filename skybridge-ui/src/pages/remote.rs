@@ -37,6 +37,8 @@ pub struct RemotePage {
     preview_connection: std::cell::RefCell<Option<String>>,
     session_list: gtk::Box,
     session_search: gtk::SearchEntry,
+    recent_heading: gtk::Label,
+    recent_sessions: gtk::Box,
 }
 
 impl RemotePage {
@@ -146,9 +148,29 @@ impl RemotePage {
         roster_title.add_css_class("heading");
         rail.append(&roster_title);
         rail.append(&session_list);
+        session_search.set_widget_name("remote-session-search");
+        let recent_heading = gtk::Label::builder()
+            .label(utils::localized_text(
+                "最近连接",
+                "Recent connections",
+                "最近の接続",
+            ))
+            .xalign(0.)
+            .visible(false)
+            .build();
+        recent_heading.add_css_class("heading");
+        let recent_sessions = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        recent_sessions.set_widget_name("remote-recent-list");
+        recent_sessions.set_visible(false);
+        rail.append(&recent_heading);
+        rail.append(&recent_sessions);
+        let recent = recent_sessions.downgrade();
         let roster = session_list.downgrade();
         session_search.connect_search_changed(move |entry| {
             if let Some(list) = roster.upgrade() {
+                Self::filter_session_rows(&list, &entry.text());
+            }
+            if let Some(list) = recent.upgrade() {
                 Self::filter_session_rows(&list, &entry.text());
             }
         });
@@ -288,6 +310,8 @@ impl RemotePage {
             preview_connection: std::cell::RefCell::new(None),
             session_list,
             session_search,
+            recent_heading,
+            recent_sessions,
         }
     }
 
@@ -309,15 +333,95 @@ impl RemotePage {
         let mut child = list.first_child();
         while let Some(widget) = child {
             child = widget.next_sibling();
-            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-                let matches = query.is_empty()
-                    || label.text().to_lowercase().contains(&query)
-                    || label
-                        .tooltip_text()
-                        .is_some_and(|s| s.to_lowercase().contains(&query));
-                label.set_visible(matches);
-            }
+            let matches = query.is_empty()
+                || widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().to_lowercase().contains(&query))
+                || widget
+                    .tooltip_text()
+                    .is_some_and(|s| s.to_lowercase().contains(&query));
+            widget.set_visible(matches);
         }
+    }
+
+    /// Retain display text only for confirmed manual sessions in this sign-in.
+    /// Reopening the form grants no reuse of a destination or its credentials.
+    pub fn record_manual_close(
+        &self,
+        title: &str,
+        protocol: &str,
+    ) -> Result<(), gtk::glib::BoolError> {
+        let closed = gtk::glib::DateTime::now_local()?.format("%x %H:%M")?;
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        row.set_widget_name("remote-recent-row");
+        row.set_tooltip_text(Some(&format!("{title} · {protocol} · {closed}")));
+        for value in [title, &format!("{protocol} · {closed}")] {
+            let label = gtk::Label::builder()
+                .label(value)
+                .xalign(0.)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(20)
+                .build();
+            row.append(&label);
+        }
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let reconnect =
+            gtk::Button::with_label(utils::localized_text("重新连接", "Reconnect", "再接続"));
+        reconnect.set_widget_name("remote-recent-open");
+        let open = self.new_connection.downgrade();
+        let selected = row.downgrade();
+        reconnect.connect_clicked(move |_| {
+            if let Some(button) = open.upgrade()
+                && selected.upgrade().is_some_and(|row| row.parent().is_some())
+            {
+                button.emit_clicked();
+            }
+        });
+        let remove = gtk::Button::from_icon_name("edit-delete-symbolic");
+        remove.set_widget_name("remote-recent-remove");
+        let label = utils::localized_text(
+            "从最近连接移除",
+            "Remove from recent connections",
+            "履歴から削除",
+        );
+        remove.set_tooltip_text(Some(label));
+        remove.update_property(&[gtk::accessible::Property::Label(label)]);
+        let list = self.recent_sessions.downgrade();
+        let selected = row.downgrade();
+        let heading = self.recent_heading.downgrade();
+        remove.connect_clicked(move |_| {
+            if let (Some(list), Some(row), Some(title)) =
+                (list.upgrade(), selected.upgrade(), heading.upgrade())
+                && row.parent().is_some()
+            {
+                list.remove(&row);
+                let any = list.first_child().is_some();
+                title.set_visible(any);
+                list.set_visible(any);
+            }
+        });
+        actions.append(&reconnect);
+        actions.append(&remove);
+        row.append(&actions);
+        self.recent_sessions.prepend(&row);
+        // Bound both UI objects and target names retained in memory.
+        if self.recent_sessions.observe_children().n_items() > 32
+            && let Some(oldest) = self.recent_sessions.last_child()
+        {
+            self.recent_sessions.remove(&oldest);
+        }
+        self.recent_heading.set_visible(true);
+        self.recent_sessions.set_visible(true);
+        Self::filter_session_rows(&self.recent_sessions, &self.session_search.text());
+        Ok(())
+    }
+
+    pub fn clear_manual_history(&self) {
+        while let Some(child) = self.recent_sessions.first_child() {
+            self.recent_sessions.remove(&child);
+        }
+        self.recent_heading.set_visible(false);
+        self.recent_sessions.set_visible(false);
     }
 
     /// Update the projection of actual media owners; a paired peer alone is not a stream.

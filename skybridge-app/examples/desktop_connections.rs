@@ -121,6 +121,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drain();
     assert!(password.text().is_empty() && !form.is_visible());
 
+    // UI projection only. A cancelled picker creates no session. Check the
+    // history widget with display-only rows, including two identical names.
+    let remote = ui.remote_page.widget.upcast_ref();
+    let recent = find(remote, "remote-recent-list").ok_or("missing recent connections")?;
+    assert!(recent.first_child().is_none());
+    for i in 0..33 {
+        ui.remote_page
+            .record_manual_close(&format!("Desk {i}"), "VNC · RFB")?;
+    }
+    assert_eq!(recent.observe_children().n_items(), 32);
+    assert!(
+        recent
+            .first_child()
+            .and_then(|row| row.tooltip_text())
+            .is_some_and(|s| s.starts_with("Desk 32 · VNC · RFB · "))
+    );
+    assert!(
+        recent
+            .last_child()
+            .and_then(|row| row.tooltip_text())
+            .is_some_and(|s| s.starts_with("Desk 1 · "))
+    );
+    let search = find(remote, "remote-session-search")
+        .ok_or("session search missing")?
+        .downcast::<gtk::SearchEntry>()
+        .expect("session search type");
+    let latest = recent.first_child().ok_or("empty recent list")?;
+    search.set_text("desk 31");
+    search.emit_by_name::<()>("search-changed", &[]);
+    assert!(!latest.is_visible() && latest.next_sibling().is_some_and(|row| row.is_visible()));
+    search.set_text("");
+    search.emit_by_name::<()>("search-changed", &[]);
+    assert!(latest.is_visible());
+    let reconnect = find(&latest, "remote-recent-open")
+        .ok_or("no reconnect action")?
+        .downcast::<gtk::Button>()
+        .expect("reconnect button");
+    reconnect.emit_clicked();
+    drain();
+    let fresh = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|d| d.is_visible() && find(d.upcast_ref(), "advanced-protocol").is_some())
+        .ok_or("reconnect did not open a form")?;
+    assert_ne!(form, fresh);
+    assert!(
+        field::<gtk::Entry>(&fresh, "advanced-host")
+            .text()
+            .is_empty()
+    );
+    assert!(
+        field::<gtk::Entry>(&fresh, "advanced-user")
+            .text()
+            .is_empty()
+    );
+    assert!(
+        field::<gtk::PasswordEntry>(&fresh, "advanced-password")
+            .text()
+            .is_empty()
+    );
+    assert!(!field::<gtk::CheckButton>(&fresh, "advanced-consent").is_active());
+    assert!(!field::<gtk::Button>(&fresh, "advanced-connect").is_sensitive());
+    fresh.close();
+    ui.remote_page.record_manual_close("Desk 32", "VNC · RFB")?;
+    let remove = find(&latest, "remote-recent-remove")
+        .ok_or("no history removal")?
+        .downcast::<gtk::Button>()
+        .expect("remove button");
+    remove.emit_clicked();
+    assert!(latest.parent().is_none());
+    assert_eq!(recent.observe_children().n_items(), 31);
+    assert!(
+        recent
+            .first_child()
+            .and_then(|row| row.tooltip_text())
+            .is_some_and(|s| s.starts_with("Desk 32 · "))
+    );
+    reconnect.emit_clicked();
+    drain();
+    assert!(
+        !gtk::Window::list_toplevels()
+            .iter()
+            .any(|w| w.is_visible() && find(w, "advanced-protocol").is_some())
+    );
+    controller.stop();
+    assert!(recent.first_child().is_none() && !recent.is_visible());
+    println!(
+        "GTK recent rows, filtering, blank reconnect, exact removal and sign-out cleanup passed"
+    );
+
     ui.view_stack.set_visible_child_name("usb");
     let observed = Rc::new(RefCell::new(None));
     let clicked = observed.clone();

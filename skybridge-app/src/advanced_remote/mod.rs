@@ -54,6 +54,7 @@ struct Active {
     viewer: Rc<Viewer>,
     row: gtk::Box,
     summary: Option<RemoteSessionSummary>,
+    copy: gtk::Button,
 }
 impl Controller {
     pub fn install(
@@ -75,7 +76,7 @@ impl Controller {
             let Some(parent) = owner.0.parent.upgrade() else {
                 return;
             };
-            if let Some(window) = owner.0.form.borrow().upgrade() {
+            if let Some(window) = owner.0.form.borrow().upgrade().filter(|w| w.is_visible()) {
                 window.present();
                 return;
             }
@@ -93,10 +94,27 @@ impl Controller {
         if let Some(form) = self.0.form.borrow().upgrade() {
             form.close();
         }
-        for active in self.0.sessions.borrow().values() {
-            active.viewer.cancel();
-            active.viewer.window.close();
+        // Revoke summaries before the asynchronous native close callbacks run.
+        let viewers: Vec<_> = self
+            .0
+            .sessions
+            .borrow_mut()
+            .values_mut()
+            .map(|active| {
+                active.summary = None;
+                active.row.set_visible(false);
+                active.copy.set_sensitive(false);
+                active.viewer.clone()
+            })
+            .collect();
+        if let Some(page) = self.0.page.upgrade() {
+            page.clear_manual_history();
         }
+        for view in viewers {
+            view.cancel();
+            view.window.close();
+        }
+        self.refresh();
     }
     fn require_account(&self) -> Result<(), String> {
         if self.0.settings.upgrade().is_some_and(|s| s.is_signed_in()) {
@@ -208,7 +226,41 @@ impl Controller {
                 window.close();
             }
         });
+        let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
+        copy.set_widget_name("advanced-copy-info");
+        let label = tr(
+            "复制会话信息",
+            "Copy session info",
+            "セッション情報をコピー",
+        );
+        copy.set_tooltip_text(Some(label));
+        copy.update_property(&[gtk::accessible::Property::Label(label)]);
+        copy.set_sensitive(false);
+        copy.set_visible(target.mode != Mode::Rdp);
+        let owner = Rc::downgrade(&self.0);
+        let selected = key.clone();
+        copy.connect_clicked(move |button| {
+            let Some(owner) = owner.upgrade() else { return };
+            if !owner
+                .settings
+                .upgrade()
+                .is_some_and(|settings| settings.is_signed_in())
+            {
+                return;
+            }
+            let text = owner
+                .sessions
+                .borrow()
+                .get(&selected)
+                .filter(|row| row.copy == *button && !row.viewer.stopping())
+                .and_then(|row| row.summary.as_ref())
+                .map(|summary| format!("{} · {}", summary.title, summary.subtitle));
+            if let Some(text) = text {
+                button.clipboard().set_text(&text);
+            }
+        });
         row.append(&focus);
+        row.append(&copy);
         row.append(&stop);
         page.manual_controls.append(&row);
         self.0.sessions.borrow_mut().insert(
@@ -217,6 +269,7 @@ impl Controller {
                 viewer: viewer.clone(),
                 row,
                 summary: None,
+                copy,
             },
         );
         self.refresh();
@@ -228,8 +281,19 @@ impl Controller {
             } else {
                 owner.interactive(target, &key, title, &viewer).await
             };
-            if let Some(record) = owner.0.sessions.borrow_mut().remove(&key) {
+            let closed = owner.0.sessions.borrow_mut().remove(&key);
+            if let Some(record) = closed {
                 page.manual_controls.remove(&record.row);
+                if let Some(summary) = record.summary
+                    && owner
+                        .0
+                        .settings
+                        .upgrade()
+                        .is_some_and(|settings| settings.is_signed_in())
+                    && let Err(error) = page.record_manual_close(&summary.title, &summary.subtitle)
+                {
+                    owner.problem(&error.to_string());
+                }
             }
             let cancelled = viewer.stopping();
             viewer.window.close();
@@ -378,6 +442,7 @@ impl Controller {
                         Protocol::Ssh => "SSH · PTY",
                     };
                     if let Some(active) = self.0.sessions.borrow_mut().get_mut(key) {
+                        active.copy.set_sensitive(true);
                         active.summary = Some(RemoteSessionSummary {
                             connection_id: key.into(),
                             title: title.clone(),
