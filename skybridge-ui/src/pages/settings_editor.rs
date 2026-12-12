@@ -1849,8 +1849,11 @@ pub(super) fn build(
         handler,
         &status,
     );
+    let retries = adw::PreferencesGroup::new();
+    retries.add_css_class("receive-config");
+    classic.append(&retries);
     number(
-        &classic,
+        &retries,
         tr(
             "中断后自动续传次数",
             "Automatic resume attempts",
