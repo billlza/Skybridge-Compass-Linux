@@ -13,6 +13,8 @@ struct TransferKeyEntry {
     keys: SessionKeys,
     #[cfg(unix)]
     classic: Option<ClassicBinding>,
+    #[cfg(unix)]
+    outbound: OutboundAdmission,
 }
 
 /// Stores PQC session keys per peer for file transfer encryption.
@@ -58,6 +60,8 @@ impl TransferKeyStore {
                 keys,
                 #[cfg(unix)]
                 classic: None,
+                #[cfg(unix)]
+                outbound: OutboundAdmission::Unsent,
             },
         );
         TransferKeyLease {
@@ -105,6 +109,17 @@ impl Drop for TransferKeyLease {
 #[cfg(unix)]
 use super::classic::{ClassicTarget, Route, Session, SessionState};
 
+// A peer can send its own identity before processing ours. The ordered
+// encrypted pong following our declaration proves it has advanced past
+// that declaration on this exact MAIN generation. It grants no file consent.
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum OutboundAdmission {
+    Unsent,
+    Pending(u64),
+    Confirmed,
+}
+
 #[cfg(unix)]
 struct ClassicBinding {
     route: Route,
@@ -140,7 +155,7 @@ impl TransferKeyLease {
         })
     }
 
-    pub(crate) fn bind_classic(&mut self, route: Route) -> std::io::Result<()> {
+    pub(crate) fn bind_classic(&mut self, route: Route) -> std::io::Result<Option<u64>> {
         let store = self
             .store
             .upgrade()
@@ -157,14 +172,39 @@ impl TransferKeyLease {
             .ok_or_else(|| std::io::Error::other("stale classic file authority"))?;
         if let Some(bound) = entry.classic.as_ref() {
             if bound.route.same_offer(&route) {
-                return Ok(());
+                return Ok(None);
             }
             self.generation = uuid::Uuid::new_v4();
             entry.generation = self.generation;
         }
         let (live, _) = tokio::sync::watch::channel(SessionState::Live);
+        let needs_confirmation =
+            route.port.is_some() || matches!(&route.carrier, super::classic::Carrier::Usb(_));
         entry.classic = Some(ClassicBinding { route, live });
-        Ok(())
+        if needs_confirmation && entry.outbound == OutboundAdmission::Unsent {
+            let id = rand::random::<u64>();
+            entry.outbound = OutboundAdmission::Pending(id);
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn confirm_classic_pong(&self, id: u64) -> bool {
+        let Some(store) = self.store.upgrade() else {
+            return false;
+        };
+        let mut entries = store.inner.write();
+        let Some(entry) = entries.get_mut(&self.peer_id) else {
+            return false;
+        };
+        if self.generation != entry.generation
+            || self.connection_id != entry.connection_id
+            || entry.outbound != OutboundAdmission::Pending(id)
+        {
+            return false;
+        }
+        entry.outbound = OutboundAdmission::Confirmed;
+        true
     }
 }
 
@@ -181,6 +221,7 @@ impl TransferKeyStore {
         let entry = entries.get(peer)?;
         let route = &entry.classic.as_ref()?.route;
         (entry.connection_id == connection
+            && entry.outbound == OutboundAdmission::Confirmed
             && matches!(route.carrier, super::classic::Carrier::Usb(_)))
         .then(|| {
             (
@@ -196,6 +237,7 @@ impl TransferKeyStore {
             .inner
             .read()
             .values()
+            .filter(|entry| entry.outbound == OutboundAdmission::Confirmed)
             .filter_map(|entry| {
                 let route = &entry.classic.as_ref()?.route;
                 route.port.map(|_| route.target(entry.generation))
@@ -214,8 +256,12 @@ impl TransferKeyStore {
         let entries = self.inner.read();
         let entry = entries.get(peer)?;
         let bound = entry.classic.as_ref()?;
-        if generation.is_some_and(|id| id != entry.generation)
-            || connection.is_some_and(|id| id != entry.connection_id)
+        // An inbound listener is already protected by its connection ID.
+        // Outbound selections are generation-bound and require the same
+        // readiness check even if a caller retained an old target.
+        if generation.is_some_and(|id| {
+            id != entry.generation || entry.outbound != OutboundAdmission::Confirmed
+        }) || connection.is_some_and(|id| id != entry.connection_id)
         {
             return None;
         }

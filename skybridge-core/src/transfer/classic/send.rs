@@ -289,30 +289,54 @@ impl Session {
                 decision.verify(file, key)?;
             }
         }
-        while attempt.offered < file.file_size {
-            if attempt.offered > 0 && self.route.resume && request.pause.load(Ordering::Acquire) {
-                finish_pause(&mut stream, file, key).await?;
+        // This is a full-duplex connection. A successful write does not
+        // establish that the peer can still return a decision. Observe EOF
+        // and signed refusals throughout pacing, source reads and writes.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let upload = async {
+            while attempt.offered < file.file_size {
+                if attempt.offered > 0 && self.route.resume && request.pause.load(Ordering::Acquire)
+                {
+                    // A pending denial still has a bounded opportunity to
+                    // arrive before orderly EOF. Only ResumeAck proves a prefix.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::timeout(Duration::from_secs(5), writer.shutdown())
+                        .await
+                        .map_err(|_| Error::Interrupted(std::io::ErrorKind::TimedOut.into()))?
+                        .map_err(wire::network_error)?;
+                    self.authorize()?;
+                    return Err(Error::Paused(attempt.offered));
+                }
+                let clear = source.read_chunk(file.chunk_size).await?;
+                let count =
+                    u32::try_from(clear.len()).map_err(|_| Error::Invalid("file chunk size"))?;
+                engine.pace_outbound_chunk(count).await;
                 self.authorize()?;
-                return Err(Error::Paused(attempt.offered));
+                let chunk =
+                    wire::Chunk::seal(attempt.offered / file.chunk_size as u64, &clear, key)?;
+                wire::write(&mut writer, wire::CHUNK, &chunk).await?;
+                attempt.offered += u64::from(count);
+                engine
+                    .report_classic_bytes(&file.transfer_id, attempt.offered)
+                    .await
+                    .map_err(Error::State)?;
             }
-            let clear = source.read_chunk(file.chunk_size).await?;
-            let count =
-                u32::try_from(clear.len()).map_err(|_| Error::Invalid("file chunk size"))?;
-            engine.pace_outbound_chunk(count).await;
-            self.authorize()?;
-            let chunk = wire::Chunk::seal(attempt.offered / file.chunk_size as u64, &clear, key)?;
-            wire::write(&mut stream, wire::CHUNK, &chunk).await?;
-            attempt.offered += u64::from(count);
-            engine
-                .report_classic_bytes(&file.transfer_id, attempt.offered)
-                .await
-                .map_err(Error::State)?;
+            source.finish().await?;
+            Ok::<(), Error>(())
+        };
+        tokio::select! {
+            biased;
+            first = reader.read_u8() => {
+                let first = first.map_err(wire::network_error)?;
+                return premature_receipt(first, &mut reader, file, key).await;
+            }
+            sent = upload => sent?,
         }
-        source.finish().await?;
         self.authorize()?;
         request.completion_attempted.store(true, Ordering::Release);
-        wire::write(&mut stream, wire::COMPLETE, &()).await?;
-        let receipt: wire::Receipt = wire::expect(&mut stream, wire::RECEIPT, 120).await?;
+        wire::write(&mut writer, wire::COMPLETE, &()).await?;
+        let receipt: wire::Receipt = wire::expect(&mut reader, wire::RECEIPT, 120).await?;
         let verified = receipt.verify(file, key);
         self.authorize()?;
         if matches!(verified, Err(Error::Declined(_))) {
@@ -322,38 +346,27 @@ impl Session {
     }
 }
 
-// A peer can refuse an already approved transfer while saving a chunk. Wait
-// briefly for a pending reply before ending the write side. This also separates
-// the last data and EOF for Apple readers that lose a coalesced final callback.
-// Silence is not an acknowledgement: the next signed ResumeAck determines
-// whether a prefix survived and how many bytes can actually be skipped.
-async fn finish_pause(
-    stream: &mut skybridge_desktop_usb::UsbStream,
+// A partial receipt is a protocol failure, never a transport-only retry.
+// A valid denial takes precedence over pause or any later write failure.
+async fn premature_receipt(
+    first: u8,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     file: &Metadata,
     key: &wire::Key,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    const REPLY_WINDOW: Duration = Duration::from_millis(250);
-    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-    if let Ok(read) = tokio::time::timeout(REPLY_WINDOW, stream.read_u8()).await {
-        let first = read.map_err(wire::network_error)?;
-        // Once any byte has arrived we must validate the complete frame.
-        let mut reply = std::io::Cursor::new([first]).chain(&mut *stream);
-        let terminal: wire::Receipt = tokio::time::timeout(
-            CLOSE_TIMEOUT,
-            wire::expect(&mut reply, wire::RECEIPT, CLOSE_TIMEOUT.as_secs()),
-        )
-        .await
-        .map_err(|_| Error::Invalid("incomplete receipt during pause"))?
-        .map_err(|e| match e {
-            Error::Interrupted(cause) => Error::Io(cause),
-            other => other,
-        })?;
-        terminal.verify(file, key)?;
-        return Err(Error::Invalid("receipt arrived before completion"));
-    }
-    tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown())
-        .await
-        .map_err(|_| Error::Interrupted(std::io::ErrorKind::TimedOut.into()))?
-        .map_err(wire::network_error)
+    use tokio::io::AsyncReadExt;
+    const LIMIT: Duration = Duration::from_secs(5);
+    let mut reply = std::io::Cursor::new([first]).chain(stream);
+    let terminal: wire::Receipt = tokio::time::timeout(
+        LIMIT,
+        wire::expect(&mut reply, wire::RECEIPT, LIMIT.as_secs()),
+    )
+    .await
+    .map_err(|_| Error::Invalid("incomplete receipt before completion"))?
+    .map_err(|error| match error {
+        Error::Interrupted(_) => Error::Invalid("incomplete receipt before completion"),
+        other => other,
+    })?;
+    terminal.verify(file, key)?;
+    Err(Error::Invalid("receipt arrived before completion"))
 }

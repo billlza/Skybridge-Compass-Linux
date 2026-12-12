@@ -56,7 +56,11 @@ impl Carrier {
             Self::Network(address) => {
                 let mut address = *address;
                 address.set_port(port);
-                Ok(Box::new(tokio::net::TcpStream::connect(address).await?))
+                let stream = tokio::net::TcpStream::connect(address).await?;
+                // A receiver may report an error after each verified chunk.
+                // Do not strand the end of a paced chunk until the next write.
+                stream.set_nodelay(true)?;
+                Ok(Box::new(stream))
             }
             Self::Usb(link) => link.file(port).await,
         }

@@ -1818,6 +1818,7 @@ impl TcpInboundFrameReader {
 
 #[derive(Default)]
 struct ControlFiles {
+    outbound_deadline: Option<tokio::time::Instant>,
     lease: Option<TransferKeyLease>,
     #[cfg(unix)]
     listener: crate::transfer::classic::Listener,
@@ -2061,8 +2062,19 @@ async fn drive_tcp_control_connection(
             let file_changed = if let Some(store) = transfer_keys.as_ref() {
                 if let (Some(lease), Some(route)) =
                     (files.lease.as_mut(), pending_file_route.take())
+                    && let Some(id) = lease.bind_classic(route)?
                 {
-                    lease.bind_classic(route)?;
+                    // The handshake always sends our identity before reaching
+                    // this branch. Do not let an independent file stream
+                    // overtake peer-side identity processing on MAIN.
+                    let ping = AppMessage::Ping(crate::p2p::PingPayload { id });
+                    let bytes = serde_json::to_vec(&ping).map_err(|error| {
+                        P2PError::Protocol(format!("encode file admission ping: {error}"))
+                    })?;
+                    let sealed = channel.encrypt_app_payload(&bytes)?;
+                    send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
+                    files.outbound_deadline =
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
                 }
                 if let Some((local, peer)) = local_file_address
                     && files
@@ -2109,6 +2121,7 @@ async fn drive_tcp_control_connection(
             first_frame_deadline
         };
         let rekey_deadline = channel.active_rekey_deadline();
+        let outbound_deadline = files.outbound_deadline;
         tokio::select! {
             biased;
             _ = wait_for_tcp_shutdown(&mut shutdown) => {
@@ -2135,6 +2148,13 @@ async fn drive_tcp_control_connection(
                 return Err(P2PError::Timeout {
                     stage: "local TCP peer approval",
                 });
+            }
+            _ = async {
+                if let Some(deadline) = outbound_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if outbound_deadline.is_some() => {
+                return Err(P2PError::Timeout { stage: "remote MAIN identity confirmation" });
             }
             _ = tokio::time::sleep_until(last_authenticated_rx + crate::p2p::AUTHENTICATED_LIVENESS_TIMEOUT), if established => {
                 files.interrupted().await;
@@ -2484,7 +2504,7 @@ async fn drive_tcp_control_connection(
                             }
 
                             #[cfg(unix)]
-                            { pending_file_route=None; }
+                            { pending_file_route=None; files.outbound_deadline=None; }
                             #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
                             audio.rekey();
                             established_session_keys = Some(keys.clone());
@@ -2725,7 +2745,17 @@ async fn drive_tcp_control_connection(
                                         let sealed = channel.encrypt_app_payload(&bytes)?;
                                         send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
                                     }
-                                    AppMessage::Pong(_) => {}
+                                    AppMessage::Pong(pong) => {
+                                        #[cfg(unix)]
+                                        if let Some(deadline) = files.outbound_deadline {
+                                            if tokio::time::Instant::now() >= deadline {
+                                                return Err(P2PError::Timeout { stage: "remote MAIN identity confirmation" });
+                                            }
+                                            if files.lease.as_ref().is_some_and(|lease| lease.confirm_classic_pong(pong.id)) {
+                                                files.outbound_deadline = None;
+                                            }
+                                        }
+                                    }
                                     AppMessage::Heartbeat(heartbeat) => {
                                         if let Some(claimed_device_id) = heartbeat.device_id
                                             && peer_device_id.as_deref()

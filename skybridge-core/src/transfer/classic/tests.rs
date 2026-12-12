@@ -11,12 +11,12 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc};
 
-fn bind(
+fn register(
     store: &Arc<TransferKeyStore>,
     sender: bool,
     endpoint: Option<SocketAddr>,
     marker: u8,
-) -> TransferKeyLease {
+) -> (TransferKeyLease, Option<u64>) {
     let (local, peer, send, recv, role) = if sender {
         (
             "sender",
@@ -67,8 +67,51 @@ fn bind(
         approval: true,
         resume: true,
     };
-    lease.bind_classic(route).unwrap();
+    let challenge = lease.bind_classic(route).unwrap();
+    (lease, challenge)
+}
+
+fn bind(
+    store: &Arc<TransferKeyStore>,
+    sender: bool,
+    endpoint: Option<SocketAddr>,
+    marker: u8,
+) -> TransferKeyLease {
+    let (lease, challenge) = register(store, sender, endpoint, marker);
+    assert_eq!(endpoint.is_some(), challenge.is_some());
+    if let Some(id) = challenge {
+        assert!(lease.confirm_classic_pong(id));
+    }
     lease
+}
+
+#[test]
+fn outbound_requires_its_own_post_identity_pong_and_rekey_does_not_inherit_it() {
+    let store = Arc::new(TransferKeyStore::new());
+    let endpoint = Some("127.0.0.1:32119".parse().unwrap());
+    let (old, first) = register(&store, true, endpoint, 30);
+    let first = first.unwrap();
+    assert!(store.classic_targets().is_empty());
+    assert!(!old.confirm_classic_pong(first ^ 1));
+    assert!(store.classic_targets().is_empty());
+    assert!(old.confirm_classic_pong(first));
+    assert!(!old.confirm_classic_pong(first));
+    let offered = store.classic_targets().remove(0);
+    let (current, second) = register(&store, true, endpoint, 31);
+    let second = second.unwrap();
+    assert!(store.classic_targets().is_empty());
+    assert!(!old.confirm_classic_pong(second));
+    drop(old);
+    assert!(
+        store
+            .classic_session(&offered.device_id, Some(offered.generation), None)
+            .is_none()
+    );
+    assert!(store.classic_targets().is_empty());
+    assert!(current.confirm_classic_pong(second));
+    assert_ne!(store.classic_targets()[0].generation, offered.generation);
+    drop(current);
+    assert!(store.classic_targets().is_empty());
 }
 
 #[tokio::test]
@@ -416,11 +459,12 @@ async fn pause_does_not_hide_a_signed_rejection_or_accept_a_premature_receipt() 
                 &key,
             )
             .unwrap();
+            // Send during the pause window, after proving a chunk was received.
+            let sent: wire::Chunk = wire::expect(&mut stream, wire::CHUNK, 2).await.unwrap();
+            assert_eq!(sent.open(&file, 0, &key).unwrap().len(), 65536);
             wire::write(&mut stream, wire::RECEIPT, &receipt)
                 .await
                 .unwrap();
-            let sent: wire::Chunk = wire::expect(&mut stream, wire::CHUNK, 2).await.unwrap();
-            assert_eq!(sent.open(&file, 0, &key).unwrap().len(), 65536);
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(
@@ -436,5 +480,89 @@ async fn pause_does_not_hide_a_signed_rejection_or_accept_a_premature_receipt() 
             "{error}"
         );
         assert!(!attempt.can_continue());
+    }
+}
+
+#[tokio::test]
+async fn receiver_half_close_during_send_precedes_completion_and_preserves_only_complete_chunks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for partial in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("early.bin");
+        tokio::fs::write(&source, vec![7u8; 65536 * 8 + 1])
+            .await
+            .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outgoing = Arc::new(TransferKeyStore::new());
+        let _lease = bind(&outgoing, true, Some(tcp.local_addr().unwrap()), 15);
+        let peer = outgoing.classic_targets().remove(0);
+        let engine = FileTransferEngine::with_config(TransferConfig {
+            chunk_size: 65536,
+            rate_limit_mib_per_sec: 1,
+            classic_retries: 0,
+            ..Default::default()
+        });
+        let (_owner, cancelled) = watch::channel(false);
+        let completed = Arc::new(AtomicBool::new(false));
+        let mut attempt = ClassicAttempt::default();
+        let request = ClassicSend {
+            path: source,
+            cancelled,
+            completion_attempted: completed.clone(),
+            pause: Arc::default(),
+        };
+        let receiver = async {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let file: wire::Metadata = wire::expect(&mut stream, wire::METADATA, 2).await.unwrap();
+            let session = outgoing
+                .classic_session(&peer.device_id, Some(peer.generation), None)
+                .unwrap();
+            let key = session.key(&file.transfer_id).unwrap();
+            file.verify(&key).unwrap();
+            wire::write(
+                &mut stream,
+                wire::APPROVAL,
+                &wire::Approval::new(&file, None, &key).unwrap(),
+            )
+            .await
+            .unwrap();
+            let chunk: wire::Chunk = wire::expect(&mut stream, wire::CHUNK, 2).await.unwrap();
+            assert_eq!(
+                chunk.open(&file, 0, &key).unwrap().as_slice(),
+                &[7u8; 65536]
+            );
+            // Keep our read side open. A TCP write can still succeed here,
+            // but no authenticated terminal receipt can follow a half-close.
+            if partial {
+                stream.write_all(&[0]).await.unwrap();
+            }
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            rest.len()
+        };
+        let (result, trailing) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                outgoing.send_classic(&peer, request, &mut attempt, &engine),
+                receiver
+            )
+        })
+        .await
+        .unwrap();
+        let error = result
+            .err()
+            .expect("a half-closed file channel cannot confirm delivery");
+        assert!(
+            !completed.load(Ordering::Acquire),
+            "sent completion after the peer stopped: {error}, trailing bytes {trailing}"
+        );
+        assert_eq!(trailing, 0);
+        assert_eq!(attempt.offered(), 65536);
+        assert_eq!(attempt.can_continue(), !partial);
+        if partial {
+            assert!(error.contains("incomplete receipt"), "{error}");
+        } else {
+            assert!(error.starts_with("file stream interrupted:"), "{error}");
+        }
     }
 }

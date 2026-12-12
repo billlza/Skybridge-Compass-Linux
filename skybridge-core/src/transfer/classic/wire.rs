@@ -134,21 +134,23 @@ pub(super) async fn write(
     kind: u32,
     message: &impl Serialize,
 ) -> Result<()> {
-    let payload = if kind == COMPLETE {
-        Vec::new()
-    } else {
-        serde_json::to_vec(message).map_err(|_| Error::Invalid("file frame encoding failed"))?
-    };
-    check_frame(kind, payload.len())?;
-    let length = u32::try_from(payload.len()).map_err(|_| Error::Invalid("oversized frame"))?;
-    tokio::time::timeout(Duration::from_secs(FRAME_SECS), async {
-        stream.write_u32(kind).await?;
-        stream.write_u32(length).await?;
-        stream.write_all(&payload).await
-    })
-    .await
-    .map_err(|_| network_error(io::ErrorKind::TimedOut.into()))?
-    .map_err(network_error)
+    // Serialize immediately after the length prefix. Splitting the prefix
+    // into separate writes delayed the end of paced file frames on TCP.
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&kind.to_be_bytes());
+    frame.extend_from_slice(&[0; 4]);
+    if kind != COMPLETE {
+        serde_json::to_writer(&mut frame, message)
+            .map_err(|_| Error::Invalid("file frame encoding failed"))?;
+    }
+    let size = frame.len() - 8;
+    check_frame(kind, size)?;
+    let length = u32::try_from(size).map_err(|_| Error::Invalid("oversized frame"))?;
+    frame[4..8].copy_from_slice(&length.to_be_bytes());
+    tokio::time::timeout(Duration::from_secs(FRAME_SECS), stream.write_all(&frame))
+        .await
+        .map_err(|_| network_error(io::ErrorKind::TimedOut.into()))?
+        .map_err(network_error)
 }
 
 pub(super) fn validate_id(id: &str) -> Result<()> {
