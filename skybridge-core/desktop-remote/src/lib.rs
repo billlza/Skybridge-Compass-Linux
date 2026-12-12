@@ -4,9 +4,11 @@
 mod camera;
 #[cfg(feature = "ffi")]
 mod ffi;
+mod metrics;
 mod ssh;
 mod vnc;
 
+pub use metrics::PictureStats;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Error, ErrorKind},
@@ -190,6 +192,7 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    pub stats: Option<PictureStats>,
 }
 pub enum Display {
     Picture(Frame),

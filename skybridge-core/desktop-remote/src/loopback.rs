@@ -231,6 +231,15 @@ async fn vnc_frame_pointer_keyboard_and_disconnect_are_real_wire_operations() {
         let mut actions = [0; 24];
         stream.read_exact(&mut actions).await.unwrap();
         assert_eq!(&actions[10..], &[5, 1, 0, 1, 0, 0, 4, 1, 0, 0, 0, 0, 0, 97]);
+        // One pixel is copied from its neighbour. Only four coordinate
+        // bytes were received, not another eight-byte framebuffer.
+        stream
+            .write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let mut next = [0; 18];
+        stream.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next[10..], &[4, 0, 0, 0, 0, 0, 0, 97]);
     });
     let mut session = Session::start(viewer(port)).unwrap();
     assert!(matches!(
@@ -244,6 +253,7 @@ async fn vnc_frame_pointer_keyboard_and_disconnect_are_real_wire_operations() {
         panic!("wrong display")
     };
     assert_eq!(p.bgra, [12, 35, 59, 255, 129, 150, 10, 255]);
+    assert!(p.stats.is_none());
     let control = session.control();
     control
         .send(Input::Pointer {
@@ -255,6 +265,23 @@ async fn vnc_frame_pointer_keyboard_and_disconnect_are_real_wire_operations() {
     control
         .send(Input::Key {
             down: true,
+            keysym: 97,
+        })
+        .unwrap();
+    let Event::Display(next) = event(&mut session).await else {
+        panic!("no CopyRect update")
+    };
+    let Display::Picture(copy) = &*next else {
+        panic!("wrong display")
+    };
+    assert_eq!(copy.bgra, [129, 150, 10, 255, 129, 150, 10, 255]);
+    let stats = copy.stats.expect("second update provides a sample");
+    assert_eq!(stats.payload_bytes(), 4);
+    assert!(stats.frame_ms() > 0.0 && stats.mbps() > 0.0);
+    assert!((stats.mbps() * stats.frame_ms() * 1000.0 - 32.0).abs() < 1e-7);
+    control
+        .send(Input::Key {
+            down: false,
             keysym: 97,
         })
         .unwrap();

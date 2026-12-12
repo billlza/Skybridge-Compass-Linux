@@ -253,8 +253,15 @@ impl Controller {
                 .borrow()
                 .get(&selected)
                 .filter(|row| row.copy == *button && !row.viewer.stopping())
-                .and_then(|row| row.summary.as_ref())
-                .map(|summary| format!("{} · {}", summary.title, summary.subtitle));
+                .and_then(|row| {
+                    let summary = row.summary.as_ref()?;
+                    let mut text = format!("{} · {}", summary.title, summary.subtitle);
+                    if let Some(reading) = row.viewer.statistics_text() {
+                        text.push('\n');
+                        text.push_str(&reading);
+                    }
+                    Some(text)
+                });
             if let Some(text) = text {
                 button.clipboard().set_text(&text);
             }

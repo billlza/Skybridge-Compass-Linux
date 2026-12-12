@@ -396,6 +396,14 @@
     color: @green_4;
 }
 
+.remote-picture-stats {
+    padding: 9px 12px;
+    border-radius: 10px;
+    color: #ffffff;
+    background-color: rgba(14, 20, 28, 0.86);
+    font-feature-settings: "tnum";
+}
+
 .remote-card .card-icon {
     color: @blue_4;
 }

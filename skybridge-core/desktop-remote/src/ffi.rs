@@ -106,6 +106,30 @@ pub unsafe extern "C" fn sb_remote_read(
     error: *mut u8,
     capacity: usize,
 ) -> i32 {
+    // SAFETY: this entry point preserves the original 9-byte picture header.
+    unsafe { sb_remote_read_measured(handle, output, len, error, capacity, ptr::null_mut()) }
+}
+
+/// Read a picture and its own measurement in one operation, even after a
+/// buffer resize. The output words are payload bytes, elapsed microseconds,
+/// update count and decode microseconds. Zero words mean no sample.
+/// # Safety
+/// The requirements of sb_remote_read apply. If non-null, stats must point to
+/// four writable, aligned u64 words, disjoint from the event and error buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_remote_read_measured(
+    handle: *const Handle,
+    output: *mut u8,
+    len: usize,
+    error: *mut u8,
+    capacity: usize,
+    stats: *mut [u64; 4],
+) -> i32 {
+    // SAFETY: the caller supplies an exclusive buffer or a null pointer.
+    let mut stats = unsafe { stats.as_mut() };
+    if let Some(out) = stats.as_deref_mut() {
+        *out = [0; 4];
+    }
     protect(error, capacity, -1, || {
         let h = unsafe { handle.as_ref() }.ok_or_else(super::closed)?;
         if output.is_null() || len == 0 || len > 40 * 1024 * 1024 {
@@ -147,6 +171,14 @@ pub unsafe extern "C" fn sb_remote_read(
                     dst[1..5].copy_from_slice(&frame.width.to_le_bytes());
                     dst[5..9].copy_from_slice(&frame.height.to_le_bytes());
                     dst[9..n].copy_from_slice(&frame.bgra);
+                    if let (Some(out), Some(sample)) = (stats, frame.stats) {
+                        *out = [
+                            sample.payload_bytes,
+                            sample.interval_us,
+                            sample.updates,
+                            sample.decode_us,
+                        ];
+                    }
                 }
                 n
             }

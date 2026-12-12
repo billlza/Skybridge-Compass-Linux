@@ -1,7 +1,7 @@
 use super::Mode;
 use glib::translate::IntoGlib;
 use gtk4::{self as gtk, gdk, glib, prelude::*};
-use skybridge_desktop_remote::{Control, Display, Input};
+use skybridge_desktop_remote::{Control, Display, Input, PictureStats};
 use skybridge_ui::utils::localized_text as tr;
 use std::{
     cell::{Cell, RefCell},
@@ -21,6 +21,10 @@ pub(super) struct Viewer {
     screen: gtk::Picture,
     terminal: gtk::TextView,
     frame_size: Cell<(u32, u32)>,
+    sample: Cell<Option<(Instant, PictureStats)>>,
+    statistics: gtk::ToggleButton,
+    readout: gtk::Label,
+    sampler: Cell<Option<glib::SourceId>>,
     keys: RefCell<BTreeSet<u32>>,
     mouse: Cell<(u16, u16, u8)>,
     application_cursor: Cell<bool>,
@@ -43,6 +47,18 @@ impl Viewer {
         expand.set_tooltip_text(Some(tr("切换全屏", "Toggle full screen", "全画面切替")));
         expand.set_visible(mode != Mode::Rdp);
         bar.pack_start(&expand);
+        let video = matches!(mode, Mode::Vnc | Mode::Camera);
+        let statistics = gtk::ToggleButton::with_label(tr("性能", "Stats", "統計"));
+        statistics.set_visible(video);
+        statistics.set_sensitive(false);
+        statistics.set_focus_on_click(false);
+        statistics.set_widget_name("advanced-stats");
+        statistics.set_tooltip_text(Some(tr(
+            "显示画面性能",
+            "Show picture statistics",
+            "映像の統計を表示",
+        )));
+        bar.pack_start(&statistics);
         bar.pack_end(&end);
         window.set_titlebar(Some(&bar));
         let status = gtk::Label::builder()
@@ -78,7 +94,23 @@ impl Viewer {
             .build();
         terminal.set_widget_name("advanced-terminal");
         panel.append(&status);
-        panel.append(&screen);
+        let overlay = gtk::Overlay::new();
+        overlay.set_visible(video);
+        overlay.set_child(Some(&screen));
+        let readout = gtk::Label::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .margin_top(12)
+            .margin_end(12)
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .can_target(false)
+            .build();
+        readout.set_widget_name("advanced-stats-readout");
+        readout.add_css_class("remote-picture-stats");
+        overlay.add_overlay(&readout);
+        panel.append(&overlay);
         panel.append(&terminal);
         window.set_child(Some(&panel));
         let (stop, _) = watch::channel(false);
@@ -91,6 +123,10 @@ impl Viewer {
             stop,
             control: RefCell::default(),
             frame_size: Cell::default(),
+            sample: Cell::default(),
+            statistics,
+            readout,
+            sampler: Cell::default(),
             keys: RefCell::default(),
             mouse: Cell::default(),
             application_cursor: Cell::new(false),
@@ -102,6 +138,25 @@ impl Viewer {
                 view.cancel();
             }
             glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.statistics.connect_toggled(move |button| {
+            let Some(view) = weak.upgrade() else { return };
+            view.hide_statistics();
+            if !button.is_active() || view.stopping() {
+                return;
+            }
+            view.refresh_statistics();
+            view.readout.set_visible(true);
+            let weak = Rc::downgrade(&view);
+            let source = glib::timeout_add_local(Duration::from_millis(500), move || {
+                let Some(view) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                view.refresh_statistics();
+                glib::ControlFlow::Continue
+            });
+            view.sampler.set(Some(source));
         });
         let target = viewer.window.downgrade();
         end.connect_clicked(move |_| {
@@ -123,8 +178,62 @@ impl Viewer {
         });
         viewer
     }
+    fn hide_statistics(&self) {
+        if let Some(source) = self.sampler.take() {
+            source.remove();
+        }
+        self.readout.set_visible(false);
+        self.readout.set_text("");
+    }
+
+    pub(super) fn statistics_text(&self) -> Option<String> {
+        let (seen, stats) = self.sample.get()?;
+        if self.stopping() || seen.elapsed() > Duration::from_secs(3) {
+            return None;
+        }
+        let (width, height) = self.frame_size.get();
+        let rate = stats.mbps();
+        let bandwidth = if rate >= 0.1 {
+            format!("{rate:.2} Mbps")
+        } else if rate >= 0.001 {
+            format!("{:.2} kbps", rate * 1000.0)
+        } else {
+            format!("{:.2} bps", rate * 1_000_000.0)
+        };
+        let mut text = format!(
+            "{width} × {height} · {bandwidth}\n{} {:.1} ms",
+            tr("帧间隔", "Frame interval", "フレーム間隔"),
+            stats.frame_ms()
+        );
+        if self.mode == Mode::Camera {
+            text.push_str(&format!(
+                " · {} {:.2} ms",
+                tr("解码", "Decode", "デコード"),
+                stats.decode_ms()
+            ));
+        }
+        Some(text)
+    }
+
+    fn refresh_statistics(&self) {
+        let text = self.statistics_text().unwrap_or_else(|| {
+            tr(
+                "等待新画面…",
+                "Waiting for new frames…",
+                "次の映像を待っています…",
+            )
+            .to_string()
+        });
+        if self.readout.text().as_str() != text {
+            self.readout.set_text(&text);
+        }
+    }
+
     pub fn cancel(&self) {
         self.stop.send_replace(true);
+        self.hide_statistics();
+        self.sample.set(None);
+        self.statistics.set_sensitive(false);
         if let Some(control) = self.control.borrow().as_ref() {
             control.stop();
         }
@@ -134,6 +243,8 @@ impl Viewer {
     }
     pub fn connect(self: &Rc<Self>, control: Control) {
         self.control.replace(Some(control));
+        self.statistics
+            .set_sensitive(matches!(self.mode, Mode::Vnc | Mode::Camera));
         self.status.set_text(if self.mode == Mode::Camera {
             tr("摄像头 · 只读", "Camera · View only", "カメラ · 表示のみ")
         } else {
@@ -230,6 +341,12 @@ impl Viewer {
         match display.as_ref() {
             Display::Picture(frame) => {
                 self.frame_size.set((frame.width, frame.height));
+                let changed = frame.stats != self.sample.get().map(|(_, v)| v);
+                self.sample
+                    .set(frame.stats.map(|stats| (Instant::now(), stats)));
+                if changed && self.statistics.is_active() {
+                    self.refresh_statistics();
+                }
                 let (width, height) = (frame.width, frame.height);
                 let bytes = glib::Bytes::from_owned(Pixels(display));
                 let texture = gdk::MemoryTexture::new(

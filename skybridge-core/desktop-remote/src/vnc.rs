@@ -1,11 +1,15 @@
 //! RFB 3.3/3.7/3.8. Request only encodings handled below. Clipboard and file
 //! extensions are deliberately unavailable; interaction is keyboard and pointer.
 use super::{Display, Frame, Input, Request, Worker, denied, dimensions, invalid};
+use crate::metrics::Meter;
 use des::{
     Des,
     cipher::{BlockCipherEncrypt, KeyInit},
 };
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -23,6 +27,8 @@ struct Buffer {
     height: usize,
     pixels: Vec<u8>,
     valid: bool,
+    update_bytes: usize,
+    meter: Meter,
 }
 impl Buffer {
     fn new(w: u16, h: u16) -> io::Result<Self> {
@@ -36,6 +42,8 @@ impl Buffer {
             height,
             pixels,
             valid: false,
+            update_bytes: 0,
+            meter: Meter::default(),
         })
     }
     fn bounds(&self, x: usize, y: usize, w: usize, h: usize) -> io::Result<()> {
@@ -44,10 +52,13 @@ impl Buffer {
         }
         Ok(())
     }
-    fn frame(&self) -> Frame {
+    fn frame(&mut self) -> Frame {
         Frame {
             width: self.width as u32,
             height: self.height as u32,
+            stats: self
+                .meter
+                .picture(Instant::now(), self.update_bytes, Duration::ZERO),
             bgra: self.pixels.clone(),
         }
     }
@@ -135,7 +146,7 @@ async fn initialize(request: &mut Request) -> io::Result<(TcpStream, Buffer)> {
     timeout(Duration::from_secs(15), async {
         loop {
             if receive(&mut stream, &mut frame).await? {
-                if frame.valid {
+                if frame.valid && frame.update_bytes != 0 {
                     return Ok::<_, io::Error>(());
                 }
                 request_update(&mut stream, &frame, false).await?;
@@ -174,6 +185,7 @@ async fn receive(reader: &mut (impl AsyncRead + Unpin), frame: &mut Buffer) -> i
     reader.read_u8().await?;
     let count = reader.read_u16().await?;
     let mut budget = 64 * 1024 * 1024usize;
+    frame.update_bytes = 0;
     for index in 0..count {
         if index >= 4096 {
             return Err(invalid("Too many VNC rectangles"));
@@ -208,12 +220,15 @@ async fn receive(reader: &mut (impl AsyncRead + Unpin), frame: &mut Buffer) -> i
                         *value = 255;
                     }
                 }
+                frame.update_bytes += w * h * 4;
                 frame.valid = true;
             }
             COPY_RECT if frame.valid => {
                 let sx = usize::from(reader.read_u16().await?);
                 let sy = usize::from(reader.read_u16().await?);
                 frame.bounds(sx, sy, w, h)?;
+                // Only the two source coordinates were sent, not an entire bitmap.
+                frame.update_bytes += 4;
                 for i in 0..h {
                     let row = if sy < y { h - 1 - i } else { i };
                     let start = ((sy + row) * frame.width + sx) * 4;
@@ -273,7 +288,7 @@ pub(super) async fn run(mut request: Request, mut worker: Worker) -> io::Result<
             }
         };
         if updated {
-            if frame.valid {
+            if frame.valid && frame.update_bytes != 0 {
                 worker.show(Display::Picture(frame.frame()))?;
             }
             timeout(

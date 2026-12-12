@@ -1,8 +1,8 @@
 //! H.264 over RTP in single-NAL and non-interleaved packetization modes.
 use super::description::Track;
-use crate::{Frame, dimensions, invalid};
+use crate::{Frame, dimensions, invalid, metrics::Meter};
 use openh264::{decoder::Decoder, formats::YUVSource};
-use std::io;
+use std::{io, time::Instant};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 fn bad() -> io::Error {
@@ -161,6 +161,7 @@ pub(super) struct Media {
     pictures: Vec<Vec<u8>>,
     synchronized: bool,
     decoder: Decoder,
+    meter: Meter,
 }
 impl Media {
     pub fn new(track: &Track) -> io::Result<Self> {
@@ -178,6 +179,7 @@ impl Media {
             sequence,
             pictures,
             synchronized: false,
+            meter: Meter::default(),
             decoder: Decoder::new().map_err(|_| invalid("Camera video decoder unavailable"))?,
         })
     }
@@ -196,6 +198,7 @@ impl Media {
             .is_some_and(|expected| expected != packet.sequence)
         {
             self.pending = Access::default();
+            self.meter = Meter::default();
             self.synchronized = false;
             if packet.payload[0] & 31 == 28 && packet.payload.get(1).is_none_or(|n| n & 128 == 0) {
                 return Err(bad());
@@ -212,6 +215,7 @@ impl Media {
         let changed = (!unit.sequence.is_empty() && unit.sequence != self.sequence)
             || (!unit.pictures.is_empty() && unit.pictures != self.pictures);
         if changed {
+            self.meter = Meter::default();
             self.synchronized = false;
             // Never pair a replacement SPS with stale PPS data or vice versa.
             if !unit.sequence.is_empty() && !self.sequence.is_empty() {
@@ -250,6 +254,7 @@ impl Media {
             return Err(bad());
         }
         bytes.extend_from_slice(&unit.bytes);
+        let submitted = Instant::now();
         let Some(picture) = self
             .decoder
             .decode(&bytes)
@@ -267,6 +272,10 @@ impl Media {
             width: width as u32,
             height: height as u32,
             bgra: pixels,
+            // Count the received Annex B access unit, excluding cached parameters replayed locally.
+            stats: self
+                .meter
+                .picture(submitted, unit.bytes.len(), submitted.elapsed()),
         }))
     }
 }
