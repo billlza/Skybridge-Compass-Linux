@@ -284,6 +284,39 @@ fn installed_profiles_match_reference_pcm_and_reject_unavailable_sources() {
 }
 
 #[test]
+fn overlapping_receivers_do_not_alias_a_later_decoder_file() {
+    // Keep the original session alive. Loading a second copy of a component
+    // must not leave a stale loader name for the next unrelated descriptor.
+    let active = Codecs::installed().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for name in ["libskybridge_flac.so", "libskybridge_alac.so"] {
+        let path = root.path().join(name);
+        std::fs::write(&path, b"not a decoder").unwrap();
+        let next = Codecs::installed().unwrap();
+        assert_eq!(next.capabilities(), active.capabilities());
+        drop(next);
+        assert!(
+            Codecs::load(root.path()).is_err(),
+            "reused a retired handle for {name}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    let expected = active.capabilities();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..8 {
+                    let codecs = Codecs::installed().unwrap();
+                    assert_eq!(codecs.capabilities(), expected);
+                }
+            });
+        }
+    });
+    drop(active);
+    assert_eq!(Codecs::installed().unwrap().capabilities(), expected);
+}
+
+#[test]
 fn component_absence_and_broken_installations_are_distinct() {
     let root = tempfile::tempdir().unwrap();
     assert_eq!(

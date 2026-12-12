@@ -3,14 +3,20 @@
 use super::super::wire::Stop;
 use super::{Input, Invalid, Result, alac, flac};
 use libloading::Library;
+use parking_lot::Mutex;
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, c_char, c_int, c_void},
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::ErrorKind,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr::{NonNull, null_mut},
+    sync::{Arc, Weak},
 };
 use zeroize::Zeroizing;
 
@@ -75,11 +81,28 @@ struct FlacResult {
     error: c_int,
 }
 
+// The process loader remembers *every* /proc/self/fd/N alias for an inode
+// until the last dlclose. Two independent opens of the same decoder must use
+// one descriptor name, even if the second playback session closes first.
+// Weak entries never extend a session or cache an absent / invalid component.
+fn decoder_descriptor(file: File, info: &Metadata) -> Arc<File> {
+    static DESCRIPTORS: Mutex<BTreeMap<(u64, u64), Weak<File>>> = Mutex::new(BTreeMap::new());
+    let mut entries = DESCRIPTORS.lock();
+    entries.retain(|_, value| value.strong_count() > 0);
+    let key = (info.dev(), info.ino());
+    if let Some(live) = entries.get(&key).and_then(Weak::upgrade) {
+        return live;
+    }
+    let file = Arc::new(file);
+    entries.insert(key, Arc::downgrade(&file));
+    file
+}
+
 struct Image {
+    // Field drop order is significant. Close the library before releasing
+    // this handle's last reference to its loader name.
     lib: Library,
-    // Keep descriptor numbers distinct, even if another component loads
-    // between observations. dlopen caches names as well as inodes.
-    _file: File,
+    _file: Arc<File>,
 }
 impl Image {
     fn open(root: &Path, name: &str) -> Result<Option<Self>> {
@@ -101,6 +124,7 @@ impl Image {
         {
             return Err(Invalid);
         }
+        let file = decoder_descriptor(file, &info);
         let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
         // SAFETY: the application-owned installation supplies these native
         // images. Neither a peer, media path nor a search-path entry selects one.
