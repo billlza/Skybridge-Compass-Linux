@@ -6,6 +6,10 @@ An Ubuntu client that implements selected SkyBridge discovery, authenticated tra
 single-file transfer, and remote-session primitives. Full macOS, iOS, and Android
 interoperability remains gated on coordinated protocol work and physical-device evidence.
 
+## Choose a compatible build
+
+Ubuntu 20.04 and 21 can use the compatibility package and X25519 with Ed25519 when both peers permit it. Ubuntu 22.04 adds ML-KEM support. Ubuntu 26 and later prefer X-Wing when available. Q-Periapt is optional from Ubuntu 22.04 and still requires a verified native provider and matching peer policy. A saved Q-only selection stays in effect if the provider is unavailable. Choose a compatible handshake mode explicitly before reconnecting.
+
 ## Features
 
 - **SkyBridge service discovery** via the canonical mDNS/Bonjour labels
@@ -61,7 +65,7 @@ In a VNC or camera window, choose **Stats** to see the frame size, picture paylo
 
 On the **Nearby** and **QR** tabs, choose **Connect to this device** to display a LAN code for your phone. The current MAIN listener uses IPv4. Choose an active address in Connection details, refresh after changing networks, or copy the same route for the phone's direct connection form. The sheet checks the active address and signer again before copying. It cannot start a listener or authorize pairing. If the handshake policy changes, restart the client before sharing.
 
-First-time **desktop pairing** with a PIB v3 peer requires the comparison code displayed on both devices to match. Confirm it on both devices. A new signed KEM refresh on the control channel binds the current suite to that identity before the file channel becomes available.
+For first-time **desktop pairing** with a PIB v3 peer, check that both devices show the same six digits. Confirm on the initiating device first. The receiver displays a read-only number until the signed confirmation arrives. Closing the number grants no access. Approve the matching request on the receiver to save the pairing. A new signed KEM refresh on the control channel binds the current suite to that identity before the file channel becomes available.
 
 For a **USB** session, first pair the phone or tablet and open its SkyBridge app. Choose the physical device in USB Management and select its saved signing identity. Apple USB requires a working local usbmuxd service. Android requires USB accessory access and explicit permission to switch modes. No driver or USB access policy is changed by this client. The verified state requires an admitted post-quantum suite. Only peers advertising an authenticated file channel can receive files over that cable.
 

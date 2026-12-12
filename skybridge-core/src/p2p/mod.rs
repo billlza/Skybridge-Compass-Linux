@@ -70,9 +70,9 @@ pub use security_policy::{
 pub use tcp_control::UsbSelection;
 pub use tcp_control::{
     DEFAULT_MAX_CONTROL_FRAME_SIZE, DesktopNotification, DesktopPacket, LanDirectError,
-    LanDirectOption, LanDirectPublication, PairedDesktop, PreparedTcpControlHandle,
-    TcpControlEvent, TcpControlHandle, TcpControlListenerHandle, TcpControlService,
-    TcpControlTaskHandle,
+    LanDirectOption, LanDirectPublication, PairedDesktop, PairingCodePreview,
+    PreparedTcpControlHandle, TcpControlEvent, TcpControlHandle, TcpControlListenerHandle,
+    TcpControlService, TcpControlTaskHandle,
 };
 #[cfg(target_os = "linux")]
 pub use tcp_control::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};

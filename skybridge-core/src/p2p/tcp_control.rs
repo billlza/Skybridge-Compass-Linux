@@ -119,6 +119,11 @@ pub enum TcpControlEvent {
         /// One-shot acknowledgement that downstream consumers installed the new epoch.
         consumer_ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// A signed candidate reached the wire. This display cannot authorize trust.
+    IdentityBindingCode {
+        /// A read-only, transaction-scoped comparison.
+        preview: PairingCodePreview,
+    },
     /// A signed LAN identity transaction requires an independent comparison.
     /// This can grant a signing pin only and carries no session keys.
     IdentityBindingApprovalRequired {
@@ -224,6 +229,9 @@ impl std::fmt::Debug for TcpControlEvent {
                 .field("peer_addr", peer_addr)
                 .field("suite", suite)
                 .finish_non_exhaustive(),
+            Self::IdentityBindingCode { .. } => formatter
+                .debug_struct("TcpControlEvent::IdentityBindingCode")
+                .finish_non_exhaustive(),
             Self::IdentityBindingApprovalRequired { .. } => formatter
                 .debug_struct("TcpControlEvent::IdentityBindingApprovalRequired")
                 .finish_non_exhaustive(),
@@ -300,6 +308,7 @@ mod desktop;
 pub use desktop::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};
 pub use desktop::{DesktopNotification, DesktopPacket, PairedDesktop};
 mod identity_binding;
+pub use identity_binding::PairingCodePreview;
 mod lan_direct;
 pub use lan_direct::{LanDirectError, LanDirectOption, LanDirectPublication};
 
@@ -2286,7 +2295,7 @@ async fn drive_tcp_control_connection(
                         // Only one message is permitted on each bootstrap socket.
                         // Losing the confirmation connection cancels its decision.
                         let mut extra=[0u8;1];
-                        let encoded=tokio::select!{
+                        let reply=tokio::select!{
                             biased;
                             result=reader.read(&mut extra)=>{
                                 result?;
@@ -2294,7 +2303,9 @@ async fn drive_tcp_control_connection(
                             }
                             result=service.process(message,&identity,policy,callback.as_ref())=>result?,
                         };
+                        let encoded = reply.encode()?;
                         send_raw_frame(&mut writer,&encoded,max_frame_size).await?;
+                        service.sent(&reply,callback.as_ref())?;
                         break;
                     }
                     if let Ok(AppMessage::KemRefreshRequest(request)) =

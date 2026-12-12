@@ -1007,6 +1007,7 @@ mod desktop_preferences;
 mod desktop_weather;
 mod monitor_actions;
 mod network_log;
+mod pairing_code;
 mod performance_hud;
 mod sidebar_menu;
 mod transfer_activity;
@@ -1873,6 +1874,7 @@ enum UiEvent {
     RemoteViewDismissed {
         prompt_id: String,
     },
+    PairingCode(pairing_code::Presentation),
     PeerTrustPrompt {
         prompt_id: String,
         transport: &'static str,
@@ -3937,28 +3939,66 @@ fn present_peer_trust_dialog(
     };
     parent.present();
     *active_prompt.borrow_mut() = ActivePrompt::PeerTrustReview { prompt_id };
+    use skybridge_ui::utils::localized_text as tr;
+    let compare = tr(
+        "请核对两台设备上的六位号码。",
+        "Check that all six digits match on both devices.",
+        "両方のデバイスの6桁のコードが一致することを確認してください。",
+    );
     let (body, accept) = if transport == "WebRTC" {
+        let detail = if supports_remember {
+            tr(
+                "双方确认后才能连接。",
+                "Both devices must confirm.",
+                "接続には双方の確認が必要です。",
+            )
+        } else {
+            tr(
+                "仅本次连接有效。",
+                "Approval applies to this connection only.",
+                "今回の接続にのみ有効です。",
+            )
+        };
         (
+            format!("{compare} {detail}\n\n{verification_code}"),
             if supports_remember {
-                format!("请核对两台设备上的六位号码。双方确认后才能连接。\n\n{verification_code}")
+                tr("号码一致", "Codes match", "コードが一致")
             } else {
-                format!("此连接仅本次有效。请核对两台设备上的六位号码。\n\n{verification_code}")
-            },
-            if supports_remember {
-                "号码一致"
-            } else {
-                "号码一致，仅允许本次"
+                tr(
+                    "号码一致，仅允许本次",
+                    "Codes match, allow once",
+                    "一致、今回のみ許可",
+                )
             },
         )
     } else {
+        let id = tr("设备", "Device", "デバイス");
+        let key = tr(
+            "身份指纹",
+            "Identity fingerprint",
+            "識別鍵のフィンガープリント",
+        );
         (
-            format!(
-                "请核对两台设备上的六位号码。\n\n{verification_code}\n\n设备：{device}\n身份指纹：{fingerprint}"
+            format!("{compare}\n\n{verification_code}\n\n{id}  {device}\n{key}  {fingerprint}"),
+            tr(
+                "号码一致，配对",
+                "Codes match, pair",
+                "一致、ペアリングする",
             ),
-            "号码一致，配对",
         )
     };
-    prompt_overlay.configure("核对设备身份", &body, "号码不一致", accept, false);
+    prompt_overlay.configure(
+        tr("核对设备身份", "Verify device identity", "デバイスの確認"),
+        &body,
+        tr("号码不一致", "Codes differ", "コードが異なる"),
+        accept,
+        false,
+    );
+    prompt_overlay.remember.set_label(Some(tr(
+        "记住这台设备",
+        "Remember this device",
+        "このデバイスを記憶する",
+    )));
     prompt_overlay.remember.set_visible(supports_remember);
     prompt_overlay.show();
 }
@@ -8448,6 +8488,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 }
             });
         }
+        TcpControlEvent::IdentityBindingCode {preview} => {
+            runtime_tcp.spawn(pairing_code::present(preview,ui_tx_tcp.clone()));
+        }
         TcpControlEvent::IdentityBindingApprovalRequired {pairing,mut decision_tx} => {
             let ui=ui_tx_tcp.clone();
             let settings=runtime_settings_tcp.clone();
@@ -10024,6 +10067,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     prompt_layer.set_child(Some(&scrim));
     prompt_layer.add_overlay(&prompt_card.widget);
     performance_hud::install(&app_overlay, &runtime_settings);
+    let pairing_banner = pairing_code::Banner::install(&app_overlay);
     app_overlay.add_overlay(&prompt_layer);
 
     let prompt_overlay = Rc::new(PromptOverlay {
@@ -10656,6 +10700,13 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             prompt_overlay.hide();
                         }
                     }
+                    UiEvent::PairingCode(presentation) => {
+                        if let Some(parent) = window_for_prompts.upgrade()
+                            && pairing_banner.show(presentation)
+                        {
+                            parent.present();
+                        }
+                    }
                     UiEvent::PeerTrustPrompt {
                         prompt_id,
                         transport,
@@ -10665,6 +10716,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         remember,
                         decision_tx,
                     } => {
+                        pairing_banner.clear_retired();
                         let notification_id = format!("peer-trust-{prompt_id}");
                         if let Some(existing) =
                             pending_peer_trust.borrow_mut().remove(&prompt_id)

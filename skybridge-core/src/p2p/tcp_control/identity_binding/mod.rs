@@ -2,6 +2,7 @@
 //! human comparison grant only a signing pin. SKR and the normal authenticated
 //! control handshake must still complete before any application session exists.
 mod outbound;
+mod preview;
 mod proof;
 mod responder;
 mod wire;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub(super) use outbound::strict_policy;
+pub use preview::PairingCodePreview;
 pub(super) use responder::Responder;
 pub(super) use wire::Envelope;
 use wire::{Ack, Candidate, Confirm, Request};
@@ -78,13 +80,17 @@ struct Pending {
 impl Pending {
     fn ask(
         pairing: ValidatedPairingIdentity,
-        publisher: &ConnectionSecurityPolicyPublisher,
+        watch: crate::p2p::security_policy::PairingPolicyWatch,
         callback: Option<&TcpControlCallback>,
     ) -> Result<Self> {
         let submit = callback.ok_or_else(|| invalid("no local pairing prompt is available"))?;
+        watch.check()?;
+        if pairing.expires_at <= Instant::now() {
+            return Err(invalid("the identity comparison has expired"));
+        }
         let (decision_tx, answer) = oneshot::channel();
         let pending = Self {
-            watch: publisher.pairing_watch(),
+            watch,
             expected: PendingPairingAuthority::from(&pairing),
             transcript: pairing.transcript_hash().to_vec(),
             deadline: pairing
@@ -102,7 +108,11 @@ impl Pending {
     async fn approve(mut self, remaining: Duration) -> Result<Approved> {
         self.watch.check()?;
         let deadline = self.deadline.min(Instant::now() + remaining);
-        let answer = await_pairing_decision_until(&mut self.answer, deadline.into()).await?;
+        let answer = tokio::select! {
+            biased;
+            _ = self.watch.invalidated() => return Err(invalid("policy changed during identity comparison")),
+            result = await_pairing_decision_until(&mut self.answer, deadline.into()) => result?,
+        };
         let PairingApprovalDecision::Approved(approved) = answer else {
             return Err(invalid("local operator declined the identity comparison"));
         };

@@ -274,9 +274,17 @@ enum ConnectionSecurityPolicySnapshot {
 
 /// A pending human comparison cannot survive a security policy replacement,
 /// even when the previous settings are subsequently restored.
+#[derive(Clone)]
 pub(super) struct PairingPolicyWatch(watch::Receiver<ConnectionSecurityPolicySnapshot>);
 
 impl PairingPolicyWatch {
+    pub(super) async fn invalidated(&self) {
+        // A new generation and a dropped publisher both end this comparison.
+        // Waiting on a clone keeps the original watch pinned to its generation.
+        let mut observed = self.0.clone();
+        let _ = observed.changed().await;
+    }
+
     pub(super) fn check(&self) -> Result<(), P2PError> {
         if !matches!(self.0.has_changed(), Ok(false)) {
             return Err(P2PError::TrustPolicyViolation(

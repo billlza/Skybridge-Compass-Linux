@@ -166,6 +166,8 @@ impl TcpControlService {
         pin: &str,
         policy: ConnectionSecurityPolicy,
     ) -> Result<()> {
+        let watch = self.security_policy.pairing_watch();
+        require_current(&self.security_policy, policy)?;
         let request = Request::create(&self.identity, target).await?;
         let Envelope::Candidate(candidate) = endpoint
             .bind(Envelope::Request(request.clone()), Duration::from_secs(30))
@@ -177,7 +179,7 @@ impl TcpControlService {
         require_current(&self.security_policy, policy)?;
         let prompt = Pending::ask(
             candidate.approval(&request, true)?,
-            &self.security_policy,
+            watch,
             self.callback.as_ref(),
         )?;
         let approved = prompt.approve(INBOUND_APPROVAL_DEADLINE).await?;

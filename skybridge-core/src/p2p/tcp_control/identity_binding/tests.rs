@@ -135,66 +135,108 @@ async fn responder_requires_live_policy_and_the_exact_local_decision_before_writ
         let r = Request::create(&a, b.device_id()).await.unwrap();
         let request =
             || responder.process(Envelope::Request(r.clone()), &b, policy(), Some(&prompt));
-        let bytes = request().await.unwrap();
-        assert_eq!(bytes, request().await.unwrap());
+        let first = request().await.unwrap();
+        let bytes = first.encode().unwrap();
+        let retry = request().await.unwrap();
+        assert_eq!(bytes, retry.encode().unwrap());
         let Envelope::Candidate(c) = serde_json::from_slice(&bytes).unwrap() else {
             panic!("expected candidate")
         };
-        let TcpControlEvent::IdentityBindingApprovalRequired {
-            pairing,
-            decision_tx,
-        } = rx.recv().await.unwrap()
-        else {
-            panic!("expected prompt")
+        assert!(
+            rx.try_recv().is_err(),
+            "unsent candidate displayed a number"
+        );
+        let mut other_candidate = c.clone();
+        other_candidate.signature[0] ^= 1;
+        responder
+            .sent(&Envelope::Candidate(other_candidate), Some(&prompt))
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "a different candidate displayed the code"
+        );
+        responder.sent(&first, Some(&prompt)).unwrap();
+        responder.sent(&retry, Some(&prompt)).unwrap();
+        let event = rx.try_recv().unwrap();
+        let debug = format!("{event:?}");
+        let TcpControlEvent::IdentityBindingCode { preview } = event else {
+            panic!("receiver requested a decision before verifying the signed confirmation")
         };
         assert!(rx.try_recv().is_err());
         let pin = c.protocol_identity_fingerprint.clone();
         c.verify_candidate(&r, &pin).await.unwrap();
+        let other = c.approval(&r, true).unwrap();
+        let code = other.verification_code().to_owned();
+        assert!(preview.wait_until_visible().await);
+        assert!(preview.visible() == Some((a.device_id(), code.as_str())));
+        assert!(!debug.contains(&code) && !debug.contains(a.device_id()));
         assert!(!TrustStore::load().unwrap().is_trusted(a.device_id()));
         let v = Confirm::create(&r, &c, &a).await.unwrap();
+        let mut bad = v.clone();
+        bad.requester_signature[0] ^= 1;
+        assert!(
+            responder
+                .process(Envelope::Confirm(bad), &b, policy(), Some(&prompt))
+                .await
+                .is_err()
+        );
+        assert!(preview.visible().is_some() && rx.try_recv().is_err());
         let confirm =
             || responder.process(Envelope::Confirm(v.clone()), &b, policy(), Some(&prompt));
-        let other = c.approval(&r, true).unwrap();
-        assert_eq!(pairing.verification_code(), other.verification_code());
-        let code = pairing.verification_code().to_owned();
-        let decision = match scenario {
-            "reject" => PairingApprovalDecision::Denied,
-            _ => PairingApprovalDecision::Approved(Box::new(
-                PairingAdmissionCoordinator::confirm_persistent_trust(
-                    if scenario == "unrelated" {
-                        other
-                    } else {
-                        pairing
-                    },
-                    &code,
-                )
-                .unwrap(),
-            )),
+        let decide = async {
+            let TcpControlEvent::IdentityBindingApprovalRequired {
+                pairing,
+                decision_tx,
+            } = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected signed approval")
+            };
+            assert!(preview.visible().is_none());
+            responder.sent(&retry, Some(&prompt)).unwrap();
+            assert!(rx.try_recv().is_err());
+            assert!(!TrustStore::load().unwrap().is_trusted(a.device_id()));
+            assert!(pairing.verification_code() == code);
+            let decision = match scenario {
+                "reject" => PairingApprovalDecision::Denied,
+                _ => PairingApprovalDecision::Approved(Box::new(
+                    PairingAdmissionCoordinator::confirm_persistent_trust(
+                        if scenario == "unrelated" {
+                            other
+                        } else {
+                            pairing
+                        },
+                        &code,
+                    )
+                    .unwrap(),
+                )),
+            };
+            decision_tx.send(decision).unwrap();
+            if matches!(scenario, "policy" | "restored") {
+                policies.publish_invalid();
+            }
+            // Identical policy reloads should preserve a comparison in progress.
+            if scenario != "policy" {
+                policies.publish_valid(policy());
+            }
         };
-        decision_tx.send(decision).unwrap();
-        if scenario == "policy" {
-            policies.publish_invalid();
-        }
-        if scenario == "restored" {
-            policies.publish_invalid();
-            policies.publish_valid(policy());
-        }
-        // Identical policy reloads should preserve a comparison in progress.
-        if scenario != "policy" {
-            policies.publish_valid(policy());
-        }
-        let outcome = confirm().await;
+        let (outcome, ()) = tokio::join!(confirm(), decide);
+        responder.sent(&retry, Some(&prompt)).unwrap();
+        assert!(rx.try_recv().is_err() && preview.visible().is_none());
         policies.publish_valid(policy());
         let store = TrustStore::load().unwrap();
         if scenario == "approve" {
-            let reply = outcome.unwrap();
+            let reply = outcome.unwrap().encode().unwrap();
             let Envelope::Ack(ack) = serde_json::from_slice(&reply).unwrap() else {
                 panic!("expected final acknowledgement")
             };
             ack.verify_ack(&r, &c, &v).await.unwrap();
             assert!(store.is_trusted(a.device_id()));
             assert!(store.peer_kem_keys(a.device_id()).is_empty());
-            assert_eq!(reply, confirm().await.unwrap());
+            assert_eq!(reply, confirm().await.unwrap().encode().unwrap());
+            assert!(rx.try_recv().is_err());
             TrustStore::load()
                 .unwrap()
                 .remove_peer(a.device_id())
@@ -205,6 +247,100 @@ async fn responder_requires_live_policy_and_the_exact_local_decision_before_writ
             assert!(!store.is_trusted(a.device_id()));
         }
     }
+}
+
+#[tokio::test]
+async fn candidate_display_expires_and_remembered_visibility_does_not_grant_a_decision() {
+    use tokio::time::timeout;
+    let a = participant();
+    let b = participant();
+    let policies = ConnectionSecurityPolicyPublisher::new(policy());
+    let r = Request::create(&a, b.device_id()).await.unwrap();
+    let c = Candidate::create(&r, &b).await.unwrap();
+    let mut pairing = c.approval(&r, false).unwrap();
+    let (owner, display) = tokio::sync::watch::channel(());
+    let preview = PairingCodePreview::new(&pairing, true, policies.pairing_watch(), display);
+    assert!(preview.visible().is_none());
+    assert!(
+        timeout(Duration::from_secs(6), preview.wait_until_visible())
+            .await
+            .unwrap()
+    );
+    assert!(preview.visible() == Some((a.device_id(), pairing.verification_code())));
+    drop(owner);
+    timeout(Duration::from_secs(1), preview.wait_until_retired())
+        .await
+        .unwrap();
+    assert!(preview.visible().is_none());
+
+    let (_owner, display) = tokio::sync::watch::channel(());
+    pairing.expires_at = Instant::now() + Duration::from_millis(150);
+    let expiring = PairingCodePreview::new(&pairing, false, policies.pairing_watch(), display);
+    assert!(expiring.visible().is_some());
+    timeout(Duration::from_secs(2), expiring.wait_until_retired())
+        .await
+        .unwrap();
+    assert!(expiring.visible().is_none());
+    assert!(!TrustStore::load().unwrap().is_trusted(a.device_id()));
+}
+
+#[tokio::test]
+async fn confirmation_never_replaces_an_unrelated_number_or_revives_a_revoked_policy() {
+    let a = participant();
+    let b = participant();
+    let policies = ConnectionSecurityPolicyPublisher::new(policy());
+    let responder = Responder::new(policies.clone());
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let prompt: TcpControlCallback = std::sync::Arc::new(move |event| tx.send(event).unwrap());
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let request = Request::create(&a, b.device_id()).await.unwrap();
+        let reply = responder
+            .process(
+                Envelope::Request(request.clone()),
+                &b,
+                policy(),
+                Some(&prompt),
+            )
+            .await
+            .unwrap();
+        responder.sent(&reply, Some(&prompt)).unwrap();
+        let Envelope::Candidate(candidate) = reply else {
+            panic!("no signed candidate")
+        };
+        let TcpControlEvent::IdentityBindingCode { preview } = events.try_recv().unwrap() else {
+            panic!("no preview")
+        };
+        let confirmation = Confirm::create(&request, &candidate, &a).await.unwrap();
+        open.push((preview, confirmation));
+    }
+    let (first, confirm) = open.pop().unwrap();
+    let (other, next) = open.pop().unwrap();
+    assert!(first.visible().is_some() && other.visible().is_some());
+    let finish = responder.process(Envelope::Confirm(confirm), &b, policy(), Some(&prompt));
+    let deny = async {
+        let Some(TcpControlEvent::IdentityBindingApprovalRequired { decision_tx, .. }) =
+            tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected confirmation")
+        };
+        assert!(first.visible().is_none() && other.visible().is_some());
+        decision_tx.send(PairingApprovalDecision::Denied).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(finish, deny);
+    assert!(outcome.is_err() && other.visible().is_some());
+    policies.publish_invalid();
+    policies.publish_valid(policy());
+    assert!(other.visible().is_none());
+    assert!(
+        responder
+            .process(Envelope::Confirm(next), &b, policy(), Some(&prompt))
+            .await
+            .is_err()
+    );
+    assert!(events.try_recv().is_err() && !TrustStore::load().unwrap().is_trusted(a.device_id()));
 }
 
 // First-use classic MAIN asks both operators after Finished. Only the
@@ -420,9 +556,21 @@ async fn run_desktop_pairing(platform: crate::discovery::Platform) {
         ui: &mut mpsc::UnboundedReceiver<TcpControlEvent>,
         link: &mut UnixStream,
         expected: &str,
+        initiating: bool,
     ) {
+        let mut displayed = None;
         let (pairing, decision_tx) = loop {
             match ui.recv().await.unwrap() {
+                TcpControlEvent::IdentityBindingCode { preview } => {
+                    assert!(!initiating && displayed.is_none());
+                    assert!(preview.wait_until_visible().await);
+                    let (id, code) = preview.visible().unwrap();
+                    assert_eq!(id, expected);
+                    assert!(!TrustStore::load().unwrap().is_trusted(expected));
+                    assert_eq!(code.len(), 6);
+                    link.write_all(code.as_bytes()).await.unwrap();
+                    displayed = Some((code.to_owned(), preview));
+                }
                 TcpControlEvent::IdentityBindingApprovalRequired {
                     pairing,
                     decision_tx,
@@ -437,9 +585,15 @@ async fn run_desktop_pairing(platform: crate::discovery::Platform) {
         assert_eq!(pairing.peer().device_id, expected);
         assert!(!TrustStore::load().unwrap().is_trusted(expected));
         assert_eq!(pairing.verification_code().len(), 6);
-        link.write_all(pairing.verification_code().as_bytes())
-            .await
-            .unwrap();
+        if initiating {
+            link.write_all(pairing.verification_code().as_bytes())
+                .await
+                .unwrap();
+        } else {
+            let (code, preview) =
+                displayed.expect("receiver must present a number before confirmation");
+            assert!(preview.visible().is_none() && pairing.verification_code() == code);
+        }
         let mut code = [0u8; 6];
         link.read_exact(&mut code).await.unwrap();
         let approval = PairingAdmissionCoordinator::confirm_persistent_trust(
@@ -484,7 +638,8 @@ async fn run_desktop_pairing(platform: crate::discovery::Platform) {
                         session_keys.pairing_verification_code(),
                     );
                 }
-                TcpControlEvent::IdentityBindingApprovalRequired { .. }
+                TcpControlEvent::IdentityBindingCode { .. }
+                | TcpControlEvent::IdentityBindingApprovalRequired { .. }
                 | TcpControlEvent::PairingApprovalRequired { .. }
                 | TcpControlEvent::PersistentTrustApproved { .. } => {
                     panic!("unexpected approval before Finished")
@@ -606,7 +761,7 @@ async fn run_desktop_pairing(platform: crate::discovery::Platform) {
             link.write_u16(listener.local_addr().port()).await.unwrap();
             link.write_all(my_id.as_bytes()).await.unwrap();
             link.write_all(pin.as_bytes()).await.unwrap();
-            compare(&mut ui, &mut link, peer).await;
+            compare(&mut ui, &mut link, peer, false).await;
             finish(&mut ui, &keys, &mut link, peer, false).await;
             assert_eq!(link.read_u8().await.unwrap(), 1);
             listener.shutdown().await.unwrap();
@@ -680,7 +835,7 @@ async fn run_desktop_pairing(platform: crate::discovery::Platform) {
             let peer = &device.device_id;
             let (prepared, ()) = tokio::join!(
                 service.prepare_discovered_connection(&device, address, 0, Duration::from_secs(4)),
-                compare(&mut ui, &mut link, peer)
+                compare(&mut ui, &mut link, peer, true)
             );
             let prepared = prepared.unwrap();
             assert!(keys.recv_file_key(peer).is_none());

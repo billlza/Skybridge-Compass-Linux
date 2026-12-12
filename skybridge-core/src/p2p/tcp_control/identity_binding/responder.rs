@@ -2,10 +2,13 @@
 //! or committed response, but cannot start a second prompt or consume it twice.
 use super::{
     Ack, Candidate, Confirm, ConnectionSecurityPolicy, ConnectionSecurityPolicyPublisher, Envelope,
-    Instant, LocalIdentity, Pending, Request, Result, TcpControlCallback, commit, invalid,
-    preflight, proof, require_current,
+    Instant, LocalIdentity, PairingCodePreview, Pending, Request, Result, TcpControlCallback,
+    TcpControlEvent, commit, invalid, preflight, proof, require_current,
 };
-use crate::p2p::{LocalCryptoSuitePolicy, driver::HandshakeDriver};
+use crate::p2p::{
+    LocalCryptoSuitePolicy, ValidatedPairingIdentity, driver::HandshakeDriver,
+    security_policy::PairingPolicyWatch,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Mutex, MutexGuard},
@@ -13,12 +16,29 @@ use std::{
 };
 use uuid::Uuid;
 
+// The signed identity and its policy generation stay with the listener. A
+// presentation receives no approval capability and cannot construct a pin.
+struct Awaiting {
+    watch: PairingPolicyWatch,
+    pairing: ValidatedPairingIdentity,
+    remembered: bool,
+    display: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl Envelope {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|e| {
+            crate::p2p::P2PError::Protocol(format!("encode signed identity reply: {e}"))
+        })
+    }
+}
+
 struct Admitted {
     started: Instant,
     policy: ConnectionSecurityPolicy,
     request: Request,
     candidate: Candidate,
-    pending: Option<Pending>,
+    pending: Option<Awaiting>,
     completed: Option<Ack>,
 }
 
@@ -97,18 +117,58 @@ impl Responder {
         identity: &LocalIdentity,
         policy: ConnectionSecurityPolicy,
         callback: Option<&TcpControlCallback>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Envelope> {
         require_current(&self.policies, policy)?;
-        let reply = match message {
+        match message {
             Envelope::Request(request) => {
-                Envelope::Candidate(self.start(identity, policy, request, callback).await?)
+                if callback.is_none() {
+                    return Err(invalid("no local pairing prompt is available"));
+                }
+                Ok(Envelope::Candidate(
+                    self.start(identity, policy, request).await?,
+                ))
             }
-            Envelope::Confirm(confirm) => Envelope::Ack(self.finish(identity, confirm).await?),
-            _ => return Err(invalid("unsolicited identity binding response")),
+            Envelope::Confirm(confirm) => Ok(Envelope::Ack(
+                self.finish(identity, confirm, callback).await?,
+            )),
+            _ => Err(invalid("unsolicited identity binding response")),
+        }
+    }
+
+    pub(crate) fn sent(
+        &self,
+        reply: &Envelope,
+        callback: Option<&TcpControlCallback>,
+    ) -> Result<()> {
+        let Envelope::Candidate(candidate) = reply else {
+            return Ok(());
         };
-        serde_json::to_vec(&reply).map_err(|e| {
-            crate::p2p::P2PError::Protocol(format!("encode signed identity reply: {e}"))
-        })
+        let submit = callback.ok_or_else(|| invalid("no local pairing prompt is available"))?;
+        let preview = {
+            let mut table = self.state()?;
+            let Some(waiting) = table
+                .entries
+                .get_mut(&candidate.transaction_id)
+                .filter(|entry| entry.candidate == *candidate)
+                .and_then(|entry| entry.pending.as_mut())
+                .filter(|waiting| waiting.display.is_none())
+            else {
+                // A duplicate write or delayed send completion does not reopen a comparison.
+                return Ok(());
+            };
+            waiting.watch.check()?;
+            proof::live(candidate.sent_at, candidate.expires_at, None)?;
+            let (owner, retired) = tokio::sync::watch::channel(());
+            waiting.display = Some(owner);
+            PairingCodePreview::new(
+                &waiting.pairing,
+                waiting.remembered,
+                waiting.watch.clone(),
+                retired,
+            )
+        };
+        submit(TcpControlEvent::IdentityBindingCode { preview });
+        Ok(())
     }
 
     async fn start(
@@ -116,7 +176,6 @@ impl Responder {
         identity: &LocalIdentity,
         policy: ConnectionSecurityPolicy,
         r: Request,
-        callback: Option<&TcpControlCallback>,
     ) -> Result<Candidate> {
         r.shape()?;
         self.state()?
@@ -138,7 +197,8 @@ impl Responder {
                 "post-quantum control binding is unavailable under this policy",
             ));
         }
-        preflight(
+        let watch = self.policies.pairing_watch();
+        let remembered = preflight(
             &r.requester_device_id,
             &r.requester_protocol_identity_fingerprint,
             policy,
@@ -169,9 +229,13 @@ impl Responder {
         if table.entries.contains_key(&r.transaction_id) {
             return Err(invalid("a concurrent request already owns this binding"));
         }
-        // The operator must be able to see the same six digits on both sides
-        // before the requesting device sends its signed confirmation.
-        let pending = Pending::ask(pairing, &self.policies, callback)?;
+        watch.check()?;
+        let pending = Awaiting {
+            watch,
+            pairing,
+            remembered,
+            display: None,
+        };
         table.entries.insert(
             r.transaction_id,
             Admitted {
@@ -186,7 +250,12 @@ impl Responder {
         Ok(candidate)
     }
 
-    async fn finish(&self, identity: &LocalIdentity, v: Confirm) -> Result<Ack> {
+    async fn finish(
+        &self,
+        identity: &LocalIdentity,
+        v: Confirm,
+        callback: Option<&TcpControlCallback>,
+    ) -> Result<Ack> {
         let (request, candidate, policy, started) = {
             let mut table = self.state()?;
             table.admit(&v.requester_protocol_identity_fingerprint)?;
@@ -230,7 +299,14 @@ impl Responder {
         let remaining = v
             .check(&request, &candidate)?
             .min(proof::TTL.saturating_sub(started.elapsed()));
-        let approved = pending.approve(remaining).await?;
+        // A mismatched signature never takes the entry. Once this exact
+        // confirmation owns it, retire its preview before asking for consent.
+        drop(pending.display);
+        let mut pairing = pending.pairing;
+        pairing.expires_at = pairing.expires_at.min(Instant::now() + remaining);
+        let approved = Pending::ask(pairing, pending.watch, callback)?
+            .approve(remaining)
+            .await?;
         let ack = Ack::create(&v, identity).await?;
         let remaining = v
             .check(&request, &candidate)?
