@@ -207,6 +207,189 @@ async fn responder_requires_live_policy_and_the_exact_local_decision_before_writ
     }
 }
 
+// First-use classic MAIN asks both operators after Finished. Only the
+// responder owns inbound resource admission, but both must settle consent.
+#[tokio::test]
+async fn classic_initiator_settles_approval_or_denial_before_granting_file_access() {
+    use crate::{
+        discovery::{DiscoveredDevice, Platform},
+        p2p::{LocalCryptoSuitePolicy, TcpControlService},
+        transfer::TransferKeyStore,
+    };
+    use std::sync::Arc;
+    use tokio::{sync::mpsc, time::timeout};
+
+    fn endpoint() -> (
+        TcpControlService,
+        Arc<TransferKeyStore>,
+        mpsc::UnboundedReceiver<TcpControlEvent>,
+    ) {
+        // Distinct stable, non-UUID IDs keep these two endpoints independent
+        // of the process-wide simultaneous-open arbiter.
+        let id = format!("classic-{}", Uuid::new_v4().simple());
+        let local = LocalIdentity::generate(id, CryptoSuiteId::all()).unwrap();
+        let mut classic = policy();
+        classic.local_crypto_suite_policy = LocalCryptoSuitePolicy::ClassicOnly;
+        classic.handshake.allow_classic_fallback = false;
+        let mut service = TcpControlService::new_with_policy_publisher(
+            local,
+            ConnectionSecurityPolicyPublisher::new(classic),
+        );
+        let keys = Arc::new(TransferKeyStore::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        service.set_transfer_key_store(keys.clone());
+        service.on_event(move |event| tx.send(event).unwrap());
+        (service, keys, rx)
+    }
+
+    async fn prompt(
+        events: &mut mpsc::UnboundedReceiver<TcpControlEvent>,
+        expected: &str,
+    ) -> (
+        ValidatedPairingIdentity,
+        oneshot::Sender<PairingApprovalDecision>,
+    ) {
+        let mut owner = None;
+        loop {
+            match events.recv().await.unwrap() {
+                TcpControlEvent::Listening { .. }
+                | TcpControlEvent::IncomingAccepted { .. }
+                | TcpControlEvent::OutgoingConnected { .. } => {}
+                TcpControlEvent::HandshakeEstablished {
+                    connection_id,
+                    persistently_trusted: false,
+                    suite: CryptoSuiteId::X25519Aes256GcmEd25519,
+                    session_keys,
+                    ..
+                } => {
+                    assert!(
+                        owner
+                            .replace((connection_id, session_keys.transcript_hash.clone()))
+                            .is_none()
+                    );
+                }
+                TcpControlEvent::PairingApprovalRequired {
+                    connection_id,
+                    pairing,
+                    decision_tx,
+                    ..
+                } => {
+                    assert_eq!(
+                        owner,
+                        Some((connection_id, pairing.transcript_hash().to_vec()))
+                    );
+                    assert_eq!(pairing.peer().device_id, expected);
+                    assert_eq!(
+                        pairing.peer().signing_algorithm,
+                        SignatureAlgorithm::Ed25519
+                    );
+                    return (pairing, decision_tx);
+                }
+                other => panic!("expected a first classic comparison, got {other:?}"),
+            }
+        }
+    }
+
+    for accept in [true, false] {
+        let (receiver, _, mut inbound) = endpoint();
+        let (sender, keys, mut outbound) = endpoint();
+        let listener = receiver
+            .start_listening_ready("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let target = receiver.identity.device_id();
+        let pin = receiver
+            .identity
+            .discovery_fingerprint(receiver.policy_for_new_connection().unwrap())
+            .unwrap();
+        let mut device = DiscoveredDevice::new(
+            target.to_owned(),
+            "Receiver".into(),
+            pin.clone(),
+            Platform::Linux,
+        );
+        device.protocol_version = "2".into();
+        let address = listener.local_addr();
+        device.addresses.push(address);
+        let connection = sender
+            .prepare_discovered_connection(&device, address, 0, Duration::from_secs(4))
+            .await
+            .unwrap()
+            .activate()
+            .unwrap();
+        let ((a, decision), (b, reply)) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                prompt(&mut outbound, target),
+                prompt(&mut inbound, sender.identity.device_id())
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.verification_code(), b.verification_code());
+        assert_eq!(a.transcript_hash(), b.transcript_hash());
+        let code = b.verification_code().to_owned();
+        let checked =
+            PairingAdmissionCoordinator::confirm_persistent_trust(b, a.verification_code())
+                .unwrap();
+        reply
+            .send(PairingApprovalDecision::Approved(Box::new(checked)))
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(4), inbound.recv())
+                .await
+                .unwrap(),
+            Some(TcpControlEvent::PersistentTrustApproved {
+                initiated_locally: false,
+                persistently_trusted: true,
+                ..
+            })
+        ));
+        assert!(keys.recv_file_key(target).is_none());
+        assert!(!TrustStore::load().unwrap().is_trusted(target));
+        decision
+            .send(if accept {
+                let checked =
+                    PairingAdmissionCoordinator::confirm_persistent_trust(a, &code).unwrap();
+                PairingApprovalDecision::Approved(Box::new(checked))
+            } else {
+                PairingApprovalDecision::Denied
+            })
+            .unwrap();
+        let result = timeout(Duration::from_secs(4), outbound.recv())
+            .await
+            .expect("the classic initiator did not process its local comparison")
+            .unwrap();
+        match result {
+            TcpControlEvent::PersistentTrustApproved {
+                connection_id,
+                peer_identity: Some(peer),
+                initiated_locally: true,
+                persistently_trusted: true,
+                ..
+            } if accept => {
+                assert_eq!(connection_id, connection.connection_id);
+                assert_eq!(peer.device_id, target);
+                assert_eq!(peer.public_key_fingerprint, pin);
+                assert!(keys.recv_file_key(target).is_some());
+            }
+            TcpControlEvent::Failed { error, .. } if !accept => {
+                assert!(error.contains("approval was denied"), "{error}");
+                assert!(keys.recv_file_key(target).is_none());
+            }
+            other => panic!("unexpected classic comparison result: {other:?}"),
+        }
+        assert_eq!(TrustStore::load().unwrap().is_trusted(target), accept);
+        connection.close().await.unwrap();
+        listener.shutdown().await.unwrap();
+        assert!(keys.recv_file_key(target).is_none());
+        let mut store = TrustStore::load().unwrap();
+        store.remove_peer(sender.identity.device_id()).unwrap();
+        if accept {
+            store.remove_peer(target).unwrap();
+        }
+    }
+}
+
 // Use two processes so that each side owns an independent trust store, SOA
 // arbiter and transport. The private Unix socket models only the out-of-band
 // human comparison. All four messages, SKR and MAIN travel over TCP.

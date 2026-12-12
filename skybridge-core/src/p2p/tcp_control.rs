@@ -1974,7 +1974,6 @@ async fn drive_tcp_control_connection(
     let first_frame_deadline = accepted_at + crate::p2p::INBOUND_FIRST_FRAME_DEADLINE;
     let handshake_deadline = accepted_at + crate::p2p::INBOUND_HANDSHAKE_DEADLINE;
     let mut first_frame_received = false;
-    let mut awaiting_local_approval = false;
     let mut approval_deadline = None;
     let mut pending_pairing_authority: Option<PendingPairingAuthority> = None;
     let mut pending_pairing_decision = None;
@@ -2058,7 +2057,7 @@ async fn drive_tcp_control_connection(
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if established && awaiting_local_approval => {
+            }, if established && approval_deadline.is_some() => {
                 return Err(P2PError::Timeout {
                     stage: "local TCP peer approval",
                 });
@@ -2102,7 +2101,7 @@ async fn drive_tcp_control_connection(
                     }
                     _ => std::future::pending().await,
                 }
-            }, if established && awaiting_local_approval && pending_pairing_decision.is_some() => {
+            }, if established && approval_deadline.is_some() && pending_pairing_decision.is_some() => {
                 let transaction = match decision? {
                     PairingApprovalDecision::Approved(transaction) => *transaction,
                     PairingApprovalDecision::Denied => {
@@ -2157,7 +2156,6 @@ async fn drive_tcp_control_connection(
                     max_frame_size,
                 )
                 .await?;
-                awaiting_local_approval = false;
                 approval_deadline = None;
                 pending_pairing_authority = None;
                 pending_pairing_decision = None;
@@ -2282,19 +2280,17 @@ async fn drive_tcp_control_connection(
                             established = true;
                             authorized = persistently_trusted;
                             last_authenticated_rx = tokio::time::Instant::now();
-                            if persistently_trusted {
-                                if let Some(lease) = admission_lease.as_mut() {
-                                    lease.transition(InboundAdmissionStage::AuthenticatedSession);
-                                }
-                                awaiting_local_approval = false;
-                                approval_deadline = None;
-                            } else if let Some(lease) = admission_lease.as_mut() {
-                                lease.transition(InboundAdmissionStage::ProtocolIdentityConfirmation);
-                                awaiting_local_approval = true;
-                                approval_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        + crate::p2p::INBOUND_APPROVAL_DEADLINE,
-                                );
+                            // Both roles must consume a post-Finished comparison. Only
+                            // incoming sockets have an inbound resource lease.
+                            approval_deadline = (!persistently_trusted).then(|| {
+                                tokio::time::Instant::now() + crate::p2p::INBOUND_APPROVAL_DEADLINE
+                            });
+                            if let Some(lease) = admission_lease.as_mut() {
+                                lease.transition(if persistently_trusted {
+                                    InboundAdmissionStage::AuthenticatedSession
+                                } else {
+                                    InboundAdmissionStage::ProtocolIdentityConfirmation
+                                });
                             }
 
                             if established_lease.is_none()
@@ -2525,7 +2521,6 @@ async fn drive_tcp_control_connection(
                                                 if let Some(lease) = admission_lease.as_mut() {
                                                     lease.transition(InboundAdmissionStage::AuthenticatedSession);
                                                 }
-                                                awaiting_local_approval = false;
                                                 approval_deadline = None;
                                                 pending_pairing_authority = None;
                                                 pending_pairing_decision = None;
