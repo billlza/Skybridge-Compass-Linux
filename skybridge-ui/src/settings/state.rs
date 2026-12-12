@@ -161,6 +161,7 @@ pub struct AppearanceSettings {
     pub hide_offline_devices: bool,
     pub show_device_icons: bool,
     pub connectable_devices_only: bool,
+    pub peer_signal: super::PeerSignalPreferences,
     pub show_bluetooth_rssi: bool,
     pub sort_bluetooth_by_signal: bool,
     pub minimum_bluetooth_rssi: Option<i16>,
@@ -188,6 +189,7 @@ impl Default for AppearanceSettings {
             hide_offline_devices: false,
             show_device_icons: true,
             connectable_devices_only: false,
+            peer_signal: super::PeerSignalPreferences::default(),
             show_bluetooth_rssi: true,
             sort_bluetooth_by_signal: false,
             minimum_bluetooth_rssi: None,
@@ -655,6 +657,16 @@ impl AppSettings {
 
     /// Validate every persisted value that controls allocation, concurrency, or media rate.
     pub fn validate(&self) -> Result<(), std::io::Error> {
+        let peer = self.appearance.peer_signal;
+        if !(10..=95).contains(&peer.history_percent)
+            || peer
+                .minimum_dbm
+                .is_some_and(|dbm| !(-100..=-30).contains(&dbm))
+        {
+            return Err(invalid_settings_data(
+                "invalid peer signal history weight or dBm threshold",
+            ));
+        }
         if self
             .appearance
             .minimum_bluetooth_rssi

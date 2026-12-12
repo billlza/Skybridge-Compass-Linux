@@ -136,6 +136,16 @@ impl DeviceCapability {
     }
 }
 
+/// Link measurement supplied by a peer in its advertisement. This is a
+/// display hint. It cannot identify the peer or authorize any capability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdvertisedSignal {
+    /// Normalized signal in the same 0–100 scale as the Apple dashboard.
+    pub percent: f64,
+    /// Measured RSSI, unavailable when the peer only supplies a percentage.
+    pub rssi_dbm: Option<i16>,
+}
+
 /// A discovered device
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
@@ -168,6 +178,8 @@ pub struct DiscoveredDevice {
     pub remote_addresses: Vec<SocketAddr>,
     /// File-transfer service addresses (`_skybridge-xfer._tcp`)
     pub transfer_addresses: Vec<SocketAddr>,
+    /// Optional endpoint-reported link measurement, independent of trust.
+    pub advertised_signal: Option<AdvertisedSignal>,
     /// Last seen time
     pub last_seen: Instant,
     /// Is currently online
@@ -197,6 +209,7 @@ impl DiscoveredDevice {
             quic_addresses: Vec::new(),
             remote_addresses: Vec::new(),
             transfer_addresses: Vec::new(),
+            advertised_signal: None,
             last_seen: Instant::now(),
             is_online: true,
         }

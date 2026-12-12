@@ -8789,9 +8789,23 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     });
     let dashboard_devices_ui = dashboard_page.clone();
     let devices_ui = devices_page.clone();
+    let discovery_settings = runtime_settings.clone();
+    let mut presentation_changes = discovery_settings.subscribe_validation();
     glib::MainContext::default().spawn_local(async move {
-        while devices_snapshot_rx.changed().await.is_ok() {
-            let devices = devices_snapshot_rx.borrow_and_update().clone();
+        let mut signals=skybridge_ui::PeerSignals::default();
+        let mut rendered=None;
+        loop {
+            let preferences_only=tokio::select! {
+                changed=devices_snapshot_rx.changed()=>{ if changed.is_err(){ break; } false },
+                changed=presentation_changes.changed()=>{ if changed.is_err(){ break; } true },
+            };
+            let prefs=match discovery_settings.require_current(){
+                Ok(settings)=>settings.appearance.peer_signal,
+                Err(reason)=>{tracing::error!(%reason,"Discovery presentation suspended until settings are valid");rendered=None;continue;}
+            };
+            if preferences_only && rendered==Some(prefs){ continue; }
+            rendered=Some(prefs);
+            let devices=signals.display(&devices_snapshot_rx.borrow_and_update(),prefs);
             dashboard_devices_ui.update_devices(&devices);
             devices_ui.update_devices(&devices);
         }

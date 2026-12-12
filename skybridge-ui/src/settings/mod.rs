@@ -3,6 +3,8 @@
 //! Provides settings state management and persistence for SkyBridge Compass.
 
 mod interface;
+mod peer_signal;
+pub use peer_signal::{PeerSignalPreferences, PeerSignals};
 mod portable;
 pub use portable::PortablePreferences;
 mod monitor;

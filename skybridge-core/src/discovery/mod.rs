@@ -11,4 +11,4 @@ pub use service_catalog::{CatalogService, scan_catalog, service_type};
 
 pub use manager::{DeviceDiscoveryManager, DiscoveryConfig};
 pub use mdns::{MdnsBrowser, SERVICE_TYPE};
-pub use types::{DeviceCapability, DiscoveredDevice, Platform};
+pub use types::{AdvertisedSignal, DeviceCapability, DiscoveredDevice, Platform};

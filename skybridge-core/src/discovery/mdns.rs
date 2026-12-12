@@ -214,6 +214,63 @@ fn get_txt_value(properties: &mdns_sd::TxtProperties, keys: &[&str]) -> Option<S
     None
 }
 
+/// Parse optional telemetry only after the advertisement's mandatory fields
+/// have passed validation. Preserve the closed v2 field set.
+fn advertised_signal(properties: &mdns_sd::TxtProperties) -> Option<super::AdvertisedSignal> {
+    fn unique<'a>(
+        properties: &'a mdns_sd::TxtProperties,
+        keys: &[&str],
+    ) -> Result<Option<&'a str>, ()> {
+        let mut result: Option<&str> = None;
+        for item in properties
+            .iter()
+            .filter(|p| keys.iter().any(|key| key.eq_ignore_ascii_case(p.key())))
+        {
+            let value = item.val_str().trim();
+            if value.is_empty() {
+                continue;
+            }
+            if result.is_some_and(|seen| !seen.eq_ignore_ascii_case(value)) {
+                return Err(());
+            }
+            result = Some(value);
+        }
+        Ok(result)
+    }
+    let raw = unique(properties, &["rssi", "wifiRSSI", "wifi_rssi"]).ok()?;
+    let rssi_dbm = raw.and_then(|s| {
+        let lower = s.to_ascii_lowercase();
+        let n = lower
+            .strip_suffix("dbm")
+            .unwrap_or(&lower)
+            .trim()
+            .parse::<f64>()
+            .ok()?;
+        (-127.0..=-1.0).contains(&n).then(|| n.round() as i16)
+    });
+    let unit = unique(properties, &["signalUnit", "signal_unit"]).ok()?;
+    let explicit = unique(
+        properties,
+        &[
+            "signalStrength",
+            "signal_strength",
+            "signal",
+            "signalPercent",
+            "signal_percent",
+            "signalFraction",
+            "signal_fraction",
+        ],
+    )
+    .ok()?
+    .filter(|_| !unit.is_some_and(|u| u.eq_ignore_ascii_case("dbm")))
+    .and_then(|s| s.strip_suffix('%').unwrap_or(s).trim().parse::<f64>().ok())
+    .filter(|v| (0.0..=100.0).contains(v))
+    .map(|v| if v <= 1.0 { v * 100.0 } else { v });
+    let percent = explicit
+        .or_else(|| rssi_dbm.map(|dbm| f64::from(dbm.clamp(-100, -30) + 100) * 100.0 / 70.0))?;
+    Some(super::AdvertisedSignal { percent, rssi_dbm })
+}
+
 /// mDNS service types
 pub const SERVICE_TYPE: &str = "_skybridge._tcp.local.";
 pub const QUIC_SERVICE_TYPE: &str = "_skybridge._udp.local.";
@@ -1002,6 +1059,7 @@ impl MdnsBrowser {
         let mut device = DiscoveredDevice::new(device_id, name, pub_key_fp.clone(), platform);
         device.unique_id = unique_id;
         device.os_version = os_version;
+        device.advertised_signal = advertised_signal(properties);
         device.capabilities = capabilities;
         device.supported_suites = supported_suites;
         device.protocol_version = version;
@@ -2238,6 +2296,53 @@ mod tests {
         assert_eq!(device.public_key_fingerprint, fingerprint('d'));
         assert_eq!(device.platform, Platform::Windows);
         assert_eq!(device.os_version.as_deref(), Some("Windows 11"));
+    }
+
+    #[test]
+    fn apple_link_measurements_are_optional_display_metadata() {
+        let parse = |fields: &[(&str, &str)]| {
+            let mut props = HashMap::from([
+                ("deviceId".to_owned(), "measurement-device".to_owned()),
+                ("pubKeyFP".to_owned(), fingerprint('b')),
+            ]);
+            props.extend(fields.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let info = ServiceInfo::new(
+                SERVICE_TYPE,
+                "measurement-device",
+                "host.local.",
+                "",
+                1234,
+                props,
+            )
+            .unwrap();
+            let device = MdnsBrowser::parse_service_info(&info).unwrap();
+            assert_eq!(device.public_key_fingerprint, fingerprint('b'));
+            device
+                .advertised_signal
+                .map(|signal| (signal.percent, signal.rssi_dbm))
+        };
+        assert_eq!(parse(&[("wifiRSSI", "-65 dBm")]), Some((50., Some(-65))));
+        assert_eq!(
+            parse(&[("signalStrength", "0.77"), ("signalUnit", "fraction")]),
+            Some((77., None))
+        );
+        assert_eq!(
+            parse(&[("signal_percent", "65%"), ("rssi", "-49.5")]),
+            Some((65., Some(-50)))
+        );
+        assert_eq!(
+            parse(&[
+                ("wifi_rssi", "-100"),
+                ("signal", "0.45"),
+                ("signal_unit", "dbm")
+            ]),
+            Some((0., Some(-100)))
+        );
+        assert_eq!(parse(&[("rssi", "-60"), ("wifiRSSI", "-45")]), None);
+        for invalid in ["NaN", "Inf", "-1", "101", "36% of data"] {
+            assert_eq!(parse(&[("signal", invalid)]), None);
+        }
+        assert_eq!(parse(&[]), None);
     }
 
     #[test]

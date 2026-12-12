@@ -114,6 +114,8 @@ struct DesktopDocument {
     appearance: InterfacePreferences,
     discovery: Discovery,
     devices: Devices,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_signal: Option<super::PeerSignalPreferences>,
     files: Files,
     chunk_size_kib: u32,
     video: Video,
@@ -141,6 +143,7 @@ impl PortablePreferences {
             appearance: InterfacePreferences::from_appearance(&s.appearance),
             discovery: Discovery::capture(&s.network),
             devices: Devices::capture(&s.appearance),
+            peer_signal: Some(s.appearance.peer_signal),
             files: Files::capture(&s.transfer),
             chunk_size_kib: (s.transfer.chunk_size_bytes() / 1024) as u32,
             video: Video::capture(&s.remote_desktop),
@@ -155,6 +158,9 @@ impl PortablePreferences {
             Document::Desktop(doc) => {
                 doc.appearance.apply(&mut next.appearance);
                 doc.devices.apply(&mut next.appearance);
+                if let Some(signal) = doc.peer_signal {
+                    next.appearance.peer_signal = signal;
+                }
                 doc.discovery.apply(&mut next.network);
                 doc.files.apply(&mut next.transfer);
                 next.transfer.set_chunk_size_kib(doc.chunk_size_kib)?;

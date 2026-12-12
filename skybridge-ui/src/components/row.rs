@@ -25,11 +25,19 @@ impl DeviceRow {
         } else {
             "Service found • No control endpoint"
         };
-        if show_details {
+        let mut subtitle = if show_details {
             format!("{} • {state}", device.platform)
         } else {
             state.to_owned()
+        };
+        if let Some(signal) = device.advertised_signal {
+            let label = utils::localized_text("对端信号", "Peer signal", "相手の信号");
+            subtitle.push_str(&format!(" • {label} {:.0}%", signal.percent));
+            if let Some(dbm) = signal.rssi_dbm {
+                subtitle.push_str(&format!(" ({dbm} dBm)"));
+            }
         }
+        subtitle
     }
 
     pub fn new(device: &DiscoveredDevice) -> Self {

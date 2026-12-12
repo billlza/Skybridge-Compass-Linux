@@ -48,6 +48,10 @@ pub enum SettingsChange {
     HudFps(bool),
     HudMemory(bool),
     HudCorner(crate::HudCorner),
+    ShowPeerSignal(bool),
+    SortPeerSignal(bool),
+    MinimumPeerRssi(Option<i16>),
+    PeerSignalHistory(u32),
     ShowBluetoothRssi(bool),
     SortBluetoothRssi(bool),
     MinimumBluetoothRssi(Option<i16>),
@@ -203,6 +207,13 @@ impl SettingsChange {
             Self::ScanAtStart(value) => settings.network.scan_at_start = *value,
             Self::ScanInterval(value) => settings.network.scan_interval_secs = *value,
             Self::DiscoveryTimeout(value) => settings.network.discovery_timeout_secs = *value,
+            Self::ShowPeerSignal(value) => settings.appearance.peer_signal.show = *value,
+            Self::SortPeerSignal(value) => settings.appearance.peer_signal.sort = *value,
+            Self::MinimumPeerRssi(value) => settings.appearance.peer_signal.minimum_dbm = *value,
+            Self::PeerSignalHistory(value) => {
+                settings.appearance.peer_signal.history_percent =
+                    u8::try_from(*value).map_err(|_| "invalid signal history weight")?
+            }
             Self::ShowBluetoothRssi(value) => settings.appearance.show_bluetooth_rssi = *value,
             Self::SortBluetoothRssi(value) => settings.appearance.sort_bluetooth_by_signal = *value,
             Self::MinimumBluetoothRssi(value) => {
@@ -1633,6 +1644,41 @@ pub(super) fn build(
         handler,
         &status,
     );
+    let peer_signal = settings.appearance.peer_signal;
+    check(
+        &filters,
+        tr(
+            "显示对端上报的信号",
+            "Show signal reported by peers",
+            "相手が通知した信号を表示",
+        ),
+        peer_signal.show,
+        SettingsChange::ShowPeerSignal,
+        handler,
+        &status,
+    );
+    check(
+        &filters,
+        tr("按对端信号排序", "Sort by peer signal", "相手の電波強度順"),
+        peer_signal.sort,
+        SettingsChange::SortPeerSignal,
+        handler,
+        &status,
+    );
+    let mut thresholds = vec![(
+        None,
+        tr("所有信号", "All signals", "すべての信号").to_owned(),
+    )];
+    thresholds.extend((-100..=-30).map(|db| (Some(db), format!("{db} dBm"))));
+    choice(
+        &filters,
+        tr("对端最低 RSSI", "Minimum peer RSSI", "相手の最低RSSI"),
+        peer_signal.minimum_dbm,
+        thresholds,
+        SettingsChange::MinimumPeerRssi,
+        handler,
+        &status,
+    );
     device.append(account);
     let g = group(&device, tr("本机", "This device", "このデバイス"));
     entry(
@@ -2374,6 +2420,19 @@ pub(super) fn build(
         u32::from(settings.network.webrtc_session_limit),
         1..=4,
         SettingsChange::WebRtcLimit,
+        handler,
+        &status,
+    );
+    number(
+        &limits,
+        tr(
+            "对端信号历史权重（%）",
+            "Peer signal history weight (%)",
+            "相手の信号履歴の重み（%）",
+        ),
+        u32::from(peer_signal.history_percent),
+        10..=95,
+        SettingsChange::PeerSignalHistory,
         handler,
         &status,
     );
