@@ -8745,6 +8745,20 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             (None, None)
         }
     };
+    let direct_settings = runtime_settings.clone();
+    devices_page.bind_lan_share(
+        window.upcast_ref(),
+        tcp_control_listener
+            .as_ref()
+            .and_then(|owner| owner.lan_publication()),
+        move || match direct_settings.require_current() {
+            Ok(current) => Some(effective_device_name(&current)),
+            Err(error) => {
+                tracing::warn!(%error,"cannot publish a LAN code without current settings");
+                None
+            }
+        },
+    );
     let dashboard_tx_established = dashboard_tx.clone();
     let dashboard_tx_closed = dashboard_tx.clone();
     let stream_tx_established = stream_tx.clone();

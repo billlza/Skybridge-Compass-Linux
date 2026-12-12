@@ -60,6 +60,7 @@ rcgen.workspace = true
 
 # mDNS
 mdns-sd.workspace = true
+if-addrs = "0.15.0"
 
 # HTTP
 reqwest.workspace = true

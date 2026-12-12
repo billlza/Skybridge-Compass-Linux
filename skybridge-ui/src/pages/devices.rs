@@ -26,6 +26,7 @@ pub struct DevicesPage {
     pub header: gtk::Box,
     tabs: gtk::Box,
     pub qr: Rc<super::discovery_qr::QrPage>,
+    lan_actions: [gtk::Button; 2],
     pub cloud: gtk::Box,
     /// Device list
     device_list: gtk::ListBox,
@@ -329,6 +330,20 @@ impl DevicesPage {
             "This device",
             "このデバイス",
         ))));
+        let lan_actions = ["lan-share-nearby", "lan-share-qr"].map(|key| {
+            let button = gtk::Button::with_label(utils::localized_text(
+                "连接到本机",
+                "Connect to this device",
+                "この端末に接続",
+            ));
+            button.set_sensitive(false);
+            button.set_halign(gtk::Align::Start);
+            crate::desktop::landmark(&button, key);
+            button
+        });
+        local_title.set_hexpand(true);
+        identity.append(&lan_actions[0]);
+        qr.widget.append(&lan_actions[1]);
         local_card.append(&heading);
         local_card.append(&identity);
         content.append(&local_card);
@@ -359,6 +374,7 @@ impl DevicesPage {
             qr_tab,
             tabs,
             qr,
+            lan_actions,
             cloud,
             device_list,
             devices,
@@ -368,6 +384,16 @@ impl DevicesPage {
             panel_summary,
             on_device_activated: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Share only the TCP listener already owned by this process.
+    pub fn bind_lan_share(
+        &self,
+        parent: &gtk::Window,
+        source: Option<std::sync::Arc<skybridge_core::p2p::LanDirectPublication>>,
+        name: impl Fn() -> Option<String> + 'static,
+    ) {
+        super::lan_share::bind(parent, &self.lan_actions, source, Rc::new(name));
     }
 
     pub fn add_connection_codes(&self, controls: gtk::Box) {

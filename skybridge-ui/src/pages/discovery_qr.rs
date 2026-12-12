@@ -96,15 +96,22 @@ pub(super) fn decode_gray(
     }
     Ok(Some(url))
 }
-fn texture(link: &str) -> Result<gtk::gdk::MemoryTexture, String> {
+fn qr_pixels(link: &str, limit: Option<i32>) -> Result<(i32, Vec<u8>), String> {
     let code = QrCode::encode_text(link, QrCodeEcc::Medium)
         .map_err(|_| "QR invitation exceeds capacity")?;
-    const BLOCK: i32 = 4;
-    let size = (code.size() + 8) * BLOCK;
+    // Use a four-module white border and an integral module scale.
+    let block = match limit {
+        None => 4,
+        Some(max) => (max / (code.size() + 8)).min(6),
+    };
+    if block < 2 {
+        return Err("QR code cannot be rendered legibly at this size".into());
+    }
+    let size = (code.size() + 8) * block;
     let mut pixels = Vec::with_capacity((size * size * 3) as usize);
     for y in 0..size {
         for x in 0..size {
-            let v = if code.get_module(x / BLOCK - 4, y / BLOCK - 4) {
+            let v = if code.get_module(x / block - 4, y / block - 4) {
                 0
             } else {
                 255
@@ -112,6 +119,18 @@ fn texture(link: &str) -> Result<gtk::gdk::MemoryTexture, String> {
             pixels.extend_from_slice(&[v; 3]);
         }
     }
+    Ok((size, pixels))
+}
+
+fn texture(link: &str) -> Result<gtk::gdk::MemoryTexture, String> {
+    texture_for_size(link, None)
+}
+
+pub(super) fn texture_for_size(
+    link: &str,
+    limit: Option<i32>,
+) -> Result<gtk::gdk::MemoryTexture, String> {
+    let (size, pixels) = qr_pixels(link, limit)?;
     Ok(gtk::gdk::MemoryTexture::new(
         size,
         size,
@@ -376,6 +395,27 @@ impl Drop for QrPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lan_share_decodes_the_displayed_modules_with_a_real_quiet_zone() {
+        let route = format!(
+            "skybridge://lan/v1/MTkyLjE2OC4xLjU1/4545/dGVzdC1kZXZpY2U/{}/RGVzayAx/linux",
+            "ab".repeat(32)
+        );
+        let (size, pixels) = super::qr_pixels(&route, Some(280)).unwrap();
+        let gray = pixels.iter().step_by(3).copied().collect::<Vec<_>>();
+        let n = size as usize;
+        assert!(n <= 280 && gray.len() == n * n);
+        let border = gray
+            .chunks_exact(n)
+            .take_while(|row| row.iter().all(|&v| v == 255))
+            .count();
+        assert!(border >= 8 && border.is_multiple_of(4));
+        assert_eq!(
+            super::decode_gray(&gray, n, n).unwrap().as_deref(),
+            Some(route.as_str())
+        );
+    }
+
     #[test]
     fn scanner_decodes_a_generated_skybridge_invitation_and_rejects_other_qr_text() {
         let path = std::env::temp_dir().join(format!("skybridge-qr-{}.png", std::process::id()));

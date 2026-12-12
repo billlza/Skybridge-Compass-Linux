@@ -6,6 +6,7 @@ mod devices;
 mod discovery_camera;
 mod discovery_icons;
 mod discovery_qr;
+mod lan_share;
 mod login;
 mod monitor;
 mod monitor_history;

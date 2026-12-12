@@ -69,8 +69,9 @@ pub use security_policy::{
 #[cfg(unix)]
 pub use tcp_control::UsbSelection;
 pub use tcp_control::{
-    DEFAULT_MAX_CONTROL_FRAME_SIZE, PreparedTcpControlHandle, TcpControlEvent, TcpControlHandle,
-    TcpControlListenerHandle, TcpControlService, TcpControlTaskHandle,
+    DEFAULT_MAX_CONTROL_FRAME_SIZE, LanDirectError, LanDirectOption, LanDirectPublication,
+    PreparedTcpControlHandle, TcpControlEvent, TcpControlHandle, TcpControlListenerHandle,
+    TcpControlService, TcpControlTaskHandle,
 };
 pub use trust::{
     ConnectionTrustPolicy, TrustError, TrustStore, TrustedPeerSummary, enforce_inbound_trust_policy,

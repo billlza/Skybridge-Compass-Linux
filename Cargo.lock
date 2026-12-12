@@ -4883,6 +4883,7 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "hostname",
+ "if-addrs",
  "jpeg-decoder",
  "jpeg-encoder",
  "keyring-core",

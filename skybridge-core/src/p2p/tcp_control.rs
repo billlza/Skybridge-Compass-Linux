@@ -292,17 +292,25 @@ impl From<&crate::p2p::ValidatedPairingIdentity> for PendingPairingAuthority {
 }
 
 mod identity_binding;
+mod lan_direct;
+pub use lan_direct::{LanDirectError, LanDirectOption, LanDirectPublication};
 
 type TcpControlCallback = Arc<dyn Fn(TcpControlEvent) + Send + Sync>;
 
 /// Owns the TCP control accept loop and aborts it when the application shuts down.
 pub struct TcpControlListenerHandle {
+    publication: Option<Arc<LanDirectPublication>>,
     local_addr: SocketAddr,
     task: Option<JoinHandle<()>>,
     shutdown: watch::Sender<bool>,
 }
 
 impl TcpControlListenerHandle {
+    /// Read-only view of the original listener. It cannot prolong or restart reception.
+    pub fn lan_publication(&self) -> Option<Arc<LanDirectPublication>> {
+        self.publication.clone()
+    }
+
     /// Actual address bound by the listener. This is authoritative when port zero was requested.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -907,7 +915,14 @@ impl TcpControlService {
                 }
             }
         });
+        let publication = LanDirectPublication::capture(
+            self,
+            local_addr,
+            shutdown.subscribe(),
+            task.abort_handle(),
+        );
         Ok(TcpControlListenerHandle {
+            publication,
             local_addr,
             task: Some(task),
             shutdown,

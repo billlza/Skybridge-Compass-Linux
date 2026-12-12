@@ -32,6 +32,8 @@ Choose **Remote Desktop → New connection** to enter a target. Device discovery
 
 In a VNC or camera window, choose **Stats** to see the frame size, picture payload rate and mean frame interval. Camera sessions also show decode and pixel conversion time. These readings require two frames. They disappear after three seconds without a new picture. **Copy session information** includes only current readings.
 
+On the **Nearby** and **QR** tabs, choose **Connect to this device** to display a LAN code for your phone. The current MAIN listener uses IPv4. Choose an active address in Connection details, refresh after changing networks, or copy the same route for the phone's direct connection form. The sheet checks the active address and signer again before copying. It cannot start a listener or authorize pairing. If the handshake policy changes, restart the client before sharing.
+
 First-time **desktop pairing** with a PIB v3 peer requires the comparison code displayed on both devices to match. Confirm it on both devices. A new signed KEM refresh on the control channel binds the current suite to that identity before the file channel becomes available.
 
 For a **USB** session, first pair the phone or tablet and open its SkyBridge app. Choose the physical device in USB Management and select its saved signing identity. Apple USB requires a working local usbmuxd service. Android requires USB accessory access and explicit permission to switch modes. No driver or USB access policy is changed by this client. The verified state requires an admitted post-quantum suite. Only peers advertising an authenticated file channel can receive files over that cable.

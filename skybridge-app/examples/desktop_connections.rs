@@ -246,6 +246,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.usb_page.update_devices(&[]);
     assert!(find(page, "usb-verify-selected").is_none());
+
+    ui.view_stack.set_visible_child_name("devices");
+    ui.devices_page
+        .bind_lan_share(window.upcast_ref(), None, || {
+            panic!("a stopped listener should not prepare device information")
+        });
+    for key in ["sb-ui-lan-share-nearby", "sb-ui-lan-share-qr"] {
+        if key.ends_with("-qr") {
+            ui.devices_page.show_pairing_options();
+        }
+        drain();
+        let button = field::<gtk::Button>(window.upcast_ref(), key);
+        assert!(button.is_mapped() && button.is_sensitive());
+        button.emit_clicked();
+        drain();
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|d| d.is_visible() && find(d.upcast_ref(), "sb-ui-lan-share-refresh").is_some())
+            .ok_or("LAN connection information did not open")?;
+        let refresh = field::<gtk::Button>(&dialog, "sb-ui-lan-share-refresh");
+        let copy = field::<gtk::Button>(&dialog, "sb-ui-lan-share-copy");
+        let preview = field::<gtk::Picture>(&dialog, "sb-ui-lan-share-code");
+        for step in 0..2 {
+            if step == 1 {
+                refresh.emit_clicked();
+                drain();
+            }
+            assert!(!copy.is_sensitive() && !preview.is_mapped() && preview.paintable().is_none());
+            assert!(refresh.is_sensitive() && refresh.is_mapped());
+        }
+        dialog.close();
+        drain();
+    }
+    println!("GTK nearby and QR panels refuse to share a stopped listener after refresh");
     window.close();
     println!(
         "GTK desktop endpoint form, consent reset, credential clearing and USB row selection passed"
