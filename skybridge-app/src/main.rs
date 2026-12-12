@@ -3249,6 +3249,7 @@ fn build_pairing_identity_exchange(
     pqc: bool,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        file_transfer_port: None,
         capabilities: pqc.then(|| vec![skybridge_core::p2p::WEBRTC_SAS_CAPABILITY.to_string()]),
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
         device_id: identity.device_id().to_string(),
@@ -6926,8 +6927,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         }
     };
     let transfer_engine = Arc::new(FileTransferEngine::new());
+    let transfer_keys = Arc::new(TransferKeyStore::new());
     #[cfg(feature = "webrtc")]
-    let outbound_registry = outbound_transfer::Registry::new(transfer_engine.clone());
+    let outbound_registry = outbound_transfer::Registry::with_classic(
+        transfer_engine.clone(),
+        transfer_keys.clone(),
+        runtime.handle().clone(),
+        runtime_settings.clone(),
+    );
     #[cfg(feature = "webrtc")]
     let cloud_registry = Arc::new(cloud_devices::Registry::default());
     #[cfg(feature = "webrtc")]
@@ -6936,7 +6943,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         glib::MainContext::default().spawn_local(clipboard_ui);
         registry
     };
-    let transfer_keys = Arc::new(TransferKeyStore::new());
     p2p_manager.set_transfer_key_store(Arc::clone(&transfer_keys));
     p2p_manager.set_inbound_admission_controller(Arc::clone(&inbound_admission));
     let mut p2p_manager = Arc::new(p2p_manager);
@@ -11774,6 +11780,7 @@ fn transfer_config_from_settings(settings: &AppSettings) -> TransferConfig {
         zstd_level: settings.transfer.zstd_level,
         encryption_enabled: true,
         resume_enabled: settings.transfer.enable_resume,
+        classic_retries: settings.transfer.classic_retries,
         local_policy: settings.transfer.local_policy(),
         manifest_dir: None,
         verify_chunks: settings.transfer.verify_chunks,
@@ -12552,6 +12559,23 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
     };
 
     transfer_engine.set_config(transfer_config_from_settings(&settings));
+    let checkpoint_dir = AppSettings::data_dir()
+        .map_err(|error| format!("file checkpoint directory: {error}"))?
+        .join("classic-files");
+    let classic_policy = |settings: &AppSettings| {
+        (
+            settings.allows_file_transfers() && settings.transfer.receive_classic,
+            settings.transfer.save_location.clone(),
+        )
+    };
+    let mut applied_classic = classic_policy(&settings);
+    transfer_keys.configure_classic_receiver(
+        applied_classic.0,
+        transfer_engine.clone(),
+        incoming_prompt_config.clone(),
+        applied_classic.1.clone(),
+        checkpoint_dir.clone(),
+    );
     let remote_manager = Arc::new(RemoteDesktopManager::new());
     remote_manager
         .update_streaming_config(
@@ -13054,6 +13078,14 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                             "changing Q-Periapt beta preference requires an application restart so runtime admission and identity key material remain one atomic snapshot",
                         );
                         security_policy_updates.publish_invalid();
+                        applied_classic.0 = false;
+                        transfer_keys_updates.configure_classic_receiver(
+                            false,
+                            transfer_engine_updates.clone(),
+                            incoming_prompt_config.clone(),
+                            applied_classic.1.clone(),
+                            checkpoint_dir.clone(),
+                        );
                         match settings_runtime_state.publish_invalid(&reason) {
                             Ok(true) => tracing::error!(
                                 %reason,
@@ -13074,6 +13106,14 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                         .publish_valid(connection_security_policy_from_settings(&settings));
                     if let Err(error) = settings_runtime_state.publish_valid(settings.clone()) {
                         security_policy_updates.publish_invalid();
+                        applied_classic.0 = false;
+                        transfer_keys_updates.configure_classic_receiver(
+                            false,
+                            transfer_engine_updates.clone(),
+                            incoming_prompt_config.clone(),
+                            applied_classic.1.clone(),
+                            checkpoint_dir.clone(),
+                        );
                         tracing::error!(%error, "settings watcher could not publish a valid snapshot");
                         failures.record(format!(
                             "settings watcher could not publish a valid snapshot: {error}"
@@ -13084,6 +13124,14 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 }
                 Err(error) => {
                     security_policy_updates.publish_invalid();
+                    applied_classic.0 = false;
+                    transfer_keys_updates.configure_classic_receiver(
+                        false,
+                        transfer_engine_updates.clone(),
+                        incoming_prompt_config.clone(),
+                        applied_classic.1.clone(),
+                        checkpoint_dir.clone(),
+                    );
                     match settings_runtime_state.publish_invalid(&error) {
                         Ok(true) => tracing::error!(
                             %error,
@@ -13468,6 +13516,17 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 }
             }
 
+            let desired_classic = classic_policy(&settings);
+            if desired_classic != applied_classic {
+                transfer_keys_updates.configure_classic_receiver(
+                    desired_classic.0,
+                    transfer_engine_updates.clone(),
+                    incoming_prompt_config.clone(),
+                    desired_classic.1.clone(),
+                    checkpoint_dir.clone(),
+                );
+                applied_classic = desired_classic;
+            }
             let transfer_config = transfer_config_from_settings(&settings);
             if transfer_config != last_transfer_config {
                 transfer_engine_updates.set_config(transfer_config.clone());
@@ -15792,6 +15851,7 @@ mod webrtc_security_tests {
 
     fn pairing_payload(device_id: &str) -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            file_transfer_port: None,
             capabilities: None,
             account_display_name: None,
             nebula_id: None,

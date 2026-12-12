@@ -212,6 +212,10 @@ impl AppSettings {
     }
 
     pub fn allows_webrtc_files(&self) -> bool {
+        self.allows_file_transfers()
+    }
+
+    pub fn allows_file_transfers(&self) -> bool {
         self.remote_desktop.enable_file_transfer
             && self
                 .device
@@ -738,6 +742,10 @@ pub struct TransferSettings {
     pub max_parallel_chunks: usize,
     /// Enable transfer resume
     pub enable_resume: bool,
+    /// Receive from a verified control connection only after a local opt-in.
+    pub receive_classic: bool,
+    /// Retries of an interrupted classic stream with an authenticated checkpoint.
+    pub classic_retries: u8,
     /// Verify chunks with BLAKE3
     pub verify_chunks: bool,
     /// Auto-accept from trusted devices
@@ -772,6 +780,8 @@ impl Default for TransferSettings {
             max_concurrent: 3,
             max_parallel_chunks: 4,
             enable_resume: true,
+            receive_classic: false,
+            classic_retries: 3,
             verify_chunks: true,
             auto_accept_trusted: false,
             confirm_overwrite: true,
@@ -797,6 +807,10 @@ struct TransferSettingsWire {
     max_concurrent: usize,
     max_parallel_chunks: usize,
     enable_resume: bool,
+    #[serde(default)]
+    receive_classic: bool,
+    #[serde(default)]
+    classic_retries: Option<u8>,
     verify_chunks: bool,
     auto_accept_trusted: bool,
     confirm_overwrite: bool,
@@ -858,6 +872,8 @@ impl<'de> Deserialize<'de> for TransferSettings {
             max_concurrent: wire.max_concurrent,
             max_parallel_chunks: wire.max_parallel_chunks,
             enable_resume: wire.enable_resume,
+            receive_classic: wire.receive_classic,
+            classic_retries: wire.classic_retries.unwrap_or(3),
             verify_chunks: wire.verify_chunks,
             auto_accept_trusted: wire.auto_accept_trusted,
             confirm_overwrite: wire.confirm_overwrite,
@@ -894,6 +910,9 @@ impl TransferSettings {
     }
 
     fn validate(&self) -> Result<(), std::io::Error> {
+        if self.classic_retries > 10 {
+            return Err(invalid_settings_data("classic file retry limit exceeds 10"));
+        }
         if self.rate_limit_mib_per_sec > 500 {
             return Err(invalid_settings_data(
                 "transfer rate limit exceeds 500 MiB/s",

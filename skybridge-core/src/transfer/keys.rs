@@ -11,12 +11,16 @@ struct TransferKeyEntry {
     connection_id: String,
     generation: uuid::Uuid,
     keys: SessionKeys,
+    #[cfg(unix)]
+    classic: Option<ClassicBinding>,
 }
 
 /// Stores PQC session keys per peer for file transfer encryption.
 #[derive(Default)]
 pub struct TransferKeyStore {
     inner: RwLock<HashMap<String, TransferKeyEntry>>,
+    #[cfg(unix)]
+    pub(super) receiver: RwLock<Option<super::classic::ReceiveOptions>>,
 }
 
 /// Connection-owned capability for a peer's file-transfer session keys.
@@ -33,9 +37,7 @@ pub(crate) struct TransferKeyLease {
 impl TransferKeyStore {
     /// Create a new key store.
     pub fn new() -> Self {
-        Self {
-            inner: RwLock::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     /// Register session keys owned by one exact live connection generation.
@@ -54,6 +56,8 @@ impl TransferKeyStore {
                 connection_id: connection_id.clone(),
                 generation,
                 keys,
+                #[cfg(unix)]
+                classic: None,
             },
         );
         TransferKeyLease {
@@ -88,6 +92,99 @@ impl Drop for TransferKeyLease {
         if let Some(store) = self.store.upgrade() {
             store.remove_exact(&self.peer_id, &self.connection_id, self.generation);
         }
+    }
+}
+
+#[cfg(unix)]
+use super::classic::{ClassicTarget, Route, Session};
+
+#[cfg(unix)]
+struct ClassicBinding {
+    route: Route,
+    live: tokio::sync::watch::Sender<()>,
+}
+
+#[cfg(unix)]
+impl TransferKeyLease {
+    pub(crate) fn current_tcp_material(
+        &self,
+        peer: &str,
+        connection: &str,
+        keys: &SessionKeys,
+    ) -> bool {
+        self.store.upgrade().is_some_and(|store| {
+            store.inner.read().get(peer).is_some_and(|entry| {
+                self.generation == entry.generation
+                    && entry.connection_id == connection
+                    && entry.keys.transcript_hash() == keys.transcript_hash()
+            })
+        })
+    }
+
+    pub(crate) fn bind_classic(&mut self, route: Route) -> std::io::Result<()> {
+        let store = self
+            .store
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("file session owner ended"))?;
+        let mut entries = store.inner.write();
+        let entry = entries
+            .get_mut(&self.peer_id)
+            .filter(|entry| {
+                self.generation == entry.generation
+                    && self.connection_id == entry.connection_id
+                    && self.peer_id == route.peer.device_id
+                    && entry.keys.transcript_hash == route.transcript
+            })
+            .ok_or_else(|| std::io::Error::other("stale classic file authority"))?;
+        if let Some(bound) = entry.classic.as_ref() {
+            if bound.route.same_offer(&route) {
+                return Ok(());
+            }
+            self.generation = uuid::Uuid::new_v4();
+            entry.generation = self.generation;
+        }
+        let (live, _) = tokio::sync::watch::channel(());
+        entry.classic = Some(ClassicBinding { route, live });
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl TransferKeyStore {
+    /// File endpoints come exclusively from the current, approved pairing exchange.
+    pub fn classic_targets(&self) -> Vec<ClassicTarget> {
+        let mut result = self
+            .inner
+            .read()
+            .values()
+            .filter_map(|entry| {
+                let route = &entry.classic.as_ref()?.route;
+                route.endpoint.map(|_| route.target(entry.generation))
+            })
+            .collect::<Vec<_>>();
+        result.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        result
+    }
+
+    pub(super) fn classic_session(
+        &self,
+        peer: &str,
+        generation: Option<uuid::Uuid>,
+        connection: Option<&str>,
+    ) -> Option<Session> {
+        let entries = self.inner.read();
+        let entry = entries.get(peer)?;
+        let bound = entry.classic.as_ref()?;
+        if generation.is_some_and(|id| id != entry.generation)
+            || connection.is_some_and(|id| id != entry.connection_id)
+        {
+            return None;
+        }
+        Some(Session {
+            route: bound.route.clone(),
+            keys: entry.keys.clone(),
+            live: bound.live.subscribe(),
+        })
     }
 }
 

@@ -83,6 +83,8 @@ pub enum SettingsChange {
     TransferChunkKiB(u32),
     TransferNotifications(bool),
     ResumeTransfers(bool),
+    ReceiveClassic(bool),
+    ClassicRetries(u32),
     KeepTransferHistory(bool),
     KeepAwake(bool),
     ScanFiles(bool),
@@ -287,6 +289,13 @@ impl SettingsChange {
             Self::ScanLevel(v) => settings.transfer.scan_level = *v,
             Self::KeepTransferHistory(v) => settings.transfer.keep_history = *v,
             Self::ResumeTransfers(v) => settings.transfer.enable_resume = *v,
+            Self::ReceiveClassic(v) => settings.transfer.receive_classic = *v,
+            Self::ClassicRetries(v) => {
+                settings.transfer.classic_retries = u8::try_from(*v)
+                    .ok()
+                    .filter(|n| *n <= 10)
+                    .ok_or("Invalid retry count")?
+            }
             Self::ThrottleAlerts(v) => settings.monitoring.throttle_alerts = *v,
             Self::TransferNotifications(v) => settings.transfer.notify_on_complete = *v,
             Self::TransferRate(v) => settings.transfer.rate_limit_mib_per_sec = *v,
@@ -1816,6 +1825,40 @@ pub(super) fn build(
             (FileScanLevel::Strict, tr("严格", "Strict", "厳格").into()),
         ],
         SettingsChange::ScanLevel,
+        handler,
+        &status,
+    );
+    let classic = preference_section(
+        &transfer,
+        tr(
+            "已验证的本地连接",
+            "Verified local connections",
+            "認証済みのローカル接続",
+        ),
+        false,
+    );
+    check(
+        &classic,
+        tr(
+            "接收来自已配对设备的文件",
+            "Receive files from paired devices",
+            "ペアリング済みの端末からファイルを受信",
+        ),
+        settings.transfer.receive_classic,
+        SettingsChange::ReceiveClassic,
+        handler,
+        &status,
+    );
+    number(
+        &classic,
+        tr(
+            "中断后自动续传次数",
+            "Automatic resume attempts",
+            "中断後の自動再開回数",
+        ),
+        u32::from(settings.transfer.classic_retries),
+        0..=10,
+        SettingsChange::ClassicRetries,
         handler,
         &status,
     );

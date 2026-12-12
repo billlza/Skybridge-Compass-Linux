@@ -1,0 +1,222 @@
+//! Authenticated classic file transfer over a separate, session-bound byte stream.
+mod store;
+mod wire;
+
+mod receive;
+mod send;
+
+use super::{FileTransferEngine, IncomingTransferPromptConfig, TransferKeyStore};
+use crate::p2p::{
+    LocalIdentity, PairingIdentityExchangePayload, PeerIdentity, SessionKeys,
+    ValidatedPairingIdentity,
+};
+pub use send::{ClassicAttempt, ClassicSend, Delivery};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
+use tokio::sync::watch;
+
+pub(super) fn validate_identifier(id: &str) -> io::Result<()> {
+    wire::validate_id(id).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// A selectable in-process capability, never constructed from discovery data.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClassicTarget {
+    /// Authenticated remote device ID.
+    pub device_id: String,
+    /// The exact signing-key fingerprint bound to the session.
+    pub signer: String,
+    /// Local, unique key generation. Invalidated by disconnect or rekey.
+    pub generation: uuid::Uuid,
+    /// Verified file-resume advertisement.
+    pub resume: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Route {
+    local_id: String,
+    local_signer: String,
+    pub(super) peer: PeerIdentity,
+    pub(super) endpoint: Option<SocketAddr>,
+    pub(super) transcript: Vec<u8>,
+    approval: bool,
+    resume: bool,
+}
+
+impl Route {
+    pub(crate) fn from_pairing(
+        identity: &LocalIdentity,
+        pairing: &ValidatedPairingIdentity,
+        payload: &PairingIdentityExchangePayload,
+        mut address: SocketAddr,
+    ) -> io::Result<Self> {
+        let features = payload.capabilities.as_deref().unwrap_or_default();
+        if features.len() > 64
+            || features
+                .iter()
+                .any(|f| f.is_empty() || f.len() > 256 || f.chars().any(char::is_control))
+            || payload.file_transfer_port == Some(0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid file capabilities",
+            ));
+        }
+        let has = |name: &str| features.iter().any(|f| f.trim().eq_ignore_ascii_case(name));
+        let endpoint = payload
+            .file_transfer_port
+            .filter(|_| has("file_transfer"))
+            .map(|port| {
+                address.set_port(port);
+                address
+            });
+        Ok(Self {
+            local_id: identity.device_id.clone(),
+            local_signer: identity
+                .primary_signing_fingerprint()
+                .ok_or_else(|| io::Error::other("missing local signing identity"))?,
+            peer: pairing.peer().clone(),
+            endpoint,
+            transcript: pairing.transcript_hash().to_vec(),
+            approval: has("classic_approval_v1"),
+            resume: has("classic_resume"),
+        })
+    }
+    pub(super) fn same_offer(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.transcript == other.transcript
+            && self.peer.device_id == other.peer.device_id
+            && self.peer.public_key_fingerprint == other.peer.public_key_fingerprint
+            && self.approval == other.approval
+            && self.resume == other.resume
+    }
+    pub(super) fn target(&self, generation: uuid::Uuid) -> ClassicTarget {
+        ClassicTarget {
+            device_id: self.peer.device_id.clone(),
+            signer: self.peer.public_key_fingerprint.clone(),
+            generation,
+            resume: self.resume,
+        }
+    }
+}
+
+pub(super) struct Session {
+    pub(super) route: Route,
+    pub(super) keys: SessionKeys,
+    pub(super) live: watch::Receiver<()>,
+}
+impl Session {
+    fn key(&self, id: &str) -> wire::Result<wire::Key> {
+        self.authorize()?;
+        wire::Key::derive(
+            self.keys.app_secure_send_key(),
+            self.keys.app_secure_receive_key(),
+            id,
+        )
+    }
+    fn authorize(&self) -> wire::Result<()> {
+        if self.live.has_changed().is_err() || self.route.transcript != self.keys.transcript_hash()
+        {
+            return Err(wire::Error::Revoked);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReceiveOptions {
+    engine: Arc<FileTransferEngine>,
+    prompt: IncomingTransferPromptConfig,
+    destination: PathBuf,
+    checkpoints: PathBuf,
+    generation: uuid::Uuid,
+}
+
+impl TransferKeyStore {
+    /// Enables or revokes the per-peer listener. The separate, unauthenticated
+    /// compatibility protocol remains loopback-only regardless of this setting.
+    pub fn configure_classic_receiver(
+        &self,
+        enabled: bool,
+        engine: Arc<FileTransferEngine>,
+        prompt: IncomingTransferPromptConfig,
+        destination: PathBuf,
+        checkpoints: PathBuf,
+    ) {
+        *self.receiver.write() = enabled.then(|| ReceiveOptions {
+            engine,
+            prompt,
+            destination,
+            checkpoints,
+            generation: uuid::Uuid::new_v4(),
+        });
+    }
+}
+
+/// A per-control-session socket. There is no general listener on all interfaces and
+/// no unencrypted legacy protocol on this port. Dropping its owner aborts all workers.
+#[derive(Default)]
+pub(crate) struct Listener {
+    workers: tokio::task::JoinSet<io::Result<()>>,
+    active: Option<(uuid::Uuid, u16)>,
+}
+
+impl Listener {
+    pub(crate) fn port(&self) -> Option<u16> {
+        self.active.map(|(_, port)| port)
+    }
+
+    pub(crate) async fn refresh(
+        &mut self,
+        store: &Arc<TransferKeyStore>,
+        local: SocketAddr,
+        remote: SocketAddr,
+        connection: &str,
+    ) -> io::Result<bool> {
+        if let Some(result) = self.workers.try_join_next() {
+            result.map_err(io::Error::other)??;
+            return Err(io::Error::other("file listener terminated unexpectedly"));
+        }
+        let config = store.receiver.read().clone();
+        if self.active.map(|(generation, _)| generation) == config.as_ref().map(|c| c.generation) {
+            return Ok(false);
+        }
+        self.workers.shutdown().await;
+        self.active = None;
+        if let Some(config) = config {
+            let mut bind = local;
+            bind.set_port(0);
+            let socket = tokio::net::TcpListener::bind(bind).await?;
+            self.active = Some((config.generation, socket.local_addr()?.port()));
+            let store = Arc::clone(store);
+            let connection = connection.to_string();
+            self.workers.spawn(async move{
+                let mut clients=tokio::task::JoinSet::new();
+                loop{
+                    tokio::select!{
+                        biased;
+                        Some(done)=clients.join_next(), if !clients.is_empty()=>{done.map_err(io::Error::other)?;}
+                        accepted=socket.accept(), if clients.len()<5=>{
+                            let (stream,addr)=accepted?;
+                            if addr.ip()!=remote.ip(){continue;}
+                            let owner=store.clone();
+                            let config=config.clone();
+                            let connection=connection.clone();
+                            clients.spawn(async move{
+                                match tokio::time::timeout(std::time::Duration::from_secs(3600),receive::serve(stream,&owner,&connection,&config)).await {
+                                    Ok(Ok(()))=>{},
+                                    Ok(Err(wire::Error::Paused(bytes)))=>tracing::info!(bytes,"retained approved classic file prefix"),
+                                    Ok(Err(error))=>tracing::warn!(error=%error,"classic file reception failed"),
+                                    Err(_)=>tracing::warn!("classic file receive deadline expired"),
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests;

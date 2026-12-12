@@ -321,6 +321,9 @@ pub struct TransferConfig {
     pub encryption_enabled: bool,
     /// Enable resumption with manifest files
     pub resume_enabled: bool,
+    /// Maximum automatic retries after an interrupted authenticated file stream.
+    #[serde(default = "default_classic_retries")]
+    pub classic_retries: u8,
     /// Local power and scan policy for each newly authorized file.
     #[serde(default)]
     pub local_policy: super::LocalFilePolicy,
@@ -330,6 +333,10 @@ pub struct TransferConfig {
     pub verify_chunks: bool,
     /// Connection latency threshold for compression strategy (ms)
     pub latency_threshold_ms: u32,
+}
+
+fn default_classic_retries() -> u8 {
+    3
 }
 
 impl Default for TransferConfig {
@@ -343,6 +350,7 @@ impl Default for TransferConfig {
             zstd_level: 10,
             encryption_enabled: true,
             resume_enabled: true,
+            classic_retries: default_classic_retries(),
             local_policy: Default::default(),
             manifest_dir: None,
             verify_chunks: true,

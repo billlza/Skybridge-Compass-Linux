@@ -1,0 +1,217 @@
+use super::*;
+use crate::{
+    crypto::{CryptoSuiteId, SignatureAlgorithm},
+    p2p::HandshakeRole,
+    transfer::{IncomingTransferDecision, TransferConfig, TransferKeyLease, TransferState},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::mpsc};
+
+fn bind(
+    store: &Arc<TransferKeyStore>,
+    sender: bool,
+    endpoint: Option<SocketAddr>,
+    marker: u8,
+) -> TransferKeyLease {
+    let (local, peer, send, recv, role) = if sender {
+        (
+            "sender",
+            "recipient",
+            marker,
+            marker + 1,
+            HandshakeRole::Initiator,
+        )
+    } else {
+        (
+            "recipient",
+            "sender",
+            marker + 1,
+            marker,
+            HandshakeRole::Responder,
+        )
+    };
+    let keys = SessionKeys {
+        suite_id: CryptoSuiteId::X25519Aes256GcmEd25519,
+        send_control_key: vec![send; 32],
+        recv_control_key: vec![recv; 32],
+        send_video_key: vec![send; 32],
+        recv_video_key: vec![recv; 32],
+        send_file_key: vec![send; 32],
+        recv_file_key: vec![recv; 32],
+        epoch: 1,
+        role,
+        transcript_hash: vec![marker; 32],
+    };
+    let mut lease = store.register_for_connection(peer, "main", keys);
+    let route = Route {
+        local_id: local.into(),
+        local_signer: format!("{local}-signer"),
+        peer: PeerIdentity {
+            device_id: peer.into(),
+            public_key_fingerprint: format!("{peer}-signer"),
+            signing_algorithm: SignatureAlgorithm::Ed25519,
+            signing_public_key: vec![1; 32],
+            kem_public_key: vec![],
+            platform: crate::Platform::Ubuntu,
+            protocol_version: "1".into(),
+        },
+        transcript: vec![marker; 32],
+        endpoint,
+        approval: true,
+        resume: true,
+    };
+    lease.bind_classic(route).unwrap();
+    lease
+}
+
+#[tokio::test]
+async fn approved_tcp_transfer_reopens_the_prefix_under_a_fresh_session() {
+    tokio::time::timeout(Duration::from_secs(15), round_trip())
+        .await
+        .expect("classic transfer stalled");
+}
+
+async fn round_trip() {
+    let folder_handle = tempfile::tempdir().unwrap();
+    let folder = folder_handle.path().canonicalize().unwrap();
+    let source = folder.join("校验.bin");
+    let target = folder.join("saved.bin");
+    let data = (0..393217).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    tokio::fs::write(&source, &data).await.unwrap();
+    let engine = Arc::new(FileTransferEngine::with_config(TransferConfig {
+        chunk_size: 65536,
+        ..Default::default()
+    }));
+    let (tx, mut prompts) = mpsc::channel(2);
+    let (complete, mut completed) = mpsc::channel(2);
+    let incoming = Arc::new(TransferKeyStore::new());
+    let outgoing = Arc::new(TransferKeyStore::new());
+    incoming.configure_classic_receiver(
+        true,
+        engine.clone(),
+        IncomingTransferPromptConfig {
+            request_tx: tx,
+            completed_tx: Some(complete),
+            decision_timeout: Duration::from_secs(3),
+        },
+        folder.clone(),
+        folder.join("checkpoints"),
+    );
+    let config = incoming.receiver.read().clone().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = tcp.local_addr().unwrap();
+    let first_sender = bind(&outgoing, true, Some(endpoint), 10);
+    let first_receiver = bind(&incoming, false, None, 10);
+    let old = outgoing.classic_targets().remove(0);
+    let (_cancel, cancelled) = watch::channel(false);
+    let request = |paused| ClassicSend {
+        path: source.clone(),
+        cancelled: cancelled.clone(),
+        pause: Arc::new(AtomicBool::new(paused)),
+        completion_attempted: Arc::default(),
+    };
+    let mut attempt = ClassicAttempt::default();
+    let receive = || async {
+        let (stream, _) = tcp.accept().await.unwrap();
+        receive::serve(stream, &incoming, "main", &config).await
+    };
+    let approve = async {
+        let prompt = prompts.recv().await.unwrap();
+        assert_eq!(
+            prompt.request.peer_evidence.authenticated_device_id(),
+            Some("sender")
+        );
+        assert!(!target.exists());
+        prompt
+            .decision_tx
+            .send(IncomingTransferDecision {
+                accept: true,
+                save_path: Some(target.clone()),
+                overwrite: false,
+            })
+            .unwrap();
+    };
+    let (first, interruption, _) = tokio::join!(
+        outgoing.send_classic(&old, request(true), &mut attempt, &engine),
+        receive(),
+        approve
+    );
+    assert!(first.is_err());
+    assert!(
+        matches!(interruption, Err(wire::Error::Paused(65536))),
+        "{interruption:?}"
+    );
+    assert!(attempt.can_continue() && attempt.offered() == 65536 && !target.exists());
+    assert_eq!(engine.transfers().await[0].state, TransferState::Paused);
+    let _next_sender = bind(&outgoing, true, Some(endpoint), 20);
+    let _next_receiver = bind(&incoming, false, None, 20);
+    drop((first_sender, first_receiver));
+    assert!(
+        outgoing
+            .send_classic(&old, request(false), &mut attempt, &engine)
+            .await
+            .is_err()
+    );
+    let current = outgoing.classic_targets().remove(0);
+    let mut changed = data.clone();
+    changed[0] ^= 1;
+    tokio::fs::write(&source, &changed).await.unwrap();
+    assert!(
+        outgoing
+            .send_classic(&current, request(false), &mut attempt, &engine)
+            .await
+            .is_err()
+    );
+    assert!(attempt.can_continue());
+    tokio::fs::write(&source, &data).await.unwrap();
+    let send = request(false);
+    let attempted = send.completion_attempted.clone();
+    let (result, received) = tokio::join!(
+        outgoing.send_classic(&current, send, &mut attempt, &engine),
+        receive()
+    );
+    received.unwrap();
+    let receipt = result.unwrap();
+    assert!(attempted.load(Ordering::Acquire));
+    assert_eq!(receipt.accepted_offset, Some(65536));
+    assert_eq!(receipt.bytes, 393217);
+    assert_eq!(receipt.sha256, hex::encode(Sha256::digest(&data)));
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), data);
+    assert_eq!(
+        completed.recv().await.unwrap().transfer_id,
+        receipt.transfer_id
+    );
+    assert_eq!(engine.transfers().await[0].state, TransferState::Completed);
+    assert!(prompts.try_recv().is_err());
+    assert!(
+        std::fs::read_dir(&config.checkpoints).unwrap().all(|p| p
+            .unwrap()
+            .path()
+            .extension()
+            .unwrap()
+            != "resume")
+    );
+}
+
+#[tokio::test]
+async fn closing_a_lease_revokes_metadata_and_file_endpoints() {
+    let store = Arc::new(TransferKeyStore::new());
+    let lease = bind(&store, true, Some("127.0.0.1:12345".parse().unwrap()), 21);
+    let peer = store.classic_targets().remove(0);
+    let session = store
+        .classic_session(&peer.device_id, Some(peer.generation), None)
+        .unwrap();
+    assert!(session.key("transfer").is_ok());
+    assert!(
+        store
+            .classic_session(&peer.device_id, None, Some("different"))
+            .is_none()
+    );
+    drop(lease);
+    assert!(store.classic_targets().is_empty());
+    assert!(matches!(session.key("transfer"), Err(wire::Error::Revoked)));
+}

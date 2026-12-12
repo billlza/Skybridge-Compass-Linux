@@ -97,6 +97,56 @@ impl InboundTransferSpec {
         limits.validate()?;
         validate_bounded_text("transfer ID", &transfer_id, limits.max_transfer_id_bytes)?;
         validate_transfer_id(&transfer_id)?;
+        Self::from_validated_id(
+            transfer_id,
+            file_name,
+            file_size,
+            chunk_size,
+            declared_total_chunks,
+            expected_sha256,
+            limits,
+        )
+    }
+
+    // The classic v2 channel has its own authenticated ID syntax. Its wire ID
+    // remains an opaque comparison value and is never used to construct paths.
+    #[cfg(unix)]
+    pub(super) fn classic(
+        transfer_id: String,
+        file_name: &str,
+        file_size: u64,
+        chunk_size: usize,
+        expected_sha256: String,
+        limits: InboundTransferLimits,
+    ) -> io::Result<Self> {
+        limits.validate()?;
+        super::classic::validate_identifier(&transfer_id)?;
+        if chunk_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty chunk size",
+            ));
+        }
+        Self::from_validated_id(
+            transfer_id,
+            file_name,
+            file_size,
+            chunk_size,
+            file_size.div_ceil(chunk_size as u64),
+            Some(expected_sha256),
+            limits,
+        )
+    }
+
+    fn from_validated_id(
+        transfer_id: String,
+        file_name: &str,
+        file_size: u64,
+        chunk_size: usize,
+        declared_total_chunks: u64,
+        expected_sha256: Option<String>,
+        limits: InboundTransferLimits,
+    ) -> io::Result<Self> {
         validate_transfer_file_name(file_name, limits.max_file_name_bytes)?;
         if file_size > limits.max_file_size {
             return Err(io::Error::new(
@@ -508,6 +558,54 @@ impl AtomicInboundFile {
             _sleep: None,
             scan: None,
         })
+    }
+
+    /// Checkpoint reads use the held descriptor. A path replacement can never
+    /// become the approved prefix or the published file.
+    #[cfg(unix)]
+    pub(super) async fn checkpoint_reader(&mut self) -> io::Result<(tokio::fs::File, [u8; 32])> {
+        use tokio::io::AsyncSeekExt;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("closed staging file"))?;
+        file.flush().await?;
+        if file.metadata().await?.len() != self.bytes_written {
+            return Err(io::Error::other("staged prefix length changed"));
+        }
+        let mut reader = file.try_clone().await?;
+        reader.rewind().await?;
+        Ok((reader, self.hasher.clone().finalize().into()))
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn verify_disk_content(&mut self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::AsyncReadExt;
+        let (mut file, expected) = self.checkpoint_reader().await?;
+        file.sync_all().await?;
+        let mut observed = Sha256::new();
+        let mut buffer = vec![0; 131072];
+        loop {
+            let count = file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            observed.update(&buffer[..count]);
+        }
+        let held = file.metadata().await?;
+        let entry = tokio::fs::symlink_metadata(&self.temp_path).await?;
+        if !entry.is_file()
+            || entry.nlink() != 1
+            || (held.dev(), held.ino()) != (entry.dev(), entry.ino())
+            || held.len() != self.bytes_written
+            || <[u8; 32]>::from(observed.finalize()) != expected
+        {
+            return Err(io::Error::other(
+                "staged file identity or SHA-256 changed before publication",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the temporary same-directory path used until commit.

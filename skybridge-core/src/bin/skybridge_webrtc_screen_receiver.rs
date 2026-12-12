@@ -776,6 +776,7 @@ async fn build_pairing_identity_exchange(
     remote_video_formats: &[String],
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        file_transfer_port: None,
         capabilities: None,
         account_display_name: None,
         nebula_id: None,

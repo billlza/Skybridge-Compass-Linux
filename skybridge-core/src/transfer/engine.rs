@@ -347,9 +347,31 @@ impl FileTransferEngine {
         metadata: FileMetadata,
         remote_device_id: String,
     ) -> Result<(), String> {
+        self.register_selected_send(id, path, metadata, remote_device_id, false)
+            .await
+    }
+
+    pub(super) async fn register_selected_send(
+        &self,
+        id: String,
+        path: PathBuf,
+        metadata: FileMetadata,
+        remote_device_id: String,
+        continuation: bool,
+    ) -> Result<(), String> {
         let mut transfers = self.transfers.write().await;
-        if transfers.contains_key(&id) {
-            return Err("outbound transfer ID is already registered".into());
+        match transfers.get(&id) {
+            Some(file)
+                if continuation
+                    && file.direction == super::types::TransferDirection::Send
+                    && file.state == TransferState::Paused
+                    && file.metadata.size == metadata.size
+                    && file.metadata.hash == metadata.hash
+                    && file.local_path == path
+                    && file.remote_device_id == remote_device_id => {}
+            Some(_) => return Err("outbound transfer ID is already registered".into()),
+            None if continuation => return Err("paused transfer is no longer available".into()),
+            None => {}
         }
         // Count active sends under the same lock as registration across all peer sessions.
         let limit = self.config().max_concurrent;
@@ -369,6 +391,24 @@ impl FileTransferEngine {
         transfer.state = TransferState::InProgress;
         transfer.started_at = Some(UtcDateTime::now());
         transfers.insert(id, transfer);
+        Ok(())
+    }
+
+    /// Bytes written to a classic socket are provisional. Only an authenticated
+    /// receipt can mark this transfer complete. A smaller resume ACK can rewind it.
+    #[cfg(unix)]
+    pub(super) async fn report_classic_bytes(&self, id: &str, bytes: u64) -> Result<(), String> {
+        let mut transfers = self.transfers.write().await;
+        let file = transfers
+            .get_mut(id)
+            .ok_or("file is no longer registered")?;
+        if file.direction != super::types::TransferDirection::Send
+            || file.state != TransferState::InProgress
+            || bytes > file.metadata.size
+        {
+            return Err("invalid active file progress".into());
+        }
+        file.progress.bytes_transferred = bytes;
         Ok(())
     }
 

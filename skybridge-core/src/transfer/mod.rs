@@ -6,6 +6,8 @@
 /// Maximum file-transfer chunk size shared by the Apple-compatible protocols.
 pub const CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES: usize = 512 * 1024;
 
+#[cfg(unix)]
+pub mod classic;
 mod engine;
 mod inbound;
 mod incoming;

@@ -1268,6 +1268,7 @@ struct TcpControlConnectionTaskParams {
 fn build_pairing_identity_exchange(
     identity: &LocalIdentity,
     advertised_pqc_kem_public_keys: Vec<(CryptoSuiteId, Vec<u8>)>,
+    file_transfer_port: Option<u16>,
 ) -> AppMessage {
     let kem_public_keys = advertised_pqc_kem_public_keys
         .into_iter()
@@ -1278,7 +1279,14 @@ fn build_pairing_identity_exchange(
         .collect();
 
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
-        capabilities: None,
+        file_transfer_port,
+        capabilities: file_transfer_port.map(|_| {
+            vec![
+                "file_transfer".into(),
+                "classic_resume".into(),
+                "classic_approval_v1".into(),
+            ]
+        }),
         account_display_name: None,
         nebula_id: None,
         protocol_identity_public_keys: Some(identity.advertised_protocol_identity_keys()),
@@ -1391,6 +1399,13 @@ fn activate_tcp_transfer_keys(
     keys: &SessionKeys,
 ) {
     if let Some(store) = store {
+        #[cfg(unix)]
+        if lease
+            .as_ref()
+            .is_some_and(|active| active.current_tcp_material(peer_id, connection_id, keys))
+        {
+            return;
+        }
         *lease = Some(store.register_for_connection(
             peer_id.to_string(),
             connection_id.to_string(),
@@ -1710,6 +1725,16 @@ async fn run_tcp_control_connection(
     let handshake_policy = policy.handshake;
     let local_crypto_suite_policy = policy.local_crypto_suite_policy;
     let trust_policy = policy.trust;
+    #[cfg(unix)]
+    let local_file_address = stream.local_addr()?;
+    #[cfg(unix)]
+    let mut file_listener = crate::transfer::classic::Listener::default();
+    #[cfg(unix)]
+    let mut pending_file_route = None;
+    #[cfg(unix)]
+    let mut file_port = None;
+    #[cfg(not(unix))]
+    let file_port = None;
     let (mut reader, mut writer) = stream.into_split();
 
     let superseded_notify = Arc::new(Notify::new());
@@ -1838,6 +1863,33 @@ async fn run_tcp_control_connection(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        #[cfg(unix)]
+        if authorized
+            && !channel.rekey_in_progress()
+            && let Some(store) = transfer_keys.as_ref()
+        {
+            if let (Some(lease), Some(route)) =
+                (transfer_key_lease.as_mut(), pending_file_route.take())
+            {
+                lease.bind_classic(route)?;
+            }
+            if file_listener
+                .refresh(store, local_file_address, peer_addr, &connection_id)
+                .await?
+            {
+                file_port = file_listener.port();
+                let update = build_pairing_identity_exchange(
+                    &identity,
+                    channel.advertised_pqc_kem_public_keys(),
+                    file_port,
+                );
+                let bytes = serde_json::to_vec(&update).map_err(|error| {
+                    P2PError::Protocol(format!("encode file capabilities: {error}"))
+                })?;
+                let sealed = channel.encrypt_app_payload(&bytes)?;
+                send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
+            }
+        }
         let current_deadline = if first_frame_received {
             handshake_deadline
         } else {
@@ -2118,10 +2170,10 @@ async fn run_tcp_control_connection(
                             // Send our bounded PQC KEM identity bundle for bootstrap.
                             let advertised_pqc_kem_public_keys =
                                 channel.advertised_pqc_kem_public_keys();
-                            if !advertised_pqc_kem_public_keys.is_empty() {
+                            if !advertised_pqc_kem_public_keys.is_empty() || transfer_keys.is_some() {
                                 let bytes = serde_json::to_vec(&build_pairing_identity_exchange(
                                     &identity,
-                                    advertised_pqc_kem_public_keys,
+                                    advertised_pqc_kem_public_keys, file_port,
                                 ))
                                     .map_err(|error| P2PError::Protocol(format!("encode pairing identity exchange: {error}")))?;
                                 let sealed = channel.encrypt_app_payload(&bytes)?;
@@ -2179,6 +2231,8 @@ async fn run_tcp_control_connection(
                                 ));
                             }
 
+                            #[cfg(unix)]
+                            { pending_file_route=None; }
                             established_session_keys = Some(keys.clone());
                             last_authenticated_rx = tokio::time::Instant::now();
                             if let Some(peer_id) = peer_device_id.as_ref() {
@@ -2273,6 +2327,11 @@ async fn run_tcp_control_connection(
                             match msg {
                                     AppMessage::PairingIdentityExchange(payload) => {
                                         let pairing = channel.validate_pairing_identity(&payload)?;
+                                        #[cfg(unix)]
+                                        if transfer_keys.is_some() {
+                                            pending_file_route=Some(crate::transfer::classic::Route::from_pairing(
+                                                &identity,&pairing,&payload,peer_addr)?);
+                                        }
                                         let device_id = pairing.peer().device_id.clone();
                                         enforce_inbound_trust_policy(
                                             trust_policy,
@@ -2353,11 +2412,11 @@ async fn run_tcp_control_connection(
                                         let advertised_pqc_kem_public_keys =
                                             channel.advertised_pqc_kem_public_keys();
                                         if pending_pairing_reply
-                                            && !advertised_pqc_kem_public_keys.is_empty()
+                                            && (!advertised_pqc_kem_public_keys.is_empty() || transfer_keys.is_some())
                                         {
                                             let bytes = serde_json::to_vec(&build_pairing_identity_exchange(
                                                 &identity,
-                                                advertised_pqc_kem_public_keys,
+                                                advertised_pqc_kem_public_keys, file_port,
                                             ))
                                                 .map_err(|error| P2PError::Protocol(format!("encode pairing identity exchange: {error}")))?;
                                             let sealed = channel.encrypt_app_payload(&bytes)?;
@@ -2879,7 +2938,7 @@ mod tests {
         let advertised = channel.advertised_pqc_kem_public_keys();
         assert!(advertised.is_empty());
         let AppMessage::PairingIdentityExchange(payload) =
-            build_pairing_identity_exchange(&identity, advertised)
+            build_pairing_identity_exchange(&identity, advertised, None)
         else {
             panic!("pairing helper must build an identity exchange");
         };
@@ -3437,6 +3496,7 @@ mod tests {
             transcript_hash: vec![7; 32],
         };
         let payload = PairingIdentityExchangePayload {
+            file_transfer_port: None,
             capabilities: None,
             account_display_name: None,
             nebula_id: None,

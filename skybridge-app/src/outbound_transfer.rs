@@ -1,9 +1,12 @@
-//! User-selected files over the existing authenticated WebRTC file protocol.
+//! One user-selected draft shared by authenticated classic and WebRTC file sessions.
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use skybridge_core::{
-    transfer::{FileTransferEngine, PreparedOutgoingFile},
+    transfer::{
+        FileTransferEngine, PreparedOutgoingFile, TransferKeyStore,
+        classic::{ClassicAttempt, ClassicSend, ClassicTarget},
+    },
     webrtc::{
         AppSecurePacketType, CrossNetworkFileTransferMessage as Message,
         CrossNetworkFileTransferOp as Op, FileReceiptStatus, FileResponseExpectation,
@@ -34,6 +37,25 @@ pub(super) struct Request {
 struct Target {
     session: String,
     token: uuid::Uuid,
+    classic: Option<ClassicTarget>,
+}
+impl Target {
+    // A new registration is never selected automatically. The user may explicitly
+    // choose the same signed device again to continue a classic transfer.
+    fn same_recipient(&self, other: &Self) -> bool {
+        match (&self.classic, &other.classic) {
+            (Some(a), Some(b)) => a.signer == b.signer && a.device_id == b.device_id,
+            _ => self == other,
+        }
+    }
+}
+
+struct ClassicWorkspace {
+    keys: Arc<TransferKeyStore>,
+    runtime: tokio::runtime::Handle,
+    settings: super::RuntimeSettings,
+    paused: Mutex<Option<(PathBuf, ClassicAttempt)>>,
+    pause: Arc<AtomicBool>,
 }
 
 struct Entry {
@@ -44,14 +66,39 @@ struct Entry {
 }
 
 pub(super) struct Registry {
+    classic: Option<ClassicWorkspace>,
     entries: Mutex<BTreeMap<String, Entry>>,
     engine: Arc<FileTransferEngine>,
     receipts: Mutex<VecDeque<serde_json::Value>>,
 }
 
 impl Registry {
+    #[cfg(test)]
     pub fn new(engine: Arc<FileTransferEngine>) -> Arc<Self> {
+        Self::create(engine, None)
+    }
+
+    pub fn with_classic(
+        engine: Arc<FileTransferEngine>,
+        keys: Arc<TransferKeyStore>,
+        runtime: tokio::runtime::Handle,
+        settings: super::RuntimeSettings,
+    ) -> Arc<Self> {
+        Self::create(
+            engine,
+            Some(ClassicWorkspace {
+                keys,
+                runtime,
+                settings,
+                paused: Mutex::default(),
+                pause: Arc::default(),
+            }),
+        )
+    }
+
+    fn create(engine: Arc<FileTransferEngine>, classic: Option<ClassicWorkspace>) -> Arc<Self> {
         Arc::new(Self {
+            classic,
             entries: Mutex::new(BTreeMap::new()),
             engine,
             receipts: Mutex::default(),
@@ -59,7 +106,8 @@ impl Registry {
     }
 
     fn targets(&self) -> Vec<(Target, String)> {
-        self.entries
+        let mut targets: Vec<_> = self
+            .entries
             .lock()
             .iter()
             .filter(|(_, entry)| {
@@ -72,15 +120,115 @@ impl Registry {
                 (
                     Target {
                         session: id.clone(),
+                        classic: None,
                         token: entry.token,
                     },
                     entry.label.clone(),
                 )
             })
-            .collect()
+            .collect();
+        if let Some(classic) = &self.classic
+            && classic
+                .settings
+                .require_current()
+                .is_ok_and(|s| s.allows_file_transfers())
+        {
+            targets.extend(classic.keys.classic_targets().into_iter().map(|peer| {
+                let label = format!("{} · P2P", peer.device_id);
+                (
+                    Target {
+                        session: format!("local:{}", peer.generation),
+                        token: peer.generation,
+                        classic: Some(peer),
+                    },
+                    label,
+                )
+            }));
+        }
+        targets
     }
 
-    fn submit(&self, target: &Target, request: Request) -> Result<(), String> {
+    fn discard_prefix(&self, path: Option<&PathBuf>) {
+        let Some(classic) = &self.classic else { return };
+        let mut pending = classic.paused.lock();
+        if pending
+            .as_ref()
+            .is_some_and(|(file, _)| path.is_none_or(|p| p == file))
+            && let Some((_, attempt)) = pending.take()
+            && let Some(id) = attempt.id().map(str::to_owned)
+        {
+            let engine = self.engine.clone();
+            classic.runtime.spawn(async move {
+                if let Err(reason) = engine.cancel_transfer(&id).await {
+                    tracing::error!(%reason,"failed to retire paused file");
+                }
+            });
+        }
+    }
+
+    fn submit(self: &Arc<Self>, target: &Target, request: Request) -> Result<(), String> {
+        if let Some(peer) = target.classic.clone() {
+            let classic = self
+                .classic
+                .as_ref()
+                .ok_or("local file transfers unavailable")?;
+            if !classic.settings.require_current()?.allows_file_transfers() {
+                return Err("file transfer disabled".into());
+            }
+            let mut pending = classic.paused.lock();
+            if pending
+                .as_ref()
+                .is_some_and(|(path, _)| *path != request.path)
+            {
+                return Err("resume or remove the original file first".into());
+            }
+            let mut attempt = pending
+                .take()
+                .map(|(_, attempt)| attempt)
+                .unwrap_or_default();
+            drop(pending);
+            let owner = self.clone();
+            let keys = classic.keys.clone();
+            let pause = classic.pause.clone();
+            let settings = classic.settings.clone();
+            classic.runtime.spawn(async move{
+                let path=request.path.clone();
+                let mut cancelled=request.cancelled.clone();
+                let mut updates=settings.subscribe_validation();
+                let (stop,stop_rx)=watch::channel(*cancelled.borrow());
+                let send=ClassicSend{path:request.path,cancelled:stop_rx,pause,completion_attempted:request.completion_attempted};
+                let delivery=keys.send_classic(&peer,send,&mut attempt,&owner.engine);
+                let result={
+                    tokio::pin!(delivery);
+                    loop{
+                        tokio::select!{
+                            biased;
+                            _=cancelled.changed()=>{stop.send_replace(true);break delivery.await;}
+                            changed=updates.changed()=>{
+                                if changed.is_err() || !settings.require_current().is_ok_and(|s|s.allows_file_transfers()){
+                                    stop.send_replace(true);break delivery.await;
+                                }
+                            }
+                            result=&mut delivery=>break result,
+                        }
+                    }
+                };
+                if attempt.can_continue() && let Some(classic)=&owner.classic{
+                    *classic.paused.lock()=Some((path,attempt));
+                }
+                let result=result.map(|receipt|{
+                    let mut receipts=owner.receipts.lock();
+                    if receipts.len()==MAX_RETIRED {receipts.pop_front();}
+                    receipts.push_back(serde_json::json!({
+                        "transfer_id":receipt.transfer_id, "file_name":receipt.name, "bytes":receipt.bytes,
+                        "sha256":receipt.sha256, "recipient":peer.device_id, "receipt_verified":true,
+                        "transport":"classic","accepted_offset":receipt.accepted_offset
+                    }));
+                });
+                if request.completion.send(result).is_err(){tracing::debug!("classic send completed after the UI owner ended");}
+            });
+            return Ok(());
+        }
         let entries = self.entries.lock();
         let entry = entries
             .get(&target.session)
@@ -459,6 +607,7 @@ struct SendControls {
     unconfirmed: RefCell<HashSet<(Target, PathBuf)>>,
     send: gtk::Button,
     cancel: gtk::Button,
+    pause: gtk::Button,
     status: gtk::Label,
     observed_status: gio::SimpleAction,
     targets: RefCell<Vec<(Target, String)>>,
@@ -471,7 +620,7 @@ struct SendControls {
 /// A batch retains the exact registration selected by the user. The next file
 /// enters that registration only after the previous receiver receipt verifies.
 async fn send_batch(
-    registry: &Registry,
+    registry: &Arc<Registry>,
     target: &Target,
     files: &[PathBuf],
     cancelled: watch::Receiver<bool>,
@@ -539,9 +688,22 @@ impl SendControls {
         self.selection_rows.set_sensitive(idle);
         self.picker
             .set_sensitive(idle && !self.targets.borrow().is_empty());
-        let can_send = self
-            .selected()
-            .is_some_and(|id| self.pinned.borrow().as_ref().is_none_or(|p| *p == id));
+        let can_send = self.selected().is_some_and(|id| {
+            self.pinned
+                .borrow()
+                .as_ref()
+                .is_none_or(|p| p.same_recipient(&id))
+        });
+        let resumable = self
+            .registry
+            .classic
+            .as_ref()
+            .is_some_and(|c| c.paused.lock().is_some());
+        self.send.set_label(if resumable {
+            tr("继续传输", "Continue", "転送を再開")
+        } else {
+            text("Send file")
+        });
         self.send
             .set_sensitive(idle && can_send && !self.draft.borrow().is_empty());
     }
@@ -616,6 +778,7 @@ impl SendControls {
                     || path.is_some_and(|removed| removed != file)
             });
         }
+        self.registry.discard_prefix(path);
         self.draft
             .borrow_mut()
             .retain(|item| path.is_some_and(|path| item != path));
@@ -631,9 +794,9 @@ impl SendControls {
         }
         let targets = self.registry.targets();
         if *self.targets.borrow() != targets {
-            self.unconfirmed
-                .borrow_mut()
-                .retain(|(peer, _)| targets.iter().any(|(live, _)| live == peer));
+            self.unconfirmed.borrow_mut().retain(|(peer, _)| {
+                peer.classic.is_some() || targets.iter().any(|(live, _)| live == peer)
+            });
             let previous = self.selected();
             let selected = previous.and_then(|old| targets.iter().position(|(id, _)| *id == old));
             let placeholder = if targets.is_empty() {
@@ -785,7 +948,12 @@ impl SendControls {
         let Some(target) = self.selected() else {
             return;
         };
-        if self.pinned.borrow().as_ref().is_some_and(|p| *p != target) {
+        if self
+            .pinned
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| !p.same_recipient(&target))
+        {
             self.status.set_text(text("Selected connection has ended"));
             return;
         }
@@ -807,7 +975,8 @@ impl SendControls {
             .filter(|file| {
                 self.unconfirmed
                     .borrow()
-                    .contains(&(target.clone(), (*file).clone()))
+                    .iter()
+                    .any(|(peer, path)| peer.same_recipient(target) && path == *file)
             })
             .collect();
         for file in pending {
@@ -847,7 +1016,7 @@ impl SendControls {
             }
             self.unconfirmed
                 .borrow_mut()
-                .remove(&(target.clone(), file.clone()));
+                .retain(|(peer, path)| !peer.same_recipient(target) || path != file);
         }
         // Each serialized batch can leave one uncertain file. Keep a bounded set even for CLI requests.
         if self.unconfirmed.borrow().len() >= MAX_SELECTED_FILES {
@@ -869,6 +1038,12 @@ impl SendControls {
         *self.cancellation.borrow_mut() = Some(cancel);
         self.buttons();
         self.cancel.set_sensitive(true);
+        if let Some(classic) = &self.registry.classic {
+            classic.pause.store(false, Ordering::Release);
+        }
+        self.pause.set_sensitive(true);
+        self.pause
+            .set_visible(from_draft && target.classic.as_ref().is_some_and(|peer| peer.resume));
         self.status.set_text(text("Preparing and sending file"));
         self.observed_status.set_state(&"sending".to_variant());
         let owner = self.clone();
@@ -880,6 +1055,7 @@ impl SendControls {
             owner.cancellation.borrow_mut().take();
             owner.busy.set(false);
             owner.cancel.set_sensitive(false);
+            owner.pause.set_visible(false);
             if owner.stopped.get() {
                 return;
             }
@@ -909,7 +1085,14 @@ impl SendControls {
                     owner
                         .status
                         .set_text(&format!("{verified}/{} · {reason}", files.len()));
-                    owner.observed_status.set_state(&"failed".to_variant());
+                    let retained = owner
+                        .registry
+                        .classic
+                        .as_ref()
+                        .is_some_and(|c| c.paused.lock().is_some());
+                    owner
+                        .observed_status
+                        .set_state(&(if retained { "paused" } else { "failed" }).to_variant());
                     verified
                 }
             };
@@ -951,6 +1134,7 @@ pub(super) fn install_ui(
         folder,
         picker,
         send,
+        pause,
         cancel,
         status,
     } = page.add_file_selection();
@@ -978,6 +1162,7 @@ pub(super) fn install_ui(
         pinned: RefCell::new(None),
         unconfirmed: RefCell::default(),
         send,
+        pause,
         cancel,
         status,
         observed_status,
@@ -1032,6 +1217,15 @@ pub(super) fn install_ui(
         }
     });
     let weak = Rc::downgrade(&owner);
+    owner.pause.connect_clicked(move |button| {
+        if let Some(owner) = weak.upgrade()
+            && let Some(classic) = &owner.registry.classic
+        {
+            classic.pause.store(true, Ordering::Release);
+            button.set_sensitive(false);
+        }
+    });
+    let weak = Rc::downgrade(&owner);
     owner.cancel.connect_clicked(move |_| {
         if let Some(owner) = weak.upgrade() {
             owner.cancel();
@@ -1080,6 +1274,19 @@ pub(super) fn install_ui(
                     None => target.session == session,
                 }
             }) {
+                if owner
+                    .registry
+                    .classic
+                    .as_ref()
+                    .is_some_and(|c| c.paused.lock().is_some())
+                {
+                    owner.status.set_text(tr(
+                        "请先处理暂停的传输",
+                        "Resume or remove the paused file first",
+                        "一時停止したファイルを先に処理してください",
+                    ));
+                    return;
+                }
                 owner.start(target, vec![PathBuf::from(path)], false);
             } else {
                 owner.status.set_text(text("Selected connection has ended"));

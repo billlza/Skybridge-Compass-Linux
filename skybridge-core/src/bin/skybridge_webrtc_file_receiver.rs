@@ -760,6 +760,7 @@ async fn build_pairing_identity_exchange(
     device_name: &str,
 ) -> AppMessage {
     AppMessage::PairingIdentityExchange(PairingIdentityExchangePayload {
+        file_transfer_port: None,
         capabilities: None,
         account_display_name: None,
         nebula_id: None,

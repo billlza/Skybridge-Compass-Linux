@@ -67,6 +67,7 @@ pub struct FileSelectionControls {
     pub picker: gtk::DropDown,
     pub send: gtk::Button,
     pub cancel: gtk::Button,
+    pub pause: gtk::Button,
     pub status: gtk::Label,
 }
 
@@ -162,6 +163,9 @@ impl TransfersPage {
         cancel.set_sensitive(false);
         row.append(&picker);
         row.append(&send);
+        let pause = gtk::Button::with_label(utils::localized_text("暂停", "Pause", "一時停止"));
+        pause.set_visible(false);
+        row.append(&pause);
         row.append(&cancel);
         let status = gtk::Label::builder()
             .label(utils::text("Connect and approve a device to send files"))
@@ -179,6 +183,7 @@ impl TransfersPage {
             folder,
             picker,
             send,
+            pause,
             cancel,
             status,
         }

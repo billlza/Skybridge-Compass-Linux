@@ -268,6 +268,7 @@ mod tests {
 
     fn pairing_payload(device_id: &str) -> PairingIdentityExchangePayload {
         PairingIdentityExchangePayload {
+            file_transfer_port: None,
             capabilities: None,
             account_display_name: None,
             nebula_id: None,
