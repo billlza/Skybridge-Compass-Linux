@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 skybridge-core = { path = "../skybridge-core" }
+skybridge-desktop-remote = { path = "../skybridge-core/desktop-remote" }
 skybridge-ui = { path = "../skybridge-ui" }
 
 # GTK4 and Adwaita
@@ -28,6 +29,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 directories.workspace = true
 tempfile = "3"
+keyring.workspace = true
+zeroize.workspace = true
 uuid.workspace = true
 hex.workspace = true
 hostname.workspace = true

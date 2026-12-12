@@ -19,10 +19,22 @@ interoperability remains gated on coordinated protocol work and physical-device 
   key schedule and packet layout verified byte-for-byte against the Apple implementation
 - **Supabase-backed authentication** with explicit local identity persistence
 
-Transfer resume, directory/batch transfer, complete outbound transfer parity, clipboard,
-canonical cross-platform keyboard control, RDP, and automatic VNC fallback are not completed
-cross-platform features. The optional VNC compatibility server is loopback-restricted and is
-not selected as a fallback for authenticated remote sessions.
+### Desktop connections
+
+Choose **Remote Desktop → New connection** to enter a target. Device discovery remains available in the same form.
+
+| Protocol | How it connects |
+| --- | --- |
+| RDP | Uses the distribution’s FreeRDP 3 or 2 X11 client with NLA and certificate rejection. Install `freerdp3-x11` or `freerdp2-x11` for this option. The password travels over a private pipe. Check sign-in in the FreeRDP window. |
+| SSH | Opens an interactive terminal. Verify the SHA-256 host fingerprint with the operator before approving it. Saved host pins require an unlocked Secret Service. Changed keys stop the connection. |
+| VNC | Uses a separate RFB viewer with keyboard, pointer and scroll input. Classic VNC is unencrypted. Only connect over a trusted network after confirming the notice. |
+| Camera | One read-only H.264 stream over interleaved TCP. Enter a private IPv4 or unique-local IPv6 address in the RTSP or RTSPS URI. Keep credentials in the separate fields. Plain RTSP requires fresh consent. Basic authentication requires RTSPS. |
+
+For a **USB** session, first pair the phone or tablet and open its SkyBridge app. Choose the physical device in USB Management and select its saved signing identity. Apple USB requires a working local usbmuxd service. Android requires USB accessory access and explicit permission to switch modes. No driver or USB access policy is changed by this client. The verified state requires an admitted post-quantum suite. Only peers advertising an authenticated file channel can receive files over that cable.
+
+**Classic transfer resume** requires the authenticated recipient’s resume capability, a retained matching checkpoint and the original source. Re-select that signed peer after a disconnect. The receiver confirms the exact accepted offset before data resumes. Enable classic reception explicitly in transfer settings. WebRTC keeps its separate approval and delivery-receipt protocol. A failed or missing final receipt remains unconfirmed.
+
+These manual protocols are independent of the SkyBridge control session. VNC is never chosen automatically. Physical peer interoperability and complete cross-platform directory, clipboard and input coverage require separate qualification.
 
 ## Architecture
 

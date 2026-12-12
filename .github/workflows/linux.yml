@@ -118,26 +118,8 @@ jobs:
           dbus-run-session -- cargo test --manifest-path vendor/ksni/Cargo.toml --lib --test tokio --locked -- --test-threads=1
           cargo check --manifest-path vendor/ksni/Cargo.toml --examples --locked
 
-      - name: Compare the current GTK window against the signed Mac and Durham observations
-        id: current_window
-        run: |
-          export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN
-          bash scripts/qualify_current_desktop.sh "$GITHUB_WORKSPACE/target/release/examples/current_desktop" "$RUNNER_TEMP/current-desktop"
-      - name: Retain current-window measurements, independent native screenshots and the negative control
-        if: ${{ !cancelled() && (steps.current_window.outcome == 'success' || steps.current_window.outcome == 'failure') }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: SkyBridge-current-desktop-${{ runner.arch }}
-          path: ${{ runner.temp }}/current-desktop
-          if-no-files-found: error
-          compression-level: 0
-      - name: Upload the tested Linux product
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: SkyBridge-Linux-${{ runner.arch }}
-          path: ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
-          if-no-files-found: error
-          compression-level: 0
+      # Exercise older systems independently of campus login availability.
+      # Both archives remain behind the unchanged source-bound desktop gate.
       - name: Package a private desktop runtime for earlier Ubuntu versions
         run: |
           cd "$GITHUB_WORKSPACE"
@@ -174,6 +156,26 @@ jobs:
             fi
           done
           exit "$result"
+      - name: Compare the current GTK window against the signed Mac and Durham observations
+        id: current_window
+        run: |
+          export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN
+          bash scripts/qualify_current_desktop.sh "$GITHUB_WORKSPACE/target/release/examples/current_desktop" "$RUNNER_TEMP/current-desktop"
+      - name: Retain current-window measurements, independent native screenshots and the negative control
+        if: ${{ !cancelled() && (steps.current_window.outcome == 'success' || steps.current_window.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SkyBridge-current-desktop-${{ runner.arch }}
+          path: ${{ runner.temp }}/current-desktop
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload the tested Linux product
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SkyBridge-Linux-${{ runner.arch }}
+          path: ${{ runner.temp }}/linux-product/SkyBridge-Linux-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
       - name: Upload the tested compatibility archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

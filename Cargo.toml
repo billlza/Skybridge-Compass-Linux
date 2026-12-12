@@ -4,6 +4,7 @@ exclude = ["vendor/ksni"]
 members = [
     "skybridge-core",
     "skybridge-core/desktop-usb",
+    "skybridge-core/desktop-remote",
     "skybridge-ui",
     "skybridge-app",
 ]

@@ -1,0 +1,32 @@
+[package]
+name = "skybridge-desktop-remote"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+description = "Interactive SSH, RFB and private RTSP camera sessions for SkyBridge"
+
+[lib]
+name = "skybridge_desktop_remote"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+ffi = []
+
+[dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+url = "2.5.9"
+base64 = "0.23.1"
+sha2 = "0.11.1"
+hex = "0.4.3"
+getrandom = "0.4.4"
+md-5 = "0.11.0"
+des = { version = "0.9.0", features = ["zeroize"] }
+russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "key-ecdsa", "kex-ecdh", "kex-mlkem"] }
+vt100 = "0.18.1"
+zeroize = "1.9.1"
+openh264 = "0.9.10"

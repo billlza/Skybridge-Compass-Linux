@@ -15,12 +15,16 @@ pub struct RemoteSessionSummary {
     pub state: String,
 }
 
-/// Remote desktop page skeleton.
+/// Local and cross-network desktop sessions with one search and selection surface.
 pub struct RemotePage {
     /// Root widget.
     pub widget: gtk::Box,
     pub header: gtk::Box,
     pub open_preview: gtk::Button,
+    pub new_connection: gtk::Button,
+    pub manual_controls: gtk::Box,
+    peer_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
+    manual_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
     top_status_label: gtk::Label,
     sessions_summary: gtk::Label,
     primary_session_value: gtk::Label,
@@ -151,16 +155,20 @@ impl RemotePage {
         let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         spacer.set_vexpand(true);
         rail.append(&spacer);
-        let connect = Self::discovery_button(utils::localized_text(
+        let connect = gtk::Button::with_label(utils::localized_text(
             "新建连接",
             "New connection",
             "新しい接続",
         ));
+        connect.add_css_class("settings-small-button");
         crate::desktop::landmark(&connect, "remote-new");
         connect.set_halign(gtk::Align::Start);
         crate::desktop::landmark(&rail, "remote-rail");
         rail.append(&connect);
 
+        let manual_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        manual_controls.set_visible(false);
+        sessions_panel.append(&manual_controls);
         let session_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
         session_controls.set_visible(false);
         sessions_panel.append(&session_controls);
@@ -264,6 +272,10 @@ impl RemotePage {
             widget: root,
             header: header.header,
             open_preview,
+            new_connection: connect,
+            manual_controls,
+            peer_sessions: Default::default(),
+            manual_sessions: Default::default(),
             top_status_label,
             sessions_summary,
             primary_session_value,
@@ -310,10 +322,21 @@ impl RemotePage {
 
     /// Update the projection of actual media owners; a paired peer alone is not a stream.
     pub fn update_sessions(&self, sessions: &[RemoteSessionSummary]) {
+        self.peer_sessions.replace(sessions.to_vec());
+        self.render_sessions();
+    }
+    /// Preserve the projection of concurrent authenticated P2P sessions.
+    pub fn update_manual_sessions(&self, sessions: Vec<RemoteSessionSummary>) {
+        self.manual_sessions.replace(sessions);
+        self.render_sessions();
+    }
+    fn render_sessions(&self) {
+        let mut sessions = self.peer_sessions.borrow().clone();
+        sessions.extend_from_slice(&self.manual_sessions.borrow());
         while let Some(child) = self.session_list.first_child() {
             self.session_list.remove(&child);
         }
-        for session in sessions {
+        for session in &sessions {
             let row = gtk::Label::builder()
                 .label(format!("{} · {}", session.title, session.state))
                 .xalign(0.0)

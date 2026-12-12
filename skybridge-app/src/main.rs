@@ -992,6 +992,7 @@ async fn dynamic_ice_config(
 
 #[cfg(feature = "webrtc")]
 mod account_devices;
+mod advanced_remote;
 mod autostart_linux;
 mod desktop_data;
 mod desktop_palette;
@@ -7138,6 +7139,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     outbound_transfer::install_ui(outbound_registry.clone(), app, &window, &transfers_page);
     #[cfg(feature = "webrtc")]
     remote_session::install_ui(remote_registry.clone(), app, &remote_page);
+    let advanced = advanced_remote::Controller::install(
+        &window,
+        &remote_page,
+        &settings_page,
+        runtime.clone(),
+    );
+    let close_advanced = advanced.clone();
+    app.connect_shutdown(move |_| close_advanced.stop());
     #[cfg(feature = "webrtc")]
     cloud_devices::install(&devices_page.cloud, cloud_registry.clone(), runtime.clone());
     #[cfg(not(feature = "webrtc"))]
@@ -7379,11 +7388,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }),
         )
     };
-    settings_page.connect_account_changed(move |session| {
-        avatar_controller.update(session.as_ref());
-        #[cfg(feature = "webrtc")]
-        device_controller.set_session(session);
-    });
 
     // The operator can compare allocated GTK geometry to a capture without inspecting account data.
     let inspect_layout =
@@ -8552,6 +8556,20 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             },
         },
     );
+    let account_usb = usb_controller.clone();
+    let account_remote = advanced.clone();
+    let current_owner = RefCell::new(None);
+    settings_page.connect_account_changed(move |session| {
+        let subject = session.as_ref().map(|s| s.user.user_id.clone());
+        if *current_owner.borrow() != subject {
+            account_usb.stop();
+            account_remote.stop();
+            current_owner.replace(subject);
+        }
+        avatar_controller.update(session.as_ref());
+        #[cfg(feature = "webrtc")]
+        device_controller.set_session(session);
+    });
     let close_usb = usb_controller.clone();
     app.connect_shutdown(move |_| close_usb.stop());
     let tcp_control_listen = Arc::clone(&tcp_control);
@@ -10595,6 +10613,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 return;
             }
             settings_page.set_sync_busy(true);
+            advanced.stop();
             usb_controller.stop();
             settings_page.set_sync_status("Signing out…");
             let auth = auth.clone();
