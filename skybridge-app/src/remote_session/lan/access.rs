@@ -22,7 +22,7 @@ struct Termination {
     reason: EndReason,
 }
 
-#[derive(Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum EndReason {
     UserStopped,

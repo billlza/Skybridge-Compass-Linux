@@ -836,7 +836,7 @@ pub struct HandshakeDriver {
     pending_finished: Option<FinishedMessage>,
     responder_finished_sent: bool,
 
-    soa_enabled: bool,
+    soa_arbiter: Option<&'static PeerSessionArbiter>,
     outbound_extensions_raw: Vec<u8>,
     soa_pair_key: Option<[u8; 64]>,
 }
@@ -905,7 +905,7 @@ impl HandshakeDriver {
             v2_initiator_contribution_private_key: None,
             pending_finished: None,
             responder_finished_sent: false,
-            soa_enabled: true,
+            soa_arbiter: Some(PeerSessionArbiter::shared()),
             outbound_extensions_raw: Vec::new(),
             soa_pair_key: None,
         })
@@ -1002,7 +1002,7 @@ impl HandshakeDriver {
             v2_initiator_contribution_private_key: None,
             pending_finished: None,
             responder_finished_sent: false,
-            soa_enabled: true,
+            soa_arbiter: Some(PeerSessionArbiter::shared()),
             outbound_extensions_raw: Vec::new(),
             soa_pair_key: None,
         })
@@ -1093,7 +1093,11 @@ impl HandshakeDriver {
 
     /// Disable SOA arbitration for this driver instance (e.g., in-band rekeys).
     pub fn disable_soa(&mut self) {
-        self.soa_enabled = false;
+        self.soa_arbiter = None;
+    }
+
+    pub(super) fn use_desktop_arbiter(&mut self) {
+        self.soa_arbiter = Some(PeerSessionArbiter::desktop());
     }
 
     pub fn soa_pair_key(&self) -> Option<[u8; 64]> {
@@ -2469,14 +2473,14 @@ impl HandshakeDriver {
             identity_keys.protocol_algorithm,
         )?;
 
-        if self.soa_enabled
+        if let Some(arbiter) = self.soa_arbiter
             && let Some(ext) = soa::SoaExtension::decode_from_extensions(&message_a.extensions_raw)
         {
             let local_peer_id = soa::canonical_peer_id_bytes(&self.local_identity.device_id);
             let pair_key = soa::pair_key(local_peer_id, ext.initiator_peer_id);
             self.soa_pair_key = Some(pair_key);
 
-            let decision = PeerSessionArbiter::shared().evaluate_incoming(
+            let decision = arbiter.evaluate_incoming(
                 pair_key,
                 ext.initiator_peer_id,
                 ext.attempt_id,

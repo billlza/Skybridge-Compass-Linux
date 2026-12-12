@@ -1,7 +1,11 @@
 //! One Linux host worker owns capture, encoding, held input and optional system
 //! audio. Its release path runs before the capture/portal resources disappear.
 mod delivery;
+#[cfg(target_os = "linux")]
+mod desktop;
 use super::*;
+#[cfg(target_os = "linux")]
+pub(super) use desktop::DesktopMedia;
 use skybridge_core::remote::{
     CaptureConfig, CaptureRegion, CapturedFrame, DisplayServer, EncoderConfig, KeyEvent,
     KeyEventType, MouseButton, MouseEvent, ScreenCapturer, UnifiedEncoder, UnifiedInputHandler,
@@ -389,13 +393,13 @@ impl Resources {
     async fn input(
         &mut self,
         event: HostInput,
-        config: &StreamConfigurationWire,
+        keyboard_namespace: Option<&str>,
     ) -> Result<(), String> {
         let input = self.input.as_ref().ok_or("input was not locally granted")?;
         match event {
             HostInput::Key(event) => {
                 let key = event
-                    .physical_key(config.keyboard_code_namespace.as_deref())
+                    .physical_key(keyboard_namespace)
                     .map_err(|e| e.to_string())?;
                 let kind = match event.event_type {
                     KeyboardEventTypeWire::KeyDown => KeyEventType::KeyDown,
@@ -592,6 +596,62 @@ async fn prepare(
     {
         return Err("screen sharing permission was revoked".into());
     }
+    let (resources, first) = prepare_capture(config, &settings, input_allowed).await?;
+    #[cfg(feature = "audio")]
+    let mut resources = resources;
+    #[cfg(feature = "audio")]
+    let configured = async {
+        if config.audio_redirection_enabled == Some(true) {
+            if !settings.remote_desktop.audio_redirection {
+                return Err("system audio permission is disabled".into());
+            }
+            let lease = tokio::select! { biased;
+                _ = stopped.changed() => return Err("system audio setup was cancelled".to_string()),
+                lease = media.local_lease() => lease?,
+            };
+            let media_id = config
+                .media_session_id
+                .as_deref()
+                .ok_or("media session ID is missing")?;
+            let (keys, transcript, role) = handle
+                .bind_media_keys(media_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let audio_config = skybridge_core::media::AudioSessionConfig::new(
+                media_id,
+                config.requested_media_audio_mode(),
+                (&lease.endpoint).into(),
+                role,
+            );
+            let audio = skybridge_core::media::AudioSessionRuntime::start(
+                audio_config,
+                keys,
+                skybridge_core::media::AudioFlow::SendSystemAudio,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            resources.audio = Some((audio, transcript));
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    #[cfg(feature = "audio")]
+    if let Err(error) = configured {
+        return Err(match resources.close().await {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; {cleanup}"),
+        });
+    }
+    Ok((resources, first, input_allowed))
+}
+
+// Both approved carriers use the same capture session, pixel limits, physical
+// input owner, video policy and explicit cleanup. Only WebRTC can bind SBMA.
+async fn prepare_capture(
+    config: &StreamConfigurationWire,
+    settings: &crate::AppSettings,
+    input_allowed: bool,
+) -> Result<(Resources, CapturedFrame), String> {
     if !config
         .supported_video_formats
         .iter()
@@ -601,6 +661,25 @@ async fn prepare(
     }
     let mut capturer = ScreenCapturer::new().map_err(|e| e.to_string())?;
     capturer.initialize().await.map_err(|e| e.to_string())?;
+    // On a first Wayland share, enumeration before portal restoration
+    // describes an unbound preview. Never turn that into a capture target.
+    #[cfg(target_os = "linux")]
+    let output = if capturer.display_server() == DisplayServer::Wayland {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                skybridge_core::remote::portal::restore_desktop_output(
+                    settings.remote_desktop.show_cursor,
+                    input_allowed,
+                ),
+            )
+            .await
+            .map_err(|_| "desktop portal restoration timed out")?
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let screens = capturer.get_screens().await.map_err(|e| e.to_string())?;
     let screen = if let Some(id) = config.capture_display_id {
         screens.iter().find(|screen| screen.id == id)
@@ -611,6 +690,13 @@ async fn prepare(
             .or_else(|| screens.first())
     }
     .ok_or("requested capture display is unavailable")?;
+    #[cfg(target_os = "linux")]
+    if let Some(grant) = output
+        && (screen.id, screen.width, screen.height)
+            != (grant.pipewire_node_id, grant.width, grant.height)
+    {
+        return Err("the authorized portal output changed before capture".into());
+    }
     if screen.width == 0
         || screen.height == 0
         || screen.width > 8192
@@ -728,48 +814,80 @@ async fn prepare(
         if input_allowed {
             super::super::ensure_input_handler(&mut resources.input).await?;
         }
-        #[cfg(feature = "audio")]
-        if config.audio_redirection_enabled == Some(true) {
-            if !settings.remote_desktop.audio_redirection {
-                return Err("system audio permission is disabled".into());
-            }
-            let lease = tokio::select! { biased;
-                _ = stopped.changed() => return Err("system audio setup was cancelled".to_string()),
-                lease = media.local_lease() => lease?,
-            };
-            let media_id = config
-                .media_session_id
-                .as_deref()
-                .ok_or("media session ID is missing")?;
-            let (keys, transcript, role) = handle
-                .bind_media_keys(media_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let audio_config = skybridge_core::media::AudioSessionConfig::new(
-                media_id,
-                config.requested_media_audio_mode(),
-                (&lease.endpoint).into(),
-                role,
-            );
-            let audio = skybridge_core::media::AudioSessionRuntime::start(
-                audio_config,
-                keys,
-                skybridge_core::media::AudioFlow::SendSystemAudio,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            resources.audio = Some((audio, transcript));
-        }
         Ok::<_, String>(first)
     }
     .await;
     match setup {
-        Ok(first) => Ok((resources, first, input_allowed)),
+        Ok(first) => Ok((resources, first)),
         Err(error) => match resources.close().await {
             Ok(()) => Err(error),
             Err(cleanup) => Err(format!("{error}; {cleanup}")),
         },
     }
+}
+async fn encode_capture(
+    resources: &mut Resources,
+    frame: CapturedFrame,
+    config: &StreamConfigurationWire,
+    video_policy: &skybridge_ui::settings::RemoteDesktopSettings,
+    sequence: u64,
+    pacing: &mut delivery::FrameDelivery,
+) -> Result<Option<ScreenDataWire>, String> {
+    if (frame.width, frame.height) != (resources.geometry.2, resources.geometry.3) {
+        return Err("capture geometry changed; a new stream transaction is required".into());
+    }
+    // Drop a not-yet-encoded capture while the budget is occupied. The H.264
+    // reference chain and on-wire sequence remain contiguous.
+    let at = std::time::Instant::now();
+    if (video_policy.bandwidth_limit_mbps != 0 || video_policy.adaptive_bandwidth)
+        && at < pacing.next_frame
+    {
+        return Ok(None);
+    }
+    let ceiling = video_policy.video_bitrate_bps(config.video_compression_level)?;
+    let encoder = resources.encoder.config();
+    let bitrate = pacing.bitrate(at, encoder.bitrate, ceiling, video_policy.adaptive_bitrate);
+    let max_bitrate = if video_policy.bandwidth_limit_mbps > 0 {
+        video_policy.bandwidth_limit_mbps * 1_000_000
+    } else {
+        EncoderConfig::default().max_bitrate
+    };
+    let rate_control = if video_policy.adaptive_bitrate || video_policy.bandwidth_limit_mbps > 0 {
+        skybridge_core::remote::RateControl::Vbr
+    } else {
+        EncoderConfig::default().rate_control
+    };
+    if bitrate != encoder.bitrate
+        || max_bitrate != encoder.max_bitrate
+        || rate_control != encoder.rate_control
+    {
+        let adjusted = EncoderConfig {
+            bitrate,
+            max_bitrate,
+            rate_control,
+            ..encoder.clone()
+        };
+        resources
+            .encoder
+            .update_config(&adjusted)
+            .map_err(|e| e.to_string())?;
+    }
+    let frame = scale_frame(frame, resources.encoded_size)?;
+    let encoded = resources
+        .encoder
+        .encode(&frame)
+        .await
+        .map_err(|e| e.to_string())?;
+    let payload = ScreenDataWire {
+        width: encoded.width as i32,
+        height: encoded.height as i32,
+        image_data: encoded.data,
+        timestamp: now()?,
+        format: Some("h264".into()),
+        is_sync_frame: Some(encoded.is_keyframe),
+        sequence_number: Some(sequence),
+    };
+    Ok(Some(payload))
 }
 async fn host_loop(
     config: &StreamConfigurationWire,
@@ -817,30 +935,13 @@ async fn host_loop(
                 super::super::exact_trusted_webrtc_peer(handle,state).await?;
                 if !state.runtime_settings.require_current()?.remote_desktop.allow_control { return Err("input permission was revoked".into()); }
                 if request.reply.is_closed() { return Err("input request expired before application".into()); }
-                let result = resources.input(request.event, config).await;
+                let result = resources.input(request.event, config.keyboard_code_namespace.as_deref()).await;
                 let _ = request.reply.send(result.clone()); result?;
             }
             frame = async { match pending.take() { Some(frame) => Some(frame), None => resources.frames.recv().await } } => {
                 let frame = frame.ok_or("capture frame stream ended unexpectedly")?;
-                if (frame.width,frame.height) != (resources.geometry.2,resources.geometry.3) { return Err("capture geometry changed; a new stream transaction is required".into()); }
-                // Drop a not-yet-encoded capture while the budget is occupied. The H.264
-                // reference chain and on-wire sequence remain contiguous.
-                let at = std::time::Instant::now();
-                if (video_policy.bandwidth_limit_mbps != 0 || video_policy.adaptive_bandwidth) && at < pacing.next_frame { continue; }
-                let ceiling = video_policy.video_bitrate_bps(config.video_compression_level)?;
-                let encoder = resources.encoder.config();
-                let bitrate = pacing.bitrate(at, encoder.bitrate, ceiling, video_policy.adaptive_bitrate);
-                let max_bitrate = if video_policy.bandwidth_limit_mbps > 0 {video_policy.bandwidth_limit_mbps*1_000_000} else {EncoderConfig::default().max_bitrate};
-                let rate_control = if video_policy.adaptive_bitrate || video_policy.bandwidth_limit_mbps > 0 {skybridge_core::remote::RateControl::Vbr} else {EncoderConfig::default().rate_control};
-                if bitrate != encoder.bitrate || max_bitrate != encoder.max_bitrate || rate_control != encoder.rate_control {
-                    let adjusted = EncoderConfig {bitrate, max_bitrate, rate_control, ..encoder.clone()};
-                    resources.encoder.update_config(&adjusted).map_err(|e|e.to_string())?;
-                }
-                let frame = scale_frame(frame, resources.encoded_size)?;
-                let encoded = resources.encoder.encode(&frame).await.map_err(|e| e.to_string())?;
+                let Some(payload) = encode_capture(resources,frame,config,&video_policy,sequence,&mut pacing).await? else{continue;};
                 if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) { return Ok(()); }
-                let payload = ScreenDataWire { width: encoded.width as i32, height: encoded.height as i32, image_data: encoded.data,
-                    timestamp: now()?, format: Some("h264".into()), is_sync_frame: Some(encoded.is_keyframe), sequence_number: Some(sequence) };
                 let sent_at = std::time::Instant::now();
                 let bytes = send_counted(handle, RemoteMessageTypeWire::ScreenData, &payload).await?;
                 pacing.delivered(sent_at,std::time::Instant::now(),bytes,video_policy.bandwidth_limit_mbps,video_policy.adaptive_bandwidth,resources.encoder.config().framerate);

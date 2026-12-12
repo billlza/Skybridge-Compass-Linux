@@ -5,10 +5,7 @@ use super::*;
 use crate::p2p::soa::{self, canonical_peer_id_bytes};
 use crate::{
     discovery::{DeviceCapability, DiscoveredDevice},
-    p2p::{
-        ApplicationTransport, INBOUND_HANDSHAKE_DEADLINE, PeerIdentity,
-        security_policy::PairingPolicyWatch,
-    },
+    p2p::{ApplicationTransport, INBOUND_HANDSHAKE_DEADLINE, security_policy::PairingPolicyWatch},
     webrtc::{
         APP_SECURE_HEADER_LEN, APP_SECURE_TAG_LEN, AppSecurePacketType, DesktopEnvelope,
         ScreenDataWire, decode_binary_screen_frame,
@@ -20,13 +17,18 @@ use std::time::Duration;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
+pub use host::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};
+
 const MAX_PACKET: usize = 8_000_000;
 const HANDSHAKE_BOUND: usize = crate::p2p::admission::MAXIMUM_PRE_AUTHENTICATION_FRAME_BYTES;
 const BODY_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Messages allowed from the LAN host after the authenticated handshake.
 /// These are not valid WebRTC packet discriminators.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DesktopNotification {
     /// The host was ready and accepted an exact transaction.
@@ -74,10 +76,28 @@ pub struct PairedDesktop {
     stream: TcpStream,
     keys: SessionKeys,
     envelope: DesktopEnvelope,
-    revision: u64,
-    peer: PeerIdentity,
-    settings: PairingPolicyWatch,
+    pin: DesktopPin,
     inbound: PendingPacket,
+    _lease: DesktopLease,
+}
+
+struct DesktopLease([u8; 64]);
+
+impl DesktopLease {
+    fn claim(pair: [u8; 64], attempt: Option<[u8; 16]>) -> Result<Self, P2PError> {
+        if !PeerSessionArbiter::desktop().establish_exclusive(pair, attempt) {
+            return Err(P2PError::HandshakeFailed {
+                reason: "desktop connection is already owned or superseded".into(),
+            });
+        }
+        Ok(Self(pair))
+    }
+}
+
+impl Drop for DesktopLease {
+    fn drop(&mut self) {
+        PeerSessionArbiter::desktop().clear_established(self.0);
+    }
 }
 
 #[derive(Default)]
@@ -95,6 +115,19 @@ impl PendingPacket {
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
     ) -> Result<Vec<u8>, P2PError> {
+        self.receive_bounded(reader, MAX_PACKET).await
+    }
+
+    async fn receive_bounded(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        maximum: usize,
+    ) -> Result<Vec<u8>, P2PError> {
+        if self.body.len() > maximum {
+            return Err(P2PError::InvalidMessage(
+                "desktop frame exceeds current permission".into(),
+            ));
+        }
         loop {
             let remaining = if self.offset < self.prefix.len() {
                 &mut self.prefix[self.offset..]
@@ -122,7 +155,8 @@ impl PendingPacket {
             self.offset += n;
             if self.offset == self.prefix.len() {
                 let length = u32::from_be_bytes(self.prefix) as usize;
-                if !(APP_SECURE_HEADER_LEN + APP_SECURE_TAG_LEN + 1..=MAX_PACKET).contains(&length)
+                if !(APP_SECURE_HEADER_LEN + APP_SECURE_TAG_LEN + 1..=maximum.min(MAX_PACKET))
+                    .contains(&length)
                 {
                     return Err(P2PError::InvalidMessage(
                         "invalid desktop packet length".into(),
@@ -178,15 +212,110 @@ fn desktop_policy(
     }
 }
 
-impl TcpControlService {
-    /// Authenticate the selected RD endpoint with the exact previously
-    /// approved signer. Pairing and signed key refresh stay on MAIN.
-    pub async fn open_paired_desktop(
-        &self,
-        device: &DiscoveredDevice,
-        endpoint: SocketAddr,
+struct DesktopPin {
+    settings: PairingPolicyWatch,
+    policy: ConnectionSecurityPolicy,
+    revision: u64,
+    peer: String,
+    signer: SignatureAlgorithm,
+    fingerprint: String,
+}
+
+impl DesktopPin {
+    fn require_current(&mut self) -> Result<(), P2PError> {
+        for _ in 0..3 {
+            self.settings.check().map_err(|_| {
+                P2PError::TrustPolicyViolation(
+                    "desktop policy changed, reconnect to continue".into(),
+                )
+            })?;
+            let current = TrustStore::revision();
+            if current == self.revision {
+                return Ok(());
+            }
+            let approved = TrustStore::load()?
+                .peer_pinned_fingerprint_for_algorithm(&self.peer, self.signer)
+                .is_some_and(|pin| pin.eq_ignore_ascii_case(&self.fingerprint));
+            if !approved {
+                return Err(P2PError::TrustPolicyViolation(
+                    "the desktop signer is no longer trusted".into(),
+                ));
+            }
+            if current == TrustStore::revision() {
+                self.settings.check().map_err(|_| {
+                    P2PError::TrustPolicyViolation(
+                        "desktop policy changed during authorization".into(),
+                    )
+                })?;
+                self.revision = current;
+                return Ok(());
+            }
+        }
+        Err(P2PError::TrustPolicyViolation(
+            "desktop authorization changed repeatedly".into(),
+        ))
+    }
+
+    fn bind(&self, channel: &mut CrossNetworkChannel) {
+        channel.use_desktop_arbiter();
+        channel.set_peer_device_id(Some(self.peer.clone()));
+        channel.set_expected_peer_authority(self.signer, self.fingerprint.clone());
+    }
+
+    fn finish(
+        self,
+        channel: &CrossNetworkChannel,
+        stream: TcpStream,
+        keys: SessionKeys,
+        attempt: Option<[u8; 16]>,
     ) -> Result<PairedDesktop, P2PError> {
-        require_advertised(self.identity.device_id(), device, endpoint)?;
+        let proof = channel
+            .peer_identity()
+            .ok_or(P2PError::SessionNotEstablished)?;
+        if proof.device_id != self.peer
+            || proof.signing_algorithm != self.signer
+            || !proof
+                .public_key_fingerprint
+                .eq_ignore_ascii_case(&self.fingerprint)
+            || !self
+                .policy
+                .local_crypto_suite_policy
+                .allows_control_path_suite(keys.suite_id())
+        {
+            return Err(P2PError::TrustPolicyViolation(
+                "desktop identity or suite changed".into(),
+            ));
+        }
+        enforce_inbound_trust_policy(self.policy.trust, proof)?;
+        let mut desktop = PairedDesktop {
+            stream,
+            envelope: DesktopEnvelope::new(&keys),
+            keys,
+            pin: self,
+            inbound: PendingPacket::default(),
+            _lease: DesktopLease::claim(
+                channel
+                    .soa_pair_key()
+                    .ok_or(P2PError::SessionNotEstablished)?,
+                attempt,
+            )?,
+        };
+        desktop.require_current()?;
+        Ok(desktop)
+    }
+}
+
+impl TcpControlService {
+    fn desktop_pin(&self, device: &DiscoveredDevice) -> Result<(DesktopPin, TrustStore), P2PError> {
+        if !device.is_online
+            || !crate::device_id::is_valid_legacy_remote_device_id(&device.device_id)
+            || canonical_peer_id_bytes(&device.device_id)
+                == canonical_peer_id_bytes(self.identity.device_id())
+        {
+            return Err(P2PError::TrustPolicyViolation(
+                "select another verified desktop".into(),
+            ));
+        }
         let settings = self.security_policy.pairing_watch();
         let policy = self.policy_for_new_connection()?;
         let revision = TrustStore::revision();
@@ -211,66 +340,64 @@ impl TcpControlService {
         }
         enforce_outbound_trust_policy(policy.trust, Some(peer), Some(&fingerprint))?;
         let narrowed = desktop_policy(policy, signer)?;
+        Ok((
+            DesktopPin {
+                settings,
+                policy: narrowed,
+                revision,
+                peer: peer.into(),
+                signer,
+                fingerprint,
+            },
+            store,
+        ))
+    }
+
+    /// Authenticate the selected RD endpoint with the exact previously
+    /// approved signer. Pairing and signed key refresh stay on MAIN.
+    pub async fn open_paired_desktop(
+        &self,
+        device: &DiscoveredDevice,
+        endpoint: SocketAddr,
+    ) -> Result<PairedDesktop, P2PError> {
+        require_advertised(self.identity.device_id(), device, endpoint)?;
+        let (pin, store) = self.desktop_pin(device)?;
         let mut channel = CrossNetworkChannel::new_initiator_with_limit_and_crypto_policy(
             self.identity.clone(),
-            narrowed.handshake,
-            narrowed.local_crypto_suite_policy,
+            pin.policy.handshake,
+            pin.policy.local_crypto_suite_policy,
             HANDSHAKE_BOUND,
             ApplicationTransport::TcpControl,
         )?;
-        channel.set_peer_device_id(Some(peer.to_owned()));
-        channel.set_expected_peer_authority(signer, fingerprint.clone());
-        channel.set_peer_kem_public_keys(store.peer_kem_keys(peer));
-        channel.set_outbound_extensions_raw(
-            SoaExtension {
-                version: soa::SOA_VERSION,
-                initiator_peer_id: canonical_peer_id_bytes(self.identity.device_id()),
-                target_peer_id: canonical_peer_id_bytes(peer),
-                attempt_id: *uuid::Uuid::new_v4().as_bytes(),
-            }
-            .encode_tlv(),
-        );
-
-        let stream = connect_tcp_endpoint(endpoint).await?;
-        stream.set_nodelay(true)?;
-        #[cfg(target_os = "linux")]
-        configure_liveness(&stream)?;
-        let (stream, keys) = tokio::time::timeout(
-            INBOUND_HANDSHAKE_DEADLINE,
-            finish_desktop_handshake(stream, &mut channel),
-        )
-        .await
-        .map_err(|_| P2PError::Timeout {
-            stage: "paired desktop handshake",
-        })??;
-        let proof = channel
-            .peer_identity()
-            .ok_or(P2PError::SessionNotEstablished)?;
-        if proof.device_id != peer
-            || proof.signing_algorithm != signer
-            || !proof
-                .public_key_fingerprint
-                .eq_ignore_ascii_case(&fingerprint)
-            || !narrowed
-                .local_crypto_suite_policy
-                .allows_control_path_suite(keys.suite_id())
-        {
-            return Err(P2PError::TrustPolicyViolation(
-                "desktop identity or suite changed".into(),
-            ));
-        }
-        enforce_inbound_trust_policy(policy.trust, proof)?;
-        let mut desktop = PairedDesktop {
-            stream,
-            envelope: DesktopEnvelope::new(&keys),
-            keys,
-            revision,
-            peer: proof.clone(),
-            settings,
-            inbound: PendingPacket::default(),
+        pin.bind(&mut channel);
+        channel.set_peer_kem_public_keys(store.peer_kem_keys(&pin.peer));
+        let ext = SoaExtension {
+            version: soa::SOA_VERSION,
+            initiator_peer_id: canonical_peer_id_bytes(self.identity.device_id()),
+            target_peer_id: canonical_peer_id_bytes(&pin.peer),
+            attempt_id: *uuid::Uuid::new_v4().as_bytes(),
         };
-        desktop.require_current()?;
-        Ok(desktop)
+        channel.set_outbound_extensions_raw(ext.encode_tlv());
+        let superseded = Arc::new(Notify::new());
+        let outgoing =
+            SoaOutgoingGuard::register(PeerSessionArbiter::desktop(), ext, superseded.clone())?;
+        let bootstrap = async {
+            let stream = connect_tcp_endpoint(endpoint).await?;
+            stream.set_nodelay(true)?;
+            #[cfg(target_os = "linux")]
+            configure_liveness(&stream)?;
+            finish_desktop_handshake(stream, &mut channel, Bootstrap::Viewer).await
+        };
+        let (stream, keys) = tokio::select! {
+            biased;
+            _ = superseded.notified() => return Err(P2PError::HandshakeFailed {
+                reason: "desktop attempt superseded".into(),
+            }),
+            result = tokio::time::timeout(INBOUND_HANDSHAKE_DEADLINE, bootstrap) => result.map_err(|_| P2PError::Timeout {
+                stage: "paired desktop handshake",
+            })??,
+        };
+        pin.finish(&channel, stream, keys, Some(outgoing.attempt_id))
     }
 }
 
@@ -287,17 +414,35 @@ fn configure_liveness(stream: &TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
+enum Bootstrap {
+    Viewer,
+    #[cfg(target_os = "linux")]
+    Host {
+        initiator: [u8; 32],
+        target: [u8; 32],
+    },
+}
+
 async fn finish_desktop_handshake(
     stream: TcpStream,
     channel: &mut CrossNetworkChannel,
+    role: Bootstrap,
 ) -> Result<(TcpStream, SessionKeys), P2PError> {
     let (mut reader, mut writer) = stream.into_split();
-    let first = channel.start_handshake().await?;
-    send_raw_frame(&mut writer, &first, HANDSHAKE_BOUND).await?;
-    // MessageB and responder Finished have separate length prefixes. Leave
-    // every post-handshake byte on the socket for the SBRC decoder.
-    for _ in 0..2 {
+    if matches!(role, Bootstrap::Viewer) {
+        let first = channel.start_handshake().await?;
+        send_raw_frame(&mut writer, &first, HANDSHAKE_BOUND).await?;
+    }
+    // Both roles read two length-delimited messages including Finished.
+    // Leave every post-handshake byte on the socket for the SBRC decoder.
+    for _position in 0..2 {
         let raw = receive_bootstrap_control_frame(&mut reader, HANDSHAKE_BOUND).await?;
+        #[cfg(target_os = "linux")]
+        if _position == 0
+            && let Bootstrap::Host { initiator, target } = role
+        {
+            host::require_pair(&raw, initiator, target)?;
+        }
         let framed = encode_frame_with_limit(&raw, HANDSHAKE_BOUND)?;
         let mut confirmed = None;
         for event in channel.push_inbound_chunk(&framed).await? {
@@ -331,45 +476,12 @@ impl PairedDesktop {
     /// the desktop handshake is in flight. It is never sufficient to check
     /// the device name or accept a new signing algorithm for this session.
     pub fn require_current(&mut self) -> Result<(), P2PError> {
-        for _ in 0..3 {
-            self.settings.check().map_err(|_| {
-                P2PError::TrustPolicyViolation(
-                    "desktop policy changed, reconnect to continue".into(),
-                )
-            })?;
-            let current = TrustStore::revision();
-            if current == self.revision {
-                return Ok(());
-            }
-            let approved = TrustStore::load()?
-                .peer_pinned_fingerprint_for_algorithm(
-                    &self.peer.device_id,
-                    self.peer.signing_algorithm,
-                )
-                .is_some_and(|pin| pin.eq_ignore_ascii_case(&self.peer.public_key_fingerprint));
-            if !approved {
-                return Err(P2PError::TrustPolicyViolation(
-                    "the desktop signer is no longer trusted".into(),
-                ));
-            }
-            if current == TrustStore::revision() {
-                self.settings.check().map_err(|_| {
-                    P2PError::TrustPolicyViolation(
-                        "desktop policy changed during authorization".into(),
-                    )
-                })?;
-                self.revision = current;
-                return Ok(());
-            }
-        }
-        Err(P2PError::TrustPolicyViolation(
-            "desktop authorization changed repeatedly".into(),
-        ))
+        self.pin.require_current()
     }
 
     /// Latest trust-store revision checked against the authenticated peer.
     pub fn trust_revision(&self) -> u64 {
-        self.revision
+        self.pin.revision
     }
 
     /// Negotiated suite for the security indicator.
@@ -389,7 +501,7 @@ impl PairedDesktop {
         }
         let packet = self
             .envelope
-            .seal_control(bytes, &self.keys)
+            .seal_desktop(bytes, &self.keys, AppSecurePacketType::RemoteControl)
             .map_err(|_| P2PError::Protocol("desktop control encryption failed".into()))?;
         self.require_current()?;
         send_raw_frame(&mut self.stream, &packet, MAX_PACKET).await
@@ -441,6 +553,80 @@ mod tests {
     use super::*;
     use crate::p2p::{HandshakeRole, SessionKeyDeriveInput};
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn desktop_and_main_allow_one_live_owner_per_service() {
+        let viewer = canonical_peer_id_bytes("d66508eb-230d-413c-b2df-0638c4bc08dc");
+        let host = canonical_peer_id_bytes("e7291da3-d679-485c-97ea-4278ec0492a1");
+        let pair = soa::pair_key(viewer, host);
+        let main = SoaEstablishedLease::claim(pair).unwrap();
+        let incoming = |arbiter: &PeerSessionArbiter| {
+            arbiter.evaluate_incoming(pair, viewer, [2; 16], host, viewer, host)
+        };
+        assert_eq!(
+            incoming(PeerSessionArbiter::shared()),
+            soa::IncomingDecision::RejectAlreadyConnected
+        );
+        assert_eq!(
+            incoming(PeerSessionArbiter::desktop()),
+            soa::IncomingDecision::Accept
+        );
+        let sharing = DesktopLease::claim(pair, None).unwrap();
+        assert!(DesktopLease::claim(pair, None).is_err());
+        assert_eq!(
+            incoming(PeerSessionArbiter::desktop()),
+            soa::IncomingDecision::RejectAlreadyConnected
+        );
+        drop(sharing);
+        assert_eq!(
+            incoming(PeerSessionArbiter::desktop()),
+            soa::IncomingDecision::Accept
+        );
+        assert_eq!(
+            incoming(PeerSessionArbiter::shared()),
+            soa::IncomingDecision::RejectAlreadyConnected
+        );
+        let sharing = DesktopLease::claim(pair, None).unwrap();
+        drop(main);
+        assert_eq!(
+            incoming(PeerSessionArbiter::shared()),
+            soa::IncomingDecision::Accept
+        );
+        assert!(DesktopLease::claim(pair, None).is_err());
+        drop(sharing);
+    }
+
+    #[test]
+    fn only_the_current_desktop_attempt_can_commit_or_release() {
+        let arbiter = PeerSessionArbiter::desktop();
+        let viewer = [113; 32];
+        let host = [117; 32];
+        let pair = soa::pair_key(host, viewer);
+        let register = |id| {
+            SoaOutgoingGuard::register(
+                arbiter,
+                SoaExtension {
+                    version: soa::SOA_VERSION,
+                    initiator_peer_id: viewer,
+                    target_peer_id: host,
+                    attempt_id: [id; 16],
+                },
+                Arc::new(Notify::new()),
+            )
+        };
+        let outbound = register(1).unwrap();
+        assert!(register(2).is_err());
+        assert!(DesktopLease::claim(pair, None).is_err());
+        assert!(DesktopLease::claim(pair, Some([2; 16])).is_err());
+        drop(outbound);
+        let current = register(2).unwrap();
+        assert!(DesktopLease::claim(pair, Some([1; 16])).is_err());
+        let active = DesktopLease::claim(pair, Some(current.attempt_id)).unwrap();
+        drop(current);
+        assert!(register(3).is_err());
+        drop(active);
+        assert!(register(4).is_ok());
+    }
 
     #[test]
     fn desktop_policy_is_strict_per_pin_and_preserves_local_requirements() {
@@ -590,7 +776,9 @@ mod tests {
         assert_eq!(opened.packet_type, AppSecurePacketType::RemoteControl);
         assert_eq!(opened.payload, bytes("plaintext"));
         assert!(wire.receive(&mac, &viewer).is_err());
-        let frame = wire.seal_control(b"test", &viewer).unwrap();
+        let frame = wire
+            .seal_desktop(b"test", &viewer, AppSecurePacketType::RemoteControl)
+            .unwrap();
         assert_eq!(&frame[..4], b"SBRC");
         assert_eq!(other.receive(&frame, &host).unwrap().payload, b"test");
         let cloud = crate::webrtc::seal_app_secure_envelope(

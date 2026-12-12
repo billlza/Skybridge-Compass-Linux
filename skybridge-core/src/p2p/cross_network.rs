@@ -698,6 +698,10 @@ impl CrossNetworkChannel {
         }
     }
 
+    pub(super) fn use_desktop_arbiter(&mut self) {
+        self.driver.use_desktop_arbiter();
+    }
+
     pub fn soa_pair_key(&self) -> Option<[u8; 64]> {
         self.driver.soa_pair_key()
     }

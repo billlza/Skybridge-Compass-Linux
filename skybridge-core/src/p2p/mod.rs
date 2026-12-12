@@ -74,6 +74,8 @@ pub use tcp_control::{
     TcpControlEvent, TcpControlHandle, TcpControlListenerHandle, TcpControlService,
     TcpControlTaskHandle,
 };
+#[cfg(target_os = "linux")]
+pub use tcp_control::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};
 pub use trust::{
     ConnectionTrustPolicy, TrustError, TrustStore, TrustedPeerSummary, enforce_inbound_trust_policy,
 };

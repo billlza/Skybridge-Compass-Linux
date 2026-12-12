@@ -24,6 +24,8 @@ pub struct RemotePage {
     pub new_connection: gtk::Button,
     /// Visible only when a nearby desktop service has been resolved.
     pub paired_desktop: gtk::Button,
+    /// Start or end a locally approved invitation to this screen.
+    pub share_desktop: gtk::Button,
     pub manual_controls: gtk::Box,
     peer_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
     manual_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
@@ -197,6 +199,15 @@ impl RemotePage {
         paired_desktop.set_halign(gtk::Align::Start);
         paired_desktop.set_visible(false);
         rail.append(&paired_desktop);
+        let share_desktop = gtk::Button::with_label(utils::localized_text(
+            "共享本机屏幕",
+            "Share this screen",
+            "この画面を共有",
+        ));
+        share_desktop.add_css_class("settings-small-button");
+        share_desktop.set_halign(gtk::Align::Start);
+        share_desktop.set_visible(false);
+        rail.append(&share_desktop);
         rail.append(&connect);
 
         let manual_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -307,6 +318,7 @@ impl RemotePage {
             open_preview,
             new_connection: connect,
             paired_desktop,
+            share_desktop,
             manual_controls,
             peer_sessions: Default::default(),
             manual_sessions: Default::default(),

@@ -359,7 +359,9 @@ fn clipboard_round_trips_native_utf8_and_png_on_a_private_display() {
     let auth = std::path::PathBuf::from(std::env::var_os("XAUTHORITY").unwrap());
     assert!(auth.is_file() && auth.starts_with(&root) && auth.file_name().unwrap() == "Xauthority");
     assert_eq!(std::env::var("GDK_BACKEND").unwrap(), "x11");
-    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    #[cfg(target_os = "linux")]
+    chooser::check_consent_dialog();
     let ctx = glib::MainContext::default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

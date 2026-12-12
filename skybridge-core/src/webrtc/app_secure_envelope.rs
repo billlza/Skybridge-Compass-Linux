@@ -458,10 +458,11 @@ impl DesktopEnvelope {
         }
     }
 
-    pub(crate) fn seal_control(
+    pub(crate) fn seal_desktop(
         &mut self,
         bytes: &[u8],
         keys: &crate::p2p::SessionKeys,
+        kind: AppSecurePacketType,
     ) -> Result<Vec<u8>, AppSecureEnvelopeError> {
         let mut nonce = [0; APP_SECURE_NONCE_LEN];
         rand::rng().fill(&mut nonce);
@@ -470,7 +471,7 @@ impl DesktopEnvelope {
             bytes,
             keys.app_secure_send_key(),
             &self.binding,
-            AppSecurePacketType::RemoteControl,
+            kind,
             self.counter.next_counter()?,
             &nonce,
         )

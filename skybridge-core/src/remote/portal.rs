@@ -503,6 +503,29 @@ pub async fn ensure_runtime_portal_session(
         .await
 }
 
+fn require_desktop_output(node: u32, devices: u32, control: bool) -> Result<(), PortalError> {
+    if node == 0 {
+        return Err(PortalError::PersistentOutputLost);
+    }
+    if control && devices & PORTAL_POINTER_KEYBOARD_TYPES != PORTAL_POINTER_KEYBOARD_TYPES {
+        return Err(PortalError::PermissionDenied);
+    }
+    Ok(())
+}
+
+/// Restore the existing desktop grant before enumerating screens. This
+/// never starts an interactive grant or upgrades a view-only decision.
+pub async fn restore_desktop_output(
+    capture_cursor: bool,
+    control: bool,
+) -> Result<PortalStreamInfo, PortalError> {
+    let mut owner = coordinator().lock().await;
+    owner.ensure_runtime_session(capture_cursor).await?;
+    let context = owner.active_call_context()?;
+    require_desktop_output(context.stream_node_id, context.allowed_devices, control)?;
+    Ok(context.stream)
+}
+
 pub(crate) async fn active_portal_call_context() -> Result<PortalCallContext, PortalError> {
     coordinator().lock().await.active_call_context()
 }
@@ -1116,6 +1139,22 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn desktop_output_requires_a_real_node_and_the_requested_grant() {
+        assert!(matches!(
+            require_desktop_output(0, 3, false),
+            Err(PortalError::PersistentOutputLost)
+        ));
+        for devices in [0, PORTAL_POINTER_DEVICE, PORTAL_KEYBOARD_DEVICE, 4] {
+            require_desktop_output(7, devices, false).unwrap();
+            assert!(matches!(
+                require_desktop_output(7, devices, true),
+                Err(PortalError::PermissionDenied)
+            ));
+        }
+        require_desktop_output(7, PORTAL_POINTER_KEYBOARD_TYPES, true).unwrap();
+    }
 
     #[tokio::test]
     async fn portal_owner_is_retained_when_close_fails_or_is_cancelled() {

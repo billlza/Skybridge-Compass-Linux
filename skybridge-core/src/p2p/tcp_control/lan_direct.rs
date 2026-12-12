@@ -56,7 +56,7 @@ pub enum LanDirectError {
     Interfaces(#[from] std::io::Error),
 }
 
-fn routable(address: Ipv4Addr) -> bool {
+pub(super) fn routable(address: Ipv4Addr) -> bool {
     !matches!(address.octets()[0], 0 | 127 | 224..=255) && !address.is_link_local()
 }
 
@@ -128,6 +128,11 @@ impl LanDirectPublication {
             shutdown,
             worker,
         }))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn represents(&self, device: &str, signer: &str) -> bool {
+        self.device == device && self.signer.eq_ignore_ascii_case(signer)
     }
 
     fn require_live(&self) -> Result<(), LanDirectError> {

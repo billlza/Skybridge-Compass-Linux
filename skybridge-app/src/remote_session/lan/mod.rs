@@ -20,6 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod access;
 mod chooser;
+#[cfg(target_os = "linux")]
+mod sharing;
 #[cfg(test)]
 mod tests;
 use access::{Access, EndReason, PictureOrder, TERMINATION_VERSION};

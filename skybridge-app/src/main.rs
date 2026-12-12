@@ -8737,6 +8737,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let close_desktop = paired_desktop.clone();
         app.connect_shutdown(move |_| close_desktop.stop());
     }
+    #[cfg(all(feature = "webrtc", target_os = "linux"))]
+    let local_sharing = paired_desktop.clone();
     let account_usb = usb_controller.clone();
     let account_remote = advanced.clone();
     let current_owner = RefCell::new(None);
@@ -8838,6 +8840,12 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             (None, None)
         }
     };
+    #[cfg(all(feature = "webrtc", target_os = "linux"))]
+    local_sharing.bind_sharing(
+        tcp_control_listener
+            .as_ref()
+            .and_then(|owner| owner.lan_publication()),
+    );
     let direct_settings = runtime_settings.clone();
     devices_page.bind_lan_share(
         window.upcast_ref(),

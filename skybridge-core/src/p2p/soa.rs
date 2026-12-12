@@ -162,7 +162,18 @@ pub struct PeerSessionArbiter {
 impl PeerSessionArbiter {
     pub fn shared() -> &'static Self {
         static INSTANCE: OnceLock<PeerSessionArbiter> = OnceLock::new();
-        INSTANCE.get_or_init(|| PeerSessionArbiter {
+        INSTANCE.get_or_init(Self::new)
+    }
+
+    // MAIN may stay up while the same pair uses its dedicated desktop
+    // transport. Keep one independent owner per pair in each service.
+    pub(super) fn desktop() -> &'static Self {
+        static DESKTOP: OnceLock<PeerSessionArbiter> = OnceLock::new();
+        DESKTOP.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        Self {
             pending_window: Duration::from_secs(10),
             supersede_rate_limit: 3,
             supersede_rate_window: Duration::from_secs(60),
@@ -171,7 +182,21 @@ impl PeerSessionArbiter {
                 established_pairs: HashSet::new(),
                 supersede_timestamps_by_pair: HashMap::new(),
             }),
-        })
+        }
+    }
+
+    // A late Finished must not replace another desktop or resurrect a
+    // superseded outbound attempt. Check and transfer ownership atomically.
+    pub(super) fn establish_exclusive(&self, pair: [u8; 64], outgoing: Option<[u8; 16]>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let pending = state.outgoing_by_pair.get(&pair).map(|a| a.attempt_id);
+        if outgoing != pending || !state.established_pairs.insert(pair) {
+            return false;
+        }
+        state.outgoing_by_pair.remove(&pair);
+        true
     }
 
     pub fn register_outgoing(&self, attempt: OutgoingAttempt) -> RegisterDecision {

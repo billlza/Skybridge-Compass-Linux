@@ -65,6 +65,12 @@ impl HidKey {
         self.mapping().mac
     }
 
+    /// Resolve an Apple virtual key only if the same physical key has an
+    /// admitted cross-platform HID mapping. Native codes are never forwarded.
+    pub fn from_mac_virtual_key(code: u16) -> Option<Self> {
+        MAPPINGS.iter().find(|m| m.mac == code).map(|m| Self(m.hid))
+    }
+
     /// Resolve an observed XKB physical key name, without guessing a keycode base.
     pub fn from_xkb_name(name: [u8; 4]) -> Option<Self> {
         MAPPINGS
@@ -302,6 +308,7 @@ mod tests {
             assert!(mac.insert(mapping.mac));
             let key = HidKey::try_from(mapping.hid).unwrap();
             assert_eq!(HidKey::from_evdev(mapping.evdev), Some(key));
+            assert_eq!(HidKey::from_mac_virtual_key(mapping.mac), Some(key));
             assert_eq!(HidKey::from_xkb_name(mapping.xkb), Some(key));
         }
     }

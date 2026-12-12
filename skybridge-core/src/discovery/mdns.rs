@@ -1419,6 +1419,60 @@ impl MdnsAdvertiser {
         Ok((registered, ports))
     }
 
+    #[cfg(target_os = "linux")]
+    fn desktop_record(
+        device: &DiscoveredDevice,
+        endpoint: SocketAddr,
+        hostname: &str,
+    ) -> Result<ServiceInfo, mdns_sd::Error> {
+        let ip = endpoint.ip();
+        if !ip.is_ipv4()
+            || ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || endpoint.port() == 0
+        {
+            return Err(mdns_sd::Error::Msg(
+                "a desktop invitation requires a bound LAN interface".into(),
+            ));
+        }
+        validate_service_instance_name(&device.name)
+            .map_err(|e| mdns_sd::Error::Msg(e.to_string()))?;
+        let mut fields: Vec<_> = Self::canonical_properties(device, REMOTE_SERVICE_TYPE)?
+            .into_iter()
+            .collect();
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut info = ServiceInfo::new(
+            REMOTE_SERVICE_TYPE,
+            &device.name,
+            &format!("{hostname}.local."),
+            ip,
+            endpoint.port(),
+            fields.as_slice(),
+        )?;
+        // No automatic address discovery. The interface and the only A record
+        // both belong to the address the local user selected for this session.
+        info.set_interfaces(vec![mdns_sd::IfKind::Addr(ip)]);
+        Ok(info)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn advertise_desktop(
+        device: &DiscoveredDevice,
+        endpoint: SocketAddr,
+    ) -> Result<Self, mdns_sd::Error> {
+        let info = Self::desktop_record(device, endpoint, &Self::get_hostname()?)?;
+        let mut owner = Self::new()?;
+        let (names, ports) = Self::register_transaction(
+            vec![(REMOTE_SERVICE_TYPE.to_string(), endpoint.port(), info)],
+            |service| owner.daemon.register(service),
+            |name, timeout| Self::unregister_fullname_with_timeout(&owner.daemon, name, timeout),
+        )?;
+        owner.service_fullnames = names;
+        owner.current_ports = ports;
+        Ok(owner)
+    }
+
     /// Start advertising our service
     pub fn advertise(
         &mut self,
@@ -1534,7 +1588,7 @@ impl MdnsAdvertiser {
         Ok(())
     }
 
-    pub(super) fn shutdown_until(mut self, deadline: Instant) -> Result<(), mdns_sd::Error> {
+    pub(crate) fn shutdown_until(mut self, deadline: Instant) -> Result<(), mdns_sd::Error> {
         self.shutdown_requested = true;
         let fullnames = std::mem::take(&mut self.service_fullnames);
         self.current_ports.clear();
@@ -1884,6 +1938,41 @@ mod tests {
     fn test_get_hostname() {
         let hostname = MdnsAdvertiser::get_hostname().expect("system hostname");
         assert!(!hostname.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_invitation_publishes_only_the_selected_route() {
+        let device = DiscoveredDevice::new(
+            TEST_DEVICE_ID.into(),
+            "Invitation".into(),
+            fingerprint('a'),
+            Platform::Linux,
+        );
+        let make = |address: &str| {
+            MdnsAdvertiser::desktop_record(&device, address.parse().unwrap(), "workstation")
+        };
+        let record = make("192.0.2.54:47131").unwrap();
+        assert!(!record.is_addr_auto());
+        assert_eq!(record.get_port(), 47131);
+        assert_eq!(record.get_type(), REMOTE_SERVICE_TYPE);
+        assert_eq!(
+            record.get_addresses(),
+            &HashSet::from(["192.0.2.54".parse().unwrap()])
+        );
+        let txt = exact_txt_fields(record.get_properties());
+        assert_eq!(txt[txt_fields::PLATFORM], "linux");
+        assert_eq!(txt[txt_fields::VERSION], "2");
+        assert_eq!(txt.len(), CANONICAL_BASE_TXT_KEYS.len());
+        for invalid in [
+            "0.0.0.0:90",
+            "127.0.0.1:90",
+            "224.0.0.251:90",
+            "192.0.2.52:0",
+            "[::1]:90",
+        ] {
+            assert!(make(invalid).is_err());
+        }
     }
 
     #[test]

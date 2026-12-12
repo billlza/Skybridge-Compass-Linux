@@ -7,6 +7,11 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[cfg(target_os = "linux")]
+mod share;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use share::check_consent_dialog;
+
 #[derive(Clone)]
 pub(crate) struct Controller(Rc<Ui>);
 struct Ui {
@@ -18,6 +23,8 @@ struct Ui {
     generation: Cell<Uuid>,
     choosing: Cell<bool>,
     active: RefCell<Option<Arc<Entry>>>,
+    #[cfg(target_os = "linux")]
+    host: RefCell<Option<Arc<Entry>>>,
 }
 
 pub(crate) fn install(
@@ -35,11 +42,15 @@ pub(crate) fn install(
         generation: Cell::new(Uuid::new_v4()),
         choosing: Cell::new(false),
         active: RefCell::default(),
+        #[cfg(target_os = "linux")]
+        host: RefCell::default(),
     }));
     let clicked = controller.clone();
     page.paired_desktop.connect_clicked(move |_| {
         if clicked.0.active.borrow().is_some() {
-            clicked.stop();
+            if let Some(entry) = clicked.0.active.borrow().as_ref() {
+                entry.local_departure.send_replace(true);
+            }
             return;
         }
         if clicked.0.choosing.replace(true) {
@@ -66,7 +77,11 @@ pub(crate) fn install(
             return glib::ControlFlow::Break;
         }
         let active = update.0.active.borrow().is_some();
-        if active && !update.signed_in() {
+        #[cfg(target_os = "linux")]
+        let sharing = update.0.host.borrow().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let sharing = false;
+        if (active || sharing) && (!update.signed_in() || update.0.identity.borrow().is_none()) {
             update.stop();
         }
         if devices.has_changed().unwrap_or(true) || active || !page.paired_desktop.is_visible() {
@@ -135,6 +150,11 @@ impl Controller {
 
     pub(crate) fn stop(&self) {
         self.0.generation.set(Uuid::new_v4());
+        #[cfg(target_os = "linux")]
+        if let Some(host) = self.0.host.borrow().as_ref() {
+            host.closed.store(true, Ordering::Release);
+            host.local_departure.send_replace(true);
+        }
         if let Some(entry) = self.0.active.borrow().as_ref() {
             entry.closed.store(true, Ordering::Release);
             entry.local_departure.send_replace(true);

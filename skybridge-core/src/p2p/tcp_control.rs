@@ -296,6 +296,8 @@ impl From<&crate::p2p::ValidatedPairingIdentity> for PendingPairingAuthority {
 #[cfg(all(test, target_os = "linux", feature = "audio", feature = "webrtc"))]
 mod audio_tests;
 mod desktop;
+#[cfg(target_os = "linux")]
+pub use desktop::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};
 pub use desktop::{DesktopNotification, DesktopPacket, PairedDesktop};
 mod identity_binding;
 mod lan_direct;
@@ -1979,36 +1981,11 @@ async fn drive_tcp_control_connection(
             };
             channel.set_outbound_extensions_raw(ext.encode_tlv());
 
-            let pair_key = super::soa::pair_key(local_peer_id, target_peer_id);
-            let notify = superseded_notify.clone();
-            let decision = PeerSessionArbiter::shared().register_outgoing(OutgoingAttempt {
-                pair_key,
-                initiator_peer_id: local_peer_id,
-                attempt_id,
-                started_at: Instant::now(),
-                on_superseded: Box::new(move |_winner_peer_id, _winner_attempt_id| {
-                    notify.notify_one();
-                }),
-            });
-
-            match decision {
-                RegisterDecision::Accepted => {
-                    outgoing_guard = Some(SoaOutgoingGuard {
-                        pair_key,
-                        attempt_id,
-                    });
-                }
-                RegisterDecision::AlreadyConnected => {
-                    return Err(P2PError::HandshakeFailed {
-                        reason: "SOA: already connected".to_string(),
-                    });
-                }
-                RegisterDecision::AlreadyInProgress => {
-                    return Err(P2PError::HandshakeFailed {
-                        reason: "SOA: already in progress".to_string(),
-                    });
-                }
-            }
+            outgoing_guard = Some(SoaOutgoingGuard::register(
+                PeerSessionArbiter::shared(),
+                ext,
+                superseded_notify.clone(),
+            )?);
         }
 
         let msg_a = channel.start_handshake().await?;
@@ -2898,13 +2875,47 @@ impl Drop for SoaEstablishedLease {
 }
 
 struct SoaOutgoingGuard {
+    arbiter: &'static PeerSessionArbiter,
     pair_key: [u8; 64],
     attempt_id: [u8; 16],
 }
 
+impl SoaOutgoingGuard {
+    fn register(
+        arbiter: &'static PeerSessionArbiter,
+        ext: SoaExtension,
+        superseded: Arc<Notify>,
+    ) -> Result<Self, P2PError> {
+        let pair_key = super::soa::pair_key(ext.initiator_peer_id, ext.target_peer_id);
+        let attempt_id = ext.attempt_id;
+        let decision = arbiter.register_outgoing(OutgoingAttempt {
+            pair_key,
+            initiator_peer_id: ext.initiator_peer_id,
+            attempt_id,
+            started_at: Instant::now(),
+            on_superseded: Box::new(move |_, _| superseded.notify_one()),
+        });
+        let reason = match decision {
+            RegisterDecision::Accepted => {
+                return Ok(Self {
+                    arbiter,
+                    pair_key,
+                    attempt_id,
+                });
+            }
+            RegisterDecision::AlreadyConnected => "SOA: already connected",
+            RegisterDecision::AlreadyInProgress => "SOA: already in progress",
+        };
+        Err(P2PError::HandshakeFailed {
+            reason: reason.to_owned(),
+        })
+    }
+}
+
 impl Drop for SoaOutgoingGuard {
     fn drop(&mut self) {
-        PeerSessionArbiter::shared().clear_outgoing(self.pair_key, Some(self.attempt_id));
+        self.arbiter
+            .clear_outgoing(self.pair_key, Some(self.attempt_id));
     }
 }
 

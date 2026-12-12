@@ -10,5 +10,7 @@ mod types;
 pub use service_catalog::{CatalogService, scan_catalog, service_type};
 
 pub use manager::{DeviceDiscoveryManager, DiscoveryConfig};
+#[cfg(target_os = "linux")]
+pub(crate) use mdns::MdnsAdvertiser;
 pub use mdns::{MdnsBrowser, SERVICE_TYPE};
 pub use types::{AdvertisedSignal, DeviceCapability, DiscoveredDevice, Platform};
