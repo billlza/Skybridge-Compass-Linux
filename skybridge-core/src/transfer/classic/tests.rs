@@ -374,3 +374,67 @@ async fn interrupt_control(transport_lost: bool) {
     assert!(prompts.try_recv().is_err());
     assert_eq!(tokio::fs::read(&destination).await.unwrap(), payload);
 }
+
+#[tokio::test]
+async fn pause_does_not_hide_a_signed_rejection_or_accept_a_premature_receipt() {
+    for reason in [Some("recipient stopped saving"), None] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("pause.bin");
+        tokio::fs::write(&source, vec![8u8; 65537]).await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outgoing = Arc::new(TransferKeyStore::new());
+        let _lease = bind(&outgoing, true, Some(tcp.local_addr().unwrap()), 10);
+        let peer = outgoing.classic_targets().remove(0);
+        let engine = FileTransferEngine::with_config(TransferConfig {
+            chunk_size: 65536,
+            ..Default::default()
+        });
+        let (_stop, cancelled) = watch::channel(false);
+        let request = ClassicSend {
+            path: source,
+            cancelled,
+            pause: Arc::new(AtomicBool::new(true)),
+            completion_attempted: Arc::default(),
+        };
+        let mut attempt = ClassicAttempt::default();
+        let server = async {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let file: wire::Metadata = wire::expect(&mut stream, wire::METADATA, 2).await.unwrap();
+            let session = outgoing
+                .classic_session(&peer.device_id, Some(peer.generation), None)
+                .unwrap();
+            let key = session.key(&file.transfer_id).unwrap();
+            file.verify(&key).unwrap();
+            let approval = wire::Approval::new(&file, None, &key).unwrap();
+            wire::write(&mut stream, wire::APPROVAL, &approval)
+                .await
+                .unwrap();
+            let receipt = wire::Receipt::new(
+                &file,
+                if reason.is_some() { 0 } else { file.file_size },
+                reason,
+                &key,
+            )
+            .unwrap();
+            wire::write(&mut stream, wire::RECEIPT, &receipt)
+                .await
+                .unwrap();
+            let sent: wire::Chunk = wire::expect(&mut stream, wire::CHUNK, 2).await.unwrap();
+            assert_eq!(sent.open(&file, 0, &key).unwrap().len(), 65536);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                outgoing.send_classic(&peer, request, &mut attempt, &engine),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        let error = result.err().expect("premature receipt was accepted");
+        assert!(
+            error.contains(reason.unwrap_or("before completion")),
+            "{error}"
+        );
+        assert!(!attempt.can_continue());
+    }
+}

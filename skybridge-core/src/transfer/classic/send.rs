@@ -291,6 +291,8 @@ impl Session {
         }
         while attempt.offered < file.file_size {
             if attempt.offered > 0 && self.route.resume && request.pause.load(Ordering::Acquire) {
+                finish_pause(&mut stream, file, key).await?;
+                self.authorize()?;
                 return Err(Error::Paused(attempt.offered));
             }
             let clear = source.read_chunk(file.chunk_size).await?;
@@ -318,4 +320,40 @@ impl Session {
         }
         verified
     }
+}
+
+// A peer can refuse an already approved transfer while saving a chunk. Wait
+// briefly for a pending reply before ending the write side. This also separates
+// the last data and EOF for Apple readers that lose a coalesced final callback.
+// Silence is not an acknowledgement: the next signed ResumeAck determines
+// whether a prefix survived and how many bytes can actually be skipped.
+async fn finish_pause(
+    stream: &mut skybridge_desktop_usb::UsbStream,
+    file: &Metadata,
+    key: &wire::Key,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const REPLY_WINDOW: Duration = Duration::from_millis(250);
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+    if let Ok(read) = tokio::time::timeout(REPLY_WINDOW, stream.read_u8()).await {
+        let first = read.map_err(wire::network_error)?;
+        // Once any byte has arrived we must validate the complete frame.
+        let mut reply = std::io::Cursor::new([first]).chain(&mut *stream);
+        let terminal: wire::Receipt = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            wire::expect(&mut reply, wire::RECEIPT, CLOSE_TIMEOUT.as_secs()),
+        )
+        .await
+        .map_err(|_| Error::Invalid("incomplete receipt during pause"))?
+        .map_err(|e| match e {
+            Error::Interrupted(cause) => Error::Io(cause),
+            other => other,
+        })?;
+        terminal.verify(file, key)?;
+        return Err(Error::Invalid("receipt arrived before completion"));
+    }
+    tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown())
+        .await
+        .map_err(|_| Error::Interrupted(std::io::ErrorKind::TimedOut.into()))?
+        .map_err(wire::network_error)
 }
