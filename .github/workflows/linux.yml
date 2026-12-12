@@ -86,9 +86,15 @@ jobs:
           cargo test --workspace --all-features --locked
           # Do not assume a restrictive desktop login umask. Limit the changed
           # mask to a child process running only these private file tests.
+          set -o pipefail
           for mask in 0022 0002 0077; do
-            (umask "$mask"; cargo test -p skybridge-core --lib --all-features --locked \
-              private_staging_has_no_live_path original_wave_has_a_private_receipt compressed_files_use_real_approval)
+            result="$RUNNER_TEMP/private-staging-$mask.log"
+            (umask "$mask"; cargo test -p skybridge-core --lib --all-features --locked -- --color never \
+              private_staging_has_no_live_path original_wave_has_a_private_receipt compressed_files_use_real_approval) | tee "$result"
+            grep -Fq 'private_staging_has_no_live_path_or_shared_access_before_the_first_byte ... ok' "$result"
+            grep -Fq 'original_wave_has_a_private_receipt_and_never_claims_missing_hardware_playback ... ok' "$result"
+            grep -Fq 'compressed_files_use_real_approval_and_receipts_but_never_substitute_for_output ... ok' "$result"
+            grep -Fq 'test result: ok. 3 passed; 0 failed' "$result"
           done
           cargo test -p skybridge-core --no-default-features --locked
           cargo check -p skybridge-app --no-default-features --locked
