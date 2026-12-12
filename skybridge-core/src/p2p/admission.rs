@@ -838,7 +838,7 @@ mod tests {
 
         let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel();
         let event = crate::p2p::TcpControlEvent::PairingApprovalRequired {
-            peer_addr: SocketAddr::from(([127, 0, 0, 1], 443)),
+            peer_addr: Some(SocketAddr::from(([127, 0, 0, 1], 443))),
             connection_id: "debug-redaction".to_string(),
             pairing: binding,
             decision_tx,

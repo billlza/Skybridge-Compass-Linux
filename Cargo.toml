@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["vendor/ksni"]
 members = [
     "skybridge-core",
+    "skybridge-core/desktop-usb",
     "skybridge-ui",
     "skybridge-app",
 ]

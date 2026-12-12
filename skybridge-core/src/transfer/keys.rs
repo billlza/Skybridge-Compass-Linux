@@ -151,6 +151,26 @@ impl TransferKeyLease {
 
 #[cfg(unix)]
 impl TransferKeyStore {
+    /// Available only after Finished, trusted encrypted identity exchange and
+    /// consumer activation for this exact session. Revocation removes it.
+    pub fn verified_usb_session(
+        &self,
+        peer: &str,
+        connection: &str,
+    ) -> Option<(String, crate::crypto::suite::CryptoSuiteId)> {
+        let entries = self.inner.read();
+        let entry = entries.get(peer)?;
+        let route = &entry.classic.as_ref()?.route;
+        (entry.connection_id == connection
+            && matches!(route.carrier, super::classic::Carrier::Usb(_)))
+        .then(|| {
+            (
+                route.peer.public_key_fingerprint.clone(),
+                entry.keys.suite_id,
+            )
+        })
+    }
+
     /// File endpoints come exclusively from the current, approved pairing exchange.
     pub fn classic_targets(&self) -> Vec<ClassicTarget> {
         let mut result = self
@@ -159,7 +179,7 @@ impl TransferKeyStore {
             .values()
             .filter_map(|entry| {
                 let route = &entry.classic.as_ref()?.route;
-                route.endpoint.map(|_| route.target(entry.generation))
+                route.port.map(|_| route.target(entry.generation))
             })
             .collect::<Vec<_>>();
         result.sort_by(|a, b| a.device_id.cmp(&b.device_id));

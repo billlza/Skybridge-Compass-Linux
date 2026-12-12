@@ -11,7 +11,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpStream, sync::watch};
+use tokio::sync::watch;
 
 /// Owned by a pending selection. No keys or sockets are persisted by the draft.
 #[derive(Default)]
@@ -260,9 +260,9 @@ impl Session {
         engine: &FileTransferEngine,
         key: &wire::Key,
     ) -> Result<()> {
-        let endpoint = self.route.endpoint.ok_or(Error::Revoked)?;
+        let port = self.route.port.ok_or(Error::Revoked)?;
         let mut stream =
-            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(endpoint))
+            tokio::time::timeout(Duration::from_secs(10), self.route.carrier.open(port))
                 .await
                 .map_err(|_| Error::Interrupted(std::io::ErrorKind::TimedOut.into()))?
                 .map_err(wire::network_error)?;

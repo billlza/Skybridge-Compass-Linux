@@ -134,7 +134,11 @@ impl Registry {
                 .is_ok_and(|s| s.allows_file_transfers())
         {
             targets.extend(classic.keys.classic_targets().into_iter().map(|peer| {
-                let label = format!("{} · P2P", peer.device_id);
+                let label = format!(
+                    "{} · {}",
+                    peer.device_id,
+                    if peer.usb { "USB" } else { "P2P" }
+                );
                 (
                     Target {
                         session: format!("local:{}", peer.generation),

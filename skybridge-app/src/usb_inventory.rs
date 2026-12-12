@@ -90,6 +90,7 @@ fn function_classes(path: &Path, port: &str) -> io::Result<Option<UsbFunctionCla
             *value = u8::from_str_radix(&raw, 16)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
+        classes.imaging |= fields == [0x06, 0x01, 0x01];
         classes.adb |= fields == [0xff, 0x42, 0x01];
         classes.mass_storage |= fields[0] == 0x08;
         observed += 1;
@@ -212,6 +213,7 @@ mod tests {
                 scan(&root).unwrap()[0].functions,
                 Some(UsbFunctionClasses {
                     adb: true,
+                    imaging: false,
                     mass_storage: true
                 })
             );

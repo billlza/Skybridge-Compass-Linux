@@ -70,21 +70,21 @@ pub enum TcpControlEvent {
     /// An inbound socket passed policy and resource admission.
     IncomingAccepted {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
     },
     /// An outbound TCP socket connected and its handshake task was created.
     OutgoingConnected {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
     },
     /// The initial authenticated handshake established transport keys.
     HandshakeEstablished {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Authenticated peer device identifier when the peer supplied one.
@@ -103,7 +103,7 @@ pub enum TcpControlEvent {
     /// A post-handshake PQC rekey committed and awaits consumer activation.
     RekeyCommitted {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Authenticated peer device identifier when available.
@@ -120,7 +120,7 @@ pub enum TcpControlEvent {
     /// An authenticated but unknown peer requires local SAS approval.
     PairingApprovalRequired {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Transcript-bound pairing candidate presented to the operator.
@@ -131,7 +131,7 @@ pub enum TcpControlEvent {
     /// Local approval was committed to persistent trust for this session.
     PersistentTrustApproved {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Authenticated peer device identifier when available.
@@ -150,7 +150,7 @@ pub enum TcpControlEvent {
     /// One authenticated remote-desktop business frame was received.
     RemoteDesktopFrame {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Authenticated peer device identifier when available.
@@ -163,14 +163,14 @@ pub enum TcpControlEvent {
     /// The connection task reached an orderly terminal state.
     Disconnected {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
     },
     /// The connection task failed closed.
     Failed {
         /// Remote TCP endpoint.
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         /// Locally generated connection identifier.
         connection_id: String,
         /// Redacted terminal error suitable for application diagnostics.
@@ -447,7 +447,7 @@ impl PreparedTcpControlHandle {
     }
 
     /// Remote endpoint associated with the prepared connection.
-    pub fn peer_addr(&self) -> SocketAddr {
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.handle.peer_addr
     }
 
@@ -474,7 +474,7 @@ pub struct TcpControlTaskHandle {
     /// Locally generated identifier of the owned connection task.
     pub connection_id: String,
     /// Remote endpoint associated with the connection.
-    pub peer_addr: SocketAddr,
+    pub peer_addr: Option<SocketAddr>,
     _app_send: mpsc::Sender<BufferedTcpAppPayload>,
     owner: Arc<TcpControlConnectionOwner>,
 }
@@ -497,7 +497,7 @@ pub struct TcpControlHandle {
     /// Locally generated identifier of the owned connection task.
     pub connection_id: String,
     /// Remote endpoint associated with the connection.
-    pub peer_addr: SocketAddr,
+    pub peer_addr: Option<SocketAddr>,
     app_send: mpsc::Sender<BufferedTcpAppPayload>,
     retained_byte_budget: Arc<Semaphore>,
     max_frame_size: usize,
@@ -819,7 +819,7 @@ impl TcpControlService {
                     Err(error) => {
                         if let Some(cb) = &cb {
                             cb(TcpControlEvent::Failed {
-                                peer_addr,
+                                peer_addr: Some(peer_addr),
                                 connection_id,
                                 error: error.to_string(),
                             });
@@ -832,7 +832,7 @@ impl TcpControlService {
                     Err(error) => {
                         if let Some(cb) = &cb {
                             cb(TcpControlEvent::Failed {
-                                peer_addr,
+                                peer_addr: Some(peer_addr),
                                 connection_id,
                                 error: error.to_string(),
                             });
@@ -842,7 +842,7 @@ impl TcpControlService {
                 };
                 if let Some(cb) = &cb {
                     cb(TcpControlEvent::IncomingAccepted {
-                        peer_addr,
+                        peer_addr: Some(peer_addr),
                         connection_id: connection_id.clone(),
                     });
                 }
@@ -853,8 +853,8 @@ impl TcpControlService {
                 let connection_admission = Arc::clone(&inbound_admission);
                 connections.spawn(async move {
                     let parameters = TcpControlConnectionTaskParams {
-                        stream,
-                        peer_addr,
+                        stream: ControlStream::Network(stream),
+                        peer_addr: Some(peer_addr),
                         connection_id: connection_id.clone(),
                         role: ConnectionRole::Responder,
                         identity,
@@ -874,7 +874,7 @@ impl TcpControlService {
                         && let Some(cb) = &cb
                     {
                         cb(TcpControlEvent::Failed {
-                            peer_addr,
+                            peer_addr: Some(peer_addr),
                             connection_id,
                             error: format!("{}", err),
                         });
@@ -1050,7 +1050,28 @@ impl TcpControlService {
             .await?;
 
         let stream = dial_with_retry(retries, || connect_tcp_endpoint(peer_addr)).await?;
+        self.prepare_owned_connection(
+            ControlStream::Network(stream),
+            connection_policy,
+            peer_device_id,
+            expected_peer_signing_algorithm,
+            expected_peer_fingerprint,
+        )
+    }
 
+    fn prepare_owned_connection(
+        &self,
+        stream: ControlStream,
+        connection_policy: ConnectionSecurityPolicy,
+        peer_device_id: Option<&str>,
+        expected_peer_signing_algorithm: Option<SignatureAlgorithm>,
+        expected_peer_fingerprint: Option<&str>,
+    ) -> Result<PreparedTcpControlHandle, P2PError> {
+        let peer_addr = match &stream {
+            ControlStream::Network(stream) => Some(stream.peer_addr()?),
+            #[cfg(unix)]
+            ControlStream::Usb { .. } => None,
+        };
         let connection_id = uuid::Uuid::new_v4().to_string();
 
         let (app_tx, app_rx) =
@@ -1166,7 +1187,7 @@ impl TcpControlService {
                 )
             })?;
         let qperiapt_suite = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
-        let mut trust_store = TrustStore::load()?;
+        let trust_store = TrustStore::load()?;
         if trust_store
             .peer_kem_keys(peer_device_id)
             .get(&qperiapt_suite)
@@ -1196,7 +1217,37 @@ impl TcpControlService {
         send_raw_frame(&mut writer, &request_bytes, self.max_frame_size).await?;
         let response_bytes =
             receive_bootstrap_control_frame(&mut reader, self.max_frame_size).await?;
-        let response = serde_json::from_slice::<AppMessage>(&response_bytes).map_err(|error| {
+        Self::verify_bootstrap(
+            &request,
+            &response_bytes,
+            peer_device_id,
+            &pinned_fingerprint,
+        )
+        .await?;
+        let trust_store = TrustStore::load()?;
+        if trust_store
+            .peer_kem_keys(peer_device_id)
+            .get(&qperiapt_suite)
+            .is_none_or(|key| key.len() != crate::crypto::qperiapt::QPERIAPT_PUBLIC_KEY_SIZE)
+        {
+            return Err(P2PError::TrustPolicyViolation(
+                "SKR-1 completed without an admitted Q-Periapt peer key".to_string(),
+            ));
+        }
+        tracing::info!(
+            suite = "0x0012",
+            "SKR-1 signed LAN KEM refresh verified and imported"
+        );
+        Ok(())
+    }
+    async fn verify_bootstrap(
+        request: &crate::p2p::KemRefreshRequestPayload,
+        response_bytes: &[u8],
+        peer_device_id: &str,
+        pinned_fingerprint: &str,
+    ) -> Result<std::collections::HashMap<CryptoSuiteId, Vec<u8>>, P2PError> {
+        let mut trust_store = TrustStore::load()?;
+        let response = serde_json::from_slice::<AppMessage>(response_bytes).map_err(|error| {
             P2PError::InvalidMessage(format!("decode SKR-1 response failed: {error}"))
         })?;
         let signed = match response {
@@ -1214,29 +1265,18 @@ impl TcpControlService {
             }
         };
         let verified = verify_signed_kem_refresh_response(
-            &request,
+            request,
             &signed,
             peer_device_id,
-            &pinned_fingerprint,
+            pinned_fingerprint,
             trust_store.signed_kem_refresh_generation(peer_device_id),
         )
         .await
         .map_err(|error| P2PError::TrustPolicyViolation(error.to_string()))?;
+        let admitted = verified.kem_public_keys.clone();
+        // Atomically check the live authority, generation and expiry on import.
         trust_store.import_verified_signed_kem_refresh(verified)?;
-        if trust_store
-            .peer_kem_keys(peer_device_id)
-            .get(&qperiapt_suite)
-            .is_none_or(|key| key.len() != crate::crypto::qperiapt::QPERIAPT_PUBLIC_KEY_SIZE)
-        {
-            return Err(P2PError::TrustPolicyViolation(
-                "SKR-1 completed without an admitted Q-Periapt peer key".to_string(),
-            ));
-        }
-        tracing::info!(
-            suite = "0x0012",
-            "SKR-1 signed LAN KEM refresh verified and imported"
-        );
-        Ok(())
+        Ok(admitted)
     }
 }
 
@@ -1246,9 +1286,23 @@ enum ConnectionRole {
     Initiator,
 }
 
+enum ControlStream {
+    Network(TcpStream),
+    #[cfg(unix)]
+    Usb {
+        stream: skybridge_desktop_usb::UsbStream,
+        link: Arc<skybridge_desktop_usb::UsbLink>,
+        keys: std::collections::HashMap<CryptoSuiteId, Vec<u8>>,
+    },
+}
+#[cfg(unix)]
+mod usb;
+#[cfg(unix)]
+pub use usb::UsbSelection;
+
 struct TcpControlConnectionTaskParams {
-    stream: TcpStream,
-    peer_addr: SocketAddr,
+    stream: ControlStream,
+    peer_addr: Option<SocketAddr>,
     connection_id: String,
     role: ConnectionRole,
     identity: LocalIdentity,
@@ -1303,7 +1357,7 @@ fn build_pairing_identity_exchange(
 }
 
 async fn send_raw_frame(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     raw: &[u8],
     max_frame_size: usize,
 ) -> Result<(), P2PError> {
@@ -1416,7 +1470,7 @@ fn activate_tcp_transfer_keys(
 
 async fn flush_queued_tcp_app_payloads(
     channel: &mut CrossNetworkChannel,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     queued: &mut Vec<BufferedTcpAppPayload>,
     max_frame_size: usize,
 ) -> Result<(), P2PError> {
@@ -1726,7 +1780,28 @@ async fn run_tcp_control_connection(
     let local_crypto_suite_policy = policy.local_crypto_suite_policy;
     let trust_policy = policy.trust;
     #[cfg(unix)]
-    let local_file_address = stream.local_addr()?;
+    let (stream, route, local_file_address, fresh_keys) = match stream {
+        ControlStream::Network(tcp) => {
+            let local = tcp.local_addr()?;
+            let peer = tcp.peer_addr()?;
+            (
+                Box::new(tcp) as skybridge_desktop_usb::UsbStream,
+                crate::transfer::classic::Carrier::Network(peer),
+                Some((local, peer)),
+                None,
+            )
+        }
+        ControlStream::Usb { stream, link, keys } => (
+            stream,
+            crate::transfer::classic::Carrier::Usb(link),
+            None,
+            Some(keys),
+        ),
+    };
+    #[cfg(not(unix))]
+    let ControlStream::Network(stream) = stream;
+    #[cfg(not(unix))]
+    let fresh_keys = None;
     #[cfg(unix)]
     let mut file_listener = crate::transfer::classic::Listener::default();
     #[cfg(unix)]
@@ -1735,7 +1810,7 @@ async fn run_tcp_control_connection(
     let mut file_port = None;
     #[cfg(not(unix))]
     let file_port = None;
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     let superseded_notify = Arc::new(Notify::new());
     let mut outgoing_guard: Option<SoaOutgoingGuard> = None;
@@ -1767,7 +1842,10 @@ async fn run_tcp_control_connection(
     if role == ConnectionRole::Initiator {
         if let Some(peer_device_id) = peer_device_id_hint.as_deref() {
             channel.set_peer_device_id(Some(peer_device_id.to_string()));
-            let keys = TrustStore::load()?.peer_kem_keys(peer_device_id);
+            let keys = match fresh_keys {
+                Some(keys) => keys,
+                None => TrustStore::load()?.peer_kem_keys(peer_device_id),
+            };
             if !keys.is_empty() {
                 channel.set_peer_kem_public_keys(keys);
             }
@@ -1873,9 +1951,10 @@ async fn run_tcp_control_connection(
             {
                 lease.bind_classic(route)?;
             }
-            if file_listener
-                .refresh(store, local_file_address, peer_addr, &connection_id)
-                .await?
+            if let Some((local, peer)) = local_file_address
+                && file_listener
+                    .refresh(store, local, peer, &connection_id)
+                    .await?
             {
                 file_port = file_listener.port();
                 let update = build_pairing_identity_exchange(
@@ -2116,6 +2195,10 @@ async fn run_tcp_control_connection(
                                         &peer_identity.public_key_fingerprint,
                                     )
                                 });
+                            #[cfg(unix)]
+                            if peer_addr.is_none() {
+                                usb::require_authority(&peer_identity,peer_device_id_hint.as_deref(), expected_peer_fingerprint_hint.as_deref(),keys.suite_id,persistently_trusted)?;
+                            }
                             established = true;
                             authorized = persistently_trusted;
                             last_authenticated_rx = tokio::time::Instant::now();
@@ -2224,6 +2307,10 @@ async fn run_tcp_control_connection(
                                         &rekey_identity.public_key_fingerprint,
                                     )
                                 });
+                            #[cfg(unix)]
+                            if peer_addr.is_none() {
+                                usb::require_authority(&rekey_identity,peer_device_id_hint.as_deref(),expected_peer_fingerprint_hint.as_deref(),keys.suite_id,rekey_is_persistently_trusted)?;
+                            }
                             if !authorized || !rekey_is_persistently_trusted {
                                 return Err(P2PError::TrustPolicyViolation(
                                     "TCP rekey authority is not persistently trusted"
@@ -2330,7 +2417,12 @@ async fn run_tcp_control_connection(
                                         #[cfg(unix)]
                                         if transfer_keys.is_some() {
                                             pending_file_route=Some(crate::transfer::classic::Route::from_pairing(
-                                                &identity,&pairing,&payload,peer_addr)?);
+                                                &identity,&pairing,&payload,route.clone())?);
+                                        }
+                                        #[cfg(unix)]
+                                        if peer_addr.is_none() {
+                                            let suite=established_session_keys.as_ref().ok_or_else(||P2PError::Protocol("USB identity preceded Finished".into()))?.suite_id;
+                                            usb::require_authority(pairing.peer(),peer_device_id_hint.as_deref(),expected_peer_fingerprint_hint.as_deref(),suite,authorized)?;
                                         }
                                         let device_id = pairing.peer().device_id.clone();
                                         enforce_inbound_trust_policy(
@@ -2585,7 +2677,7 @@ mod tests {
     #[test]
     fn remote_desktop_event_debug_reports_length_without_frame_content() {
         let event = TcpControlEvent::RemoteDesktopFrame {
-            peer_addr: "127.0.0.1:51820".parse().expect("peer address"),
+            peer_addr: Some("127.0.0.1:51820".parse().expect("peer address")),
             connection_id: "local-connection-sentinel".to_string(),
             peer_device_id: Some("remote-device-sentinel".to_string()),
             timestamp_ns: 7,

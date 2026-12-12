@@ -60,7 +60,10 @@ fn bind(
             protocol_version: "1".into(),
         },
         transcript: vec![marker; 32],
-        endpoint,
+        carrier: super::Carrier::Network(
+            endpoint.unwrap_or_else(|| "127.0.0.1:9527".parse().unwrap()),
+        ),
+        port: endpoint.map(|address| address.port()),
         approval: true,
         resume: true,
     };

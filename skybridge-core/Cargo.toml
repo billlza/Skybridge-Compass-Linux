@@ -131,6 +131,7 @@ openh264 = "0.9.10"
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
+skybridge-desktop-usb = { path = "desktop-usb" }
 # O_NOFOLLOW for security-sensitive persistence lock files.
 libc = "0.2.191"
 

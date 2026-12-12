@@ -1005,6 +1005,7 @@ mod transfer_activity;
 mod transfer_history;
 mod tray;
 mod ui_capture;
+mod usb_connections;
 mod usb_inventory;
 
 /// Authentication events for UI updates
@@ -7773,7 +7774,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         }
         TcpControlEvent::OutgoingConnected {
-            connection_id, ..
+            connection_id,peer_addr, ..
         } => {
             match registered_tcp_connection_lifecycle(
                 &tcp_connection_lifecycles_events,
@@ -7783,7 +7784,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 let _ = lifecycle.submit(
                     &dashboard_tx_tcp,
                     ConnectionUpdate {
-                        message: "TCP connected (handshaking...)".to_string(),
+                        message: if peer_addr.is_some() {"TCP connected (handshaking...)"} else {"USB connected (handshaking...)"} .to_string(),
                         phase: ConnectionPhase::Handshaking,
                         connection_id: Some(connection_id),
                         peer_id: None,
@@ -7804,6 +7805,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         TcpControlEvent::HandshakeEstablished {
             connection_id,
             peer_device_id,
+            peer_addr,
             peer_identity,
             suite,
             session_keys,
@@ -7814,6 +7816,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         | TcpControlEvent::PersistentTrustApproved {
             connection_id,
             peer_device_id,
+            peer_addr,
             peer_identity,
             suite,
             session_keys,
@@ -7839,17 +7842,18 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 .read()
                 .ok()
                 .and_then(|map| map.get(&connection_id).cloned());
+            let transport=if peer_addr.is_some() {"TCP"} else {"USB"};
             let state_label = if persistently_trusted {
                 "Connected"
             } else {
                 "Authenticated; local trust approval required"
             };
             let message = if let Some(name) = peer_name.as_ref() {
-                format!("{state_label} (TCP) to {} [{:?}]", name, suite)
+                format!("{state_label} ({transport}) to {} [{:?}]", name, suite)
             } else if let Some(peer_id) = peer_device_id.as_ref() {
-                format!("{state_label} (TCP) to {} [{:?}]", peer_id, suite)
+                format!("{state_label} ({transport}) to {} [{:?}]", peer_id, suite)
             } else {
-                format!("{state_label} (TCP) [{}]", suite.wire_id())
+                format!("{state_label} ({transport}) [{}]", suite.wire_id())
             };
             let _ = lifecycle.submit(
                 &dashboard_tx_tcp,
@@ -8532,6 +8536,24 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         _ => {}
     });
     let tcp_control = Arc::new(tcp_control);
+    let usb_controller = usb_connections::Controller::install(
+        &usb_page,
+        &window,
+        &settings_page,
+        usb_connections::Backend {
+            runtime: runtime.clone(),
+            service: tcp_control.clone(),
+            keys: transfer_keys.clone(),
+            registration: ControlRegistration {
+                dashboard_tx: dashboard_tx.clone(),
+                connection_names: connection_names.clone(),
+                active_tcp_connections: active_tcp_connections.clone(),
+                tcp_connection_lifecycles: tcp_connection_lifecycles.clone(),
+            },
+        },
+    );
+    let close_usb = usb_controller.clone();
+    app.connect_shutdown(move |_| close_usb.stop());
     let tcp_control_listen = Arc::clone(&tcp_control);
     let bind = std::net::SocketAddr::from(([0, 0, 0, 0], quic_port));
     let (listener_ready_tx, listener_ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -10573,6 +10595,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 return;
             }
             settings_page.set_sync_busy(true);
+            usb_controller.stop();
             settings_page.set_sync_status("Signing out…");
             let auth = auth.clone();
             let ui_tx = ui_tx.clone();
@@ -11334,6 +11357,184 @@ fn remove_connection_name(
     connection_names.write().ok()?.remove(connection_id)
 }
 
+#[derive(Clone)]
+struct ControlRegistration {
+    dashboard_tx: DashboardUiSender,
+    connection_names: Arc<RwLock<HashMap<String, String>>>,
+    active_tcp_connections: Arc<std::sync::Mutex<HashMap<String, TcpControlTaskHandle>>>,
+    tcp_connection_lifecycles: TcpConnectionLifecycles,
+}
+impl ControlRegistration {
+    fn activate(
+        self,
+        prepared: skybridge_core::p2p::PreparedTcpControlHandle,
+        peer_id: String,
+        peer_name: String,
+    ) -> Result<skybridge_core::p2p::TcpControlHandle, String> {
+        let Self {
+            connection_names,
+            active_tcp_connections,
+            tcp_connection_lifecycles,
+            dashboard_tx,
+        } = self;
+        let connection_id = prepared.connection_id().to_string();
+        let lifecycle = Arc::new(TcpConnectionLifecycle::new(connection_id.clone()));
+        let task_handle = prepared.task_handle();
+        let transport = if prepared.peer_addr().is_some() {
+            "TCP"
+        } else {
+            "USB"
+        };
+
+        let name_registered = connection_names.write().is_ok_and(|mut names| {
+            names.insert(connection_id.clone(), peer_name.clone());
+            true
+        });
+        if !name_registered {
+            tracing::error!(
+                connection_id = %connection_id,
+                "TCP connection name registry is poisoned"
+            );
+            return Err("connection name unavailable".into());
+        }
+
+        let lifecycle_registered = tcp_connection_lifecycles
+            .lock()
+            .is_ok_and(|mut lifecycles| {
+                if lifecycles.contains_key(&connection_id) {
+                    false
+                } else {
+                    lifecycles.insert(connection_id.clone(), Arc::clone(&lifecycle));
+                    true
+                }
+            });
+        if !lifecycle_registered {
+            remove_connection_name(&connection_names, &connection_id);
+            tracing::error!(
+                connection_id = %connection_id,
+                "TCP lifecycle owner could not be registered"
+            );
+            return Err("lifecycle registration failed".into());
+        }
+
+        let task_registered = active_tcp_connections.lock().is_ok_and(|mut tasks| {
+            tasks.retain(|_, existing| !existing.is_finished());
+            if tasks.contains_key(&connection_id) {
+                false
+            } else {
+                tasks.insert(connection_id.clone(), task_handle);
+                true
+            }
+        });
+        if !task_registered {
+            let (lifecycle_owner, registry_poisoned) = take_tcp_connection_lifecycle_for_teardown(
+                &tcp_connection_lifecycles,
+                &connection_id,
+            );
+            if registry_poisoned {
+                tracing::error!(
+                    connection_id = %connection_id,
+                    "TCP lifecycle registry was poisoned while rolling back task registration"
+                );
+            }
+            drop(lifecycle_owner);
+            remove_connection_name(&connection_names, &connection_id);
+            tracing::error!(
+                connection_id = %connection_id,
+                "active TCP task owner could not be registered"
+            );
+            return Err("task registration failed".into());
+        }
+
+        let initial_update = ConnectionUpdate {
+            message: format!("{transport} connected (handshaking...)"),
+            phase: ConnectionPhase::Handshaking,
+            connection_id: Some(connection_id.clone()),
+            peer_id: Some(peer_id.clone()),
+            peer_name: Some(peer_name.clone()),
+            streaming: None,
+        };
+        if let Err(error) = lifecycle.submit(&dashboard_tx, initial_update) {
+            let (task_owner, task_registry_poisoned) =
+                take_active_tcp_connection_for_teardown(&active_tcp_connections, &connection_id);
+            if task_registry_poisoned {
+                tracing::error!(
+                    connection_id = %connection_id,
+                    "active TCP registry was poisoned while rolling back the initial UI state"
+                );
+            }
+            drop(task_owner);
+            let (lifecycle_owner, lifecycle_registry_poisoned) =
+                take_tcp_connection_lifecycle_for_teardown(
+                    &tcp_connection_lifecycles,
+                    &connection_id,
+                );
+            if lifecycle_registry_poisoned {
+                tracing::error!(
+                    connection_id = %connection_id,
+                    "TCP lifecycle registry was poisoned while rolling back the initial UI state"
+                );
+            }
+            drop(lifecycle_owner);
+            remove_connection_name(&connection_names, &connection_id);
+            tracing::error!(
+                connection_id = %connection_id,
+                error = ?error,
+                "TCP connection was not activated because its initial UI state was rejected"
+            );
+            return Err("dashboard rejected connection".into());
+        }
+
+        match prepared.activate() {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                let (task_owner, task_registry_poisoned) = take_active_tcp_connection_for_teardown(
+                    &active_tcp_connections,
+                    &connection_id,
+                );
+                if task_registry_poisoned {
+                    tracing::error!(
+                        connection_id = %connection_id,
+                        "active TCP registry was poisoned while rolling back activation"
+                    );
+                }
+                drop(task_owner);
+                if let Err(send_error) = lifecycle.submit(
+                    &dashboard_tx,
+                    ConnectionUpdate {
+                        message: format!("{transport} connection activation failed: {error}"),
+                        phase: ConnectionPhase::Failed,
+                        connection_id: Some(connection_id.clone()),
+                        peer_id: Some(peer_id),
+                        peer_name: Some(peer_name),
+                        streaming: None,
+                    },
+                ) {
+                    tracing::error!(
+                        connection_id = %connection_id,
+                        error = ?send_error,
+                        "TCP activation failure could not be submitted to the dashboard"
+                    );
+                }
+                let (lifecycle_owner, lifecycle_registry_poisoned) =
+                    take_tcp_connection_lifecycle_for_teardown(
+                        &tcp_connection_lifecycles,
+                        &connection_id,
+                    );
+                if lifecycle_registry_poisoned {
+                    tracing::error!(
+                        connection_id = %connection_id,
+                        "TCP lifecycle registry was poisoned while rolling back activation"
+                    );
+                }
+                drop(lifecycle_owner);
+                remove_connection_name(&connection_names, &connection_id);
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
 struct ConnectDiscoveredDeviceRequest {
     device: DiscoveredDevice,
     manager: Arc<P2PConnectionManager>,
@@ -11454,155 +11655,14 @@ async fn connect_discovered_device(request: ConnectDiscoveredDeviceRequest) {
     };
     match prepared {
         Ok(prepared) => {
-            let connection_id = prepared.connection_id().to_string();
-            let lifecycle = Arc::new(TcpConnectionLifecycle::new(connection_id.clone()));
-            let task_handle = prepared.task_handle();
-
-            let name_registered = connection_names.write().is_ok_and(|mut names| {
-                names.insert(connection_id.clone(), peer_name.clone());
-                true
-            });
-            if !name_registered {
-                tracing::error!(
-                    connection_id = %connection_id,
-                    "TCP connection name registry is poisoned"
-                );
-                return;
-            }
-
-            let lifecycle_registered =
-                tcp_connection_lifecycles
-                    .lock()
-                    .is_ok_and(|mut lifecycles| {
-                        if lifecycles.contains_key(&connection_id) {
-                            false
-                        } else {
-                            lifecycles.insert(connection_id.clone(), Arc::clone(&lifecycle));
-                            true
-                        }
-                    });
-            if !lifecycle_registered {
-                remove_connection_name(&connection_names, &connection_id);
-                tracing::error!(
-                    connection_id = %connection_id,
-                    "TCP lifecycle owner could not be registered"
-                );
-                return;
-            }
-
-            let task_registered = active_tcp_connections.lock().is_ok_and(|mut tasks| {
-                tasks.retain(|_, existing| !existing.is_finished());
-                if tasks.contains_key(&connection_id) {
-                    false
-                } else {
-                    tasks.insert(connection_id.clone(), task_handle);
-                    true
-                }
-            });
-            if !task_registered {
-                let (lifecycle_owner, registry_poisoned) =
-                    take_tcp_connection_lifecycle_for_teardown(
-                        &tcp_connection_lifecycles,
-                        &connection_id,
-                    );
-                if registry_poisoned {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        "TCP lifecycle registry was poisoned while rolling back task registration"
-                    );
-                }
-                drop(lifecycle_owner);
-                remove_connection_name(&connection_names, &connection_id);
-                tracing::error!(
-                    connection_id = %connection_id,
-                    "active TCP task owner could not be registered"
-                );
-                return;
-            }
-
-            let initial_update = ConnectionUpdate {
-                message: "TCP connected (handshaking...)".to_string(),
-                phase: ConnectionPhase::Handshaking,
-                connection_id: Some(connection_id.clone()),
-                peer_id: Some(peer_id.clone()),
-                peer_name: Some(peer_name.clone()),
-                streaming: None,
+            let owner = ControlRegistration {
+                dashboard_tx,
+                connection_names,
+                active_tcp_connections,
+                tcp_connection_lifecycles,
             };
-            if let Err(error) = lifecycle.submit(&dashboard_tx, initial_update) {
-                let (task_owner, task_registry_poisoned) = take_active_tcp_connection_for_teardown(
-                    &active_tcp_connections,
-                    &connection_id,
-                );
-                if task_registry_poisoned {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        "active TCP registry was poisoned while rolling back the initial UI state"
-                    );
-                }
-                drop(task_owner);
-                let (lifecycle_owner, lifecycle_registry_poisoned) =
-                    take_tcp_connection_lifecycle_for_teardown(
-                        &tcp_connection_lifecycles,
-                        &connection_id,
-                    );
-                if lifecycle_registry_poisoned {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        "TCP lifecycle registry was poisoned while rolling back the initial UI state"
-                    );
-                }
-                drop(lifecycle_owner);
-                remove_connection_name(&connection_names, &connection_id);
-                tracing::error!(
-                    connection_id = %connection_id,
-                    error = ?error,
-                    "TCP connection was not activated because its initial UI state was rejected"
-                );
-                return;
-            }
-
-            if let Err(error) = prepared.activate() {
-                let (task_owner, task_registry_poisoned) = take_active_tcp_connection_for_teardown(
-                    &active_tcp_connections,
-                    &connection_id,
-                );
-                if task_registry_poisoned {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        "active TCP registry was poisoned while rolling back activation"
-                    );
-                }
-                drop(task_owner);
-                if let Err(send_error) = lifecycle.submit(
-                    &dashboard_tx,
-                    ConnectionUpdate {
-                        message: format!("TCP connection activation failed: {error}"),
-                        phase: ConnectionPhase::Failed,
-                        connection_id: Some(connection_id.clone()),
-                        peer_id: Some(peer_id),
-                        peer_name: Some(peer_name),
-                        streaming: None,
-                    },
-                ) {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        error = ?send_error,
-                        "TCP activation failure could not be submitted to the dashboard"
-                    );
-                }
-                let (lifecycle_owner, lifecycle_registry_poisoned) =
-                    take_tcp_connection_lifecycle_for_teardown(
-                        &tcp_connection_lifecycles,
-                        &connection_id,
-                    );
-                if lifecycle_registry_poisoned {
-                    tracing::error!(
-                        connection_id = %connection_id,
-                        "TCP lifecycle registry was poisoned while rolling back activation"
-                    );
-                }
-                drop(lifecycle_owner);
-                remove_connection_name(&connection_names, &connection_id);
+            if let Err(error) = owner.activate(prepared, peer_id, peer_name) {
+                tracing::error!(%error,"Control connection was not activated");
             }
         }
         Err(tcp_error) => {

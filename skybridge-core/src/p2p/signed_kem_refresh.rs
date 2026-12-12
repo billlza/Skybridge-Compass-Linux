@@ -96,10 +96,26 @@ impl KemRefreshRequestPayload {
         target_device_id: &str,
         target_protocol_identity_fingerprint: &str,
     ) -> Result<Self, SignedKemRefreshError> {
+        Self::pinned_request(
+            identity,
+            target_device_id,
+            target_protocol_identity_fingerprint,
+            true,
+            None,
+        )
+    }
+
+    pub(crate) fn pinned_request(
+        identity: &LocalIdentity,
+        target_device_id: &str,
+        target_protocol_identity_fingerprint: &str,
+        q_only: bool,
+        endpoint: Option<String>,
+    ) -> Result<Self, SignedKemRefreshError> {
         let algorithm = identity.primary_signing_algorithm();
         if algorithm != SignatureAlgorithm::MlDsa65 {
             return Err(SignedKemRefreshError::InvalidRequest(
-                "Q bootstrap requires local ML-DSA-65 authority",
+                "signed bootstrap requires local ML-DSA-65 authority",
             ));
         }
         let public_key =
@@ -114,21 +130,23 @@ impl KemRefreshRequestPayload {
         let mut nonce = vec![0u8; SKR1_NONCE_BYTES];
         rand::rng().fill(nonce.as_mut_slice());
         let mut request = Self {
-            version: SKR2_Q_VERSION,
+            version: if q_only { SKR2_Q_VERSION } else { SKR1_VERSION },
             requester_device_id: identity.device_id().to_string(),
             target_device_id: target_device_id.to_string(),
             requester_protocol_identity_fingerprint: Some(requester_fingerprint),
             target_protocol_identity_fingerprint: Some(
                 target_protocol_identity_fingerprint.to_string(),
             ),
-            requested_suite_wire_ids: vec![
-                CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65.wire_id(),
-            ],
+            requested_suite_wire_ids: vec![if q_only {
+                CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65.wire_id()
+            } else {
+                CryptoSuiteId::MlKem768Aes256GcmMlDsa65.wire_id()
+            }],
             policy_require_pqc: true,
             policy_allow_classic_fallback: false,
             policy_hash_hex: None,
             route_scope: "lan".to_string(),
-            bonjour_endpoint_digest: None,
+            bonjour_endpoint_digest: endpoint,
             nonce,
             sent_at: SwiftDateSeconds::from_unix_millis(sent_at_millis),
         };

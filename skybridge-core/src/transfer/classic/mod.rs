@@ -29,6 +29,37 @@ pub struct ClassicTarget {
     pub generation: uuid::Uuid,
     /// Verified file-resume advertisement.
     pub resume: bool,
+    /// True only for a cable-bound MAIN session.
+    pub usb: bool,
+}
+
+/// The carrier comes from the established control session. A remote port
+/// cannot redirect a cable transfer to an IP address, even during a retry.
+#[derive(Clone)]
+pub(crate) enum Carrier {
+    Network(SocketAddr),
+    Usb(Arc<skybridge_desktop_usb::UsbLink>),
+}
+
+impl Carrier {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Network(a), Self::Network(b)) => a == b,
+            (Self::Usb(a), Self::Usb(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    async fn open(&self, port: u16) -> io::Result<skybridge_desktop_usb::UsbStream> {
+        match self {
+            Self::Network(address) => {
+                let mut address = *address;
+                address.set_port(port);
+                Ok(Box::new(tokio::net::TcpStream::connect(address).await?))
+            }
+            Self::Usb(link) => link.file(port).await,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -36,7 +67,8 @@ pub(crate) struct Route {
     local_id: String,
     local_signer: String,
     pub(super) peer: PeerIdentity,
-    pub(super) endpoint: Option<SocketAddr>,
+    pub(super) carrier: Carrier,
+    pub(super) port: Option<u16>,
     pub(super) transcript: Vec<u8>,
     approval: bool,
     resume: bool,
@@ -47,7 +79,7 @@ impl Route {
         identity: &LocalIdentity,
         pairing: &ValidatedPairingIdentity,
         payload: &PairingIdentityExchangePayload,
-        mut address: SocketAddr,
+        carrier: Carrier,
     ) -> io::Result<Self> {
         let features = payload.capabilities.as_deref().unwrap_or_default();
         if features.len() > 64
@@ -62,27 +94,23 @@ impl Route {
             ));
         }
         let has = |name: &str| features.iter().any(|f| f.trim().eq_ignore_ascii_case(name));
-        let endpoint = payload
-            .file_transfer_port
-            .filter(|_| has("file_transfer"))
-            .map(|port| {
-                address.set_port(port);
-                address
-            });
+        let port = payload.file_transfer_port.filter(|_| has("file_transfer"));
         Ok(Self {
             local_id: identity.device_id.clone(),
             local_signer: identity
                 .primary_signing_fingerprint()
                 .ok_or_else(|| io::Error::other("missing local signing identity"))?,
             peer: pairing.peer().clone(),
-            endpoint,
+            carrier,
+            port,
             transcript: pairing.transcript_hash().to_vec(),
             approval: has("classic_approval_v1"),
             resume: has("classic_resume"),
         })
     }
     pub(super) fn same_offer(&self, other: &Self) -> bool {
-        self.endpoint == other.endpoint
+        self.port == other.port
+            && self.carrier.same(&other.carrier)
             && self.transcript == other.transcript
             && self.peer.device_id == other.peer.device_id
             && self.peer.public_key_fingerprint == other.peer.public_key_fingerprint
@@ -95,6 +123,7 @@ impl Route {
             signer: self.peer.public_key_fingerprint.clone(),
             generation,
             resume: self.resume,
+            usb: matches!(self.carrier, Carrier::Usb(_)),
         }
     }
 }

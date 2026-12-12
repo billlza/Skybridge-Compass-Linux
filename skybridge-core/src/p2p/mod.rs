@@ -66,6 +66,8 @@ pub use security_policy::{
     ConnectionSecurityPolicy, ConnectionSecurityPolicyPublisher, LocalCryptoSuitePolicy,
     PqcSuitePreference,
 };
+#[cfg(unix)]
+pub use tcp_control::UsbSelection;
 pub use tcp_control::{
     DEFAULT_MAX_CONTROL_FRAME_SIZE, PreparedTcpControlHandle, TcpControlEvent, TcpControlHandle,
     TcpControlListenerHandle, TcpControlService, TcpControlTaskHandle,

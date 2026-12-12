@@ -11,6 +11,7 @@ use gtk4::{self as gtk};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsbFunctionClasses {
     pub adb: bool,
+    pub imaging: bool,
     pub mass_storage: bool,
 }
 
@@ -24,6 +25,41 @@ pub struct UsbDeviceSummary {
     pub port: String,
     pub speed_mbps: Option<f64>,
     pub functions: Option<UsbFunctionClasses>,
+}
+
+impl UsbDeviceSummary {
+    /// Offer the cable action only for phones/tablets or a live AOA data interface.
+    pub fn supports_connection(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        if self.vendor_id == 0x05ac {
+            return self.product_id >> 8 == 0x12
+                || name.contains("iphone")
+                || name.contains("ipad");
+        }
+        if self.vendor_id == 0x18d1 && matches!(self.product_id, 0x2d00 | 0x2d01) {
+            return true;
+        }
+        self.functions.is_some_and(|f| {
+            f.adb
+                || f.imaging
+                    && (matches!(
+                        self.vendor_id,
+                        0x18d1
+                            | 0x04e8
+                            | 0x0bb4
+                            | 0x22b8
+                            | 0x19d2
+                            | 0x12d1
+                            | 0x0fce
+                            | 0x0489
+                            | 0x1004
+                            | 0x2717
+                            | 0x2a45
+                    ) || ["android", "galaxy", "pixel"]
+                        .iter()
+                        .any(|term| name.contains(term)))
+        })
+    }
 }
 
 pub struct UsbContentModel<'a> {
@@ -85,7 +121,11 @@ pub fn default_usb_fixture_rows() -> [UsbRowModel<'static>; 3] {
     ]
 }
 
+type ConnectAction = std::rc::Rc<dyn Fn(UsbDeviceSummary)>;
 pub struct UsbPage {
+    on_connect: std::cell::RefCell<Option<ConnectAction>>,
+    pub connection_bar: gtk::Box,
+    pub status: gtk::Label,
     pub widget: gtk::Box,
     pub header: gtk::Box,
     pub refresh: gtk::Button,
@@ -207,12 +247,28 @@ impl UsbPage {
             "drive-removable-media-symbolic",
         );
         surface.append(&cards);
+        let connection_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .visible(false)
+            .build();
+        let status = gtk::Label::builder()
+            .wrap(true)
+            .hexpand(true)
+            .xalign(0.0)
+            .selectable(true)
+            .build();
+        connection_bar.append(&status);
+        surface.append(&connection_bar);
         surface.append(&content_parts.widget);
         scrolled.set_child(Some(&surface));
         root.append(&scrolled);
 
         Self {
             widget: root,
+            on_connect: Default::default(),
+            connection_bar,
+            status,
             header: header.header,
             refresh,
             last_scan,
@@ -226,7 +282,11 @@ impl UsbPage {
         }
     }
 
-    fn create_device_row(device: &UsbDeviceSummary) -> gtk::Box {
+    pub fn on_connect(&self, action: impl Fn(UsbDeviceSummary) + 'static) {
+        *self.on_connect.borrow_mut() = Some(std::rc::Rc::new(action));
+    }
+
+    fn create_device_row(&self, device: &UsbDeviceSummary) -> gtk::Box {
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
@@ -273,6 +333,19 @@ impl UsbPage {
 
         let spacer = gtk::Box::builder().hexpand(true).build();
         header.append(&spacer);
+        if device.supports_connection()
+            && let Some(action) = self.on_connect.borrow().clone()
+        {
+            let connect = gtk::Button::with_label(utils::localized_text(
+                "验证并连接",
+                "Verify and connect",
+                "確認して接続",
+            ));
+            connect.set_widget_name("usb-verify-selected");
+            let selected = device.clone();
+            connect.connect_clicked(move |_| action(selected.clone()));
+            header.append(&connect);
+        }
 
         card.append(&header);
 
@@ -365,7 +438,7 @@ impl UsbPage {
         }
 
         for device in devices {
-            self.device_list.append(&Self::create_device_row(device));
+            self.device_list.append(&self.create_device_row(device));
         }
 
         if devices.is_empty() {
