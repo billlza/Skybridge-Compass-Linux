@@ -39,6 +39,16 @@ fn ids(name: &str) -> Option<(u32, u32)> {
 }
 
 impl Device {
+    #[cfg(test)]
+    pub(super) fn removed() -> Self {
+        Self {
+            card: u32::MAX,
+            device: u32::MAX,
+            index_node: 0,
+            name: String::new(),
+            label: "Removed ALSA endpoint".into(),
+        }
+    }
     fn current(card: u32, device: u32) -> Result<Self, Stop> {
         let info = fs::metadata(format!("/sys/class/sound/pcmC{card}D{device}p"))
             .map_err(|_| Stop::OutputLost)?;

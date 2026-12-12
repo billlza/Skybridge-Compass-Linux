@@ -1,4 +1,6 @@
 //! Authenticated classic file transfer over a separate, session-bound byte stream.
+#[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+pub(crate) mod audio;
 mod store;
 mod wire;
 
@@ -203,13 +205,22 @@ impl TransferKeyStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerPurpose {
+    Files(uuid::Uuid),
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    Playback,
+}
+
 /// A per-control-session socket. There is no general listener on all interfaces and
 /// no unencrypted legacy protocol on this port. Dropping its owner aborts all workers.
 #[derive(Default)]
 pub(crate) struct Listener {
     workers: tokio::task::JoinSet<io::Result<()>>,
     drain: Option<tokio::sync::oneshot::Sender<()>>,
-    active: Option<(uuid::Uuid, u16)>,
+    active: Option<(ListenerPurpose, u16)>,
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub(crate) playback: bool,
 }
 
 impl Listener {
@@ -244,7 +255,17 @@ impl Listener {
     }
 
     pub(crate) fn port(&self) -> Option<u16> {
-        self.active.map(|(_, port)| port)
+        match self.active {
+            Some((ListenerPurpose::Files(_), port)) => Some(port),
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            Some((ListenerPurpose::Playback, _)) => None,
+            None => None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub(crate) fn playback_port(&self) -> Option<u16> {
+        self.active.filter(|_| self.playback).map(|(_, port)| port)
     }
 
     pub(crate) async fn refresh(
@@ -259,17 +280,22 @@ impl Listener {
             return Err(io::Error::other("file listener terminated unexpectedly"));
         }
         let config = store.receiver.read().clone();
-        if self.active.map(|(generation, _)| generation) == config.as_ref().map(|c| c.generation) {
+        let purpose = config
+            .as_ref()
+            .map(|c| ListenerPurpose::Files(c.generation));
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        let purpose = purpose.or_else(|| self.playback.then_some(ListenerPurpose::Playback));
+        if self.active.map(|(current, _)| current) == purpose {
             return Ok(false);
         }
         self.workers.shutdown().await;
         self.drain = None;
         self.active = None;
-        if let Some(config) = config {
+        if let Some(purpose) = purpose {
             let mut bind = local;
             bind.set_port(0);
             let socket = tokio::net::TcpListener::bind(bind).await?;
-            self.active = Some((config.generation, socket.local_addr()?.port()));
+            self.active = Some((purpose, socket.local_addr()?.port()));
             let store = Arc::clone(store);
             let connection = connection.to_string();
             let (stop, mut drain) = tokio::sync::oneshot::channel();
@@ -295,7 +321,7 @@ impl Listener {
                             let config=config.clone();
                             let connection=connection.clone();
                             clients.spawn(async move{
-                                match tokio::time::timeout(std::time::Duration::from_secs(3600),receive::serve(stream,&owner,&connection,&config)).await {
+                                match tokio::time::timeout(std::time::Duration::from_secs(3600),receive::serve_scoped(stream,&owner,&connection,config.as_ref())).await {
                                     Ok(Ok(()))=>{},
                                     Ok(Err(wire::Error::Paused(bytes)))=>tracing::info!(bytes,"retained approved classic file prefix"),
                                     Ok(Err(error))=>tracing::warn!(error=%error,"classic file reception failed"),

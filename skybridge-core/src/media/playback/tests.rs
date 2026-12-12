@@ -137,6 +137,23 @@ fn test_endpoint() -> Endpoint {
     }))
 }
 
+pub(crate) fn removed_hardware() -> Endpoint {
+    Endpoint(Target::Direct(super::direct::Device::removed()))
+}
+pub(crate) fn original(stream: Uuid, transfer: Uuid, data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    wire::encode(
+        stream,
+        &Body::File(transfer, data.len() as u64, Sha256::digest(data).into()),
+    )
+    .unwrap()
+}
+pub(crate) fn file_accept(payload: &[u8], stream: Uuid) -> bool {
+    matches!(wire::decode(payload),Ok((id,Body::Accept(0))) if id==stream)
+}
+pub(crate) fn removed_stop(payload: &[u8], stream: Uuid) -> bool {
+    matches!(wire::decode(payload),Ok((id,Body::Stop(Stop::OutputLost))) if id==stream)
+}
 pub(crate) fn announcement(id: Uuid) -> Vec<u8> {
     wire::encode(id, &Body::Offer(Mode::System, flow::stereo())).unwrap()
 }

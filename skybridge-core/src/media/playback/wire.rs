@@ -146,6 +146,11 @@ impl Format {
                 _ => return Err(Stop::Protocol),
             },
         };
+        format.validate()?;
+        Ok(format)
+    }
+    pub(super) fn validate(self) -> Result<()> {
+        let format = self;
         if format.rate == 0
             || format.channels == 0
             || format.valid_bits == 0
@@ -157,7 +162,7 @@ impl Format {
         {
             return Err(Stop::Protocol);
         }
-        Ok(format)
+        Ok(())
     }
     fn write(self, bytes: &mut Vec<u8>) {
         bytes.extend(self.rate.to_be_bytes());
@@ -178,6 +183,7 @@ impl Format {
 #[derive(PartialEq, Eq)]
 pub(super) enum Body {
     File(Uuid, u64, [u8; 32]),
+    UsbFileRoute(u16),
     Offer(Mode, Format),
     Accept(u32),
     Data(u64, Zeroizing<Vec<u8>>),
@@ -226,6 +232,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(Uuid, Body)> {
             Body::File(id(&rest[..16])?, n, array(&rest[24..])?)
         }
         (2, 16) => Body::Offer(Mode::Direct, Format::parse(rest)?),
+        (17, 4) if rest[2..] == [0, 0] => {
+            let port = u16::from_be_bytes(array(&rest[..2])?);
+            if port == 0 {
+                return Err(Stop::Protocol);
+            }
+            Body::UsbFileRoute(port)
+        }
         (20, 16) => Body::Offer(Mode::System, Format::parse(rest)?),
         (3, 4) => {
             let n = u32::from_be_bytes(array(rest)?);
@@ -273,6 +286,11 @@ pub(super) fn encode(stream: Uuid, body: &Body) -> Result<Vec<u8>> {
             bytes.extend(len.to_be_bytes());
             bytes.extend(digest);
             1
+        }
+        Body::UsbFileRoute(port) => {
+            bytes.extend(port.to_be_bytes());
+            bytes.extend([0; 2]);
+            17
         }
         Body::Offer(mode, format) => {
             format.write(&mut bytes);
@@ -327,6 +345,30 @@ pub(super) fn encode(stream: Uuid, body: &Body) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn usb_file_route_uses_exact_big_endian_port_and_reserved_bits() {
+        let bytes = hex::decode("534241550111000000112233445566778899aabbccddeeff00000004abcd0000")
+            .unwrap();
+        let (stream, body) = decode(&bytes).unwrap();
+        assert!(matches!(body, Body::UsbFileRoute(0xabcd)));
+        assert!(encode(stream, &Body::UsbFileRoute(0)).is_err());
+        assert_eq!(encode(stream, &body).unwrap(), bytes);
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n]).is_err());
+        }
+        for tail in [
+            &[0u8, 0, 0, 0][..],
+            &[1, 0, 1, 0],
+            &[1, 0, 0, 1],
+            &[1, 0],
+            &[1, 0, 0, 0, 0],
+        ] {
+            let mut invalid = bytes[..27].to_vec();
+            invalid.push(tail.len() as u8);
+            invalid.extend(tail);
+            assert!(decode(&invalid).is_err());
+        }
+    }
     #[test]
     fn matches_all_apple_vectors_with_exact_length_and_distinct_modes() {
         let document: serde_json::Value =

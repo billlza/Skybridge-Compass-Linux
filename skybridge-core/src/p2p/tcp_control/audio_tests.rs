@@ -20,6 +20,7 @@ const LIMIT: usize = DEFAULT_MAX_CONTROL_FRAME_SIZE;
 
 struct Pair {
     channel: CrossNetworkChannel,
+    source: Option<(String, SessionKeys, u16)>,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     prompts: mpsc::Receiver<Prompt>,
@@ -42,9 +43,20 @@ impl Pair {
             .unwrap()
             .account_target()
         };
+        let file = output
+            .as_ref()
+            .is_some_and(|e| e.mode() == crate::media::playback::Mode::Direct);
         let (host, prompts, server) = roster(authority(&local), authority(&remote), output).await;
         let mut service = TcpControlService::new(local.clone(), HandshakePolicy::default_policy());
         service.set_playback_host(host.clone());
+        if file {
+            let store = Arc::new(TransferKeyStore::new());
+            store.configure_audio_files(Some((
+                Arc::new(crate::transfer::FileTransferEngine::new()),
+                Default::default(),
+            )));
+            service.set_transfer_key_store(store);
+        }
         let (tx, events) = mpsc::unbounded_channel();
         service.on_event(move |event| {
             let _closed = tx.send(event);
@@ -81,6 +93,7 @@ impl Pair {
         channel.set_outbound_extensions_raw(extension.encode_tlv());
         let mut pair = Self {
             channel,
+            source: None,
             reader,
             writer,
             host,
@@ -144,11 +157,32 @@ impl Pair {
             let identity = serde_json::from_slice::<AppMessage>(&message).unwrap();
             if let AppMessage::PairingIdentityExchange(payload) = identity {
                 pair.channel.validate_pairing_identity(&payload).unwrap();
-                if let Some(caps) = payload.capabilities
-                    && caps.iter().any(|v| v == "audio_system_pcm_receive_v1")
-                {
-                    assert!(!caps.iter().any(|v| v == "audio_capture_receive_v1"));
-                    return pair;
+                if let Some(caps) = payload.capabilities {
+                    if file && caps.iter().any(|v| v == "audio_capture_receive_v1") {
+                        assert!(caps.iter().any(|v| v == "audio_file_receive_v1"));
+                        assert!(caps.iter().any(|v| v == "classic_approval_v1"));
+                        assert!(!caps.iter().any(|v| matches!(
+                            v.as_str(),
+                            "audio_file_usb_return_receive_v1"
+                                | "file_transfer"
+                                | "classic_resume"
+                                | "audio_system_pcm_receive_v1"
+                        )));
+                        pair.source = Some((
+                            remote.device_id().to_owned(),
+                            keys,
+                            payload.file_transfer_port.expect("missing playback port"),
+                        ));
+                        return pair;
+                    }
+                    if caps.iter().any(|v| v == "audio_system_pcm_receive_v1") {
+                        assert!(!file);
+                        assert!(!caps.iter().any(|v| matches!(
+                            v.as_str(),
+                            "audio_capture_receive_v1" | "audio_file_receive_v1"
+                        )));
+                        return pair;
+                    }
                 }
             }
         }
@@ -247,4 +281,44 @@ async fn encrypted_mobile_capture_must_pass_roster_and_one_stream_consent() {
     })
     .await
     .expect("Encrypted MAIN offer or rejection lost its owner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_playback() {
+    use crate::media::playback::tests::{file_accept, original, removed_hardware, removed_stop};
+    use crate::transfer::classic::audio::offer_test_wave;
+    tokio::time::timeout(Duration::from_secs(24), async {
+        let mut pair = Pair::open(Some(removed_hardware())).await;
+        let stream = Uuid::new_v4();
+        let transfer = Uuid::new_v4();
+        let mut bytes = hex::decode(concat!(
+            "524946460000000057415645666d742028000000feff020080bb00000065040006001800",
+            "16001800030000000100000000001000800000aa00389b716461746100000000"
+        ))
+        .unwrap();
+        let size = 48_000u32 * 6;
+        bytes[4..8].copy_from_slice(&(60 + size).to_le_bytes());
+        bytes[64..68].copy_from_slice(&size.to_le_bytes());
+        bytes.extend((0..size).map(|n| (n % 251) as u8));
+        pair.audio(original(stream, transfer, &bytes)).await;
+        let prompt = pair.prompts.recv().await.unwrap();
+        assert!(prompt.current());
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            prompt.original_file(),
+            Some((bytes.len() as u64, Sha256::digest(&bytes).into()))
+        );
+        let (sender, keys, port) = pair.source.as_ref().unwrap();
+        offer_test_wave(*port, sender, keys, transfer, &bytes, false).await;
+        assert!(prompt.decide(true));
+        assert!(file_accept(&pair.audio_reply().await, stream));
+        let (sender, keys, port) = pair.source.as_ref().unwrap();
+        offer_test_wave(*port, sender, keys, transfer, &bytes, true).await;
+        assert!(removed_stop(&pair.audio_reply().await, stream));
+        pair.ping().await;
+        assert!(pair.prompts.try_recv().is_err());
+        pair.finish().await;
+    })
+    .await
+    .expect("MAIN original audio deadline");
 }

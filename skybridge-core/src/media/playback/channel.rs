@@ -2,7 +2,7 @@
 //! replies and seals them with the current MAIN keys.
 use super::{
     Mode, PlaybackHost,
-    host::Owner,
+    host::{Owner, Source},
     membership::{Pair, Registry},
     wire::{self, Body, Stop},
     worker,
@@ -33,12 +33,27 @@ struct Active {
     ended: bool,
     verified: bool,
     peer_stopped: bool,
+    file_accepted: bool,
+    usb_routed: bool,
 }
 impl Active {
     fn input(&mut self, body: Body) -> Result<(), Stop> {
         if let Body::Stop(reason) = body {
             self.peer_stopped = true;
             return Err(reason);
+        }
+        if let Source::Original(file) = &self.owner.source {
+            self.owner.effect()?;
+            if !self.file_accepted
+                || self.ready
+                || self.usb_routed
+                || !file.usb()
+                || !matches!(body, Body::UsbFileRoute(_))
+            {
+                return Err(Stop::Protocol);
+            }
+            self.usb_routed = true;
+            return self.input.try_send(body).map_err(|_| Stop::Replaced);
         }
         if !self.ready || self.ended {
             return Err(Stop::Protocol);
@@ -52,7 +67,10 @@ impl Active {
                 if self.received - self.granted + samples.len() as u64 > self.window {
                     return Err(Stop::Overflow);
                 }
-                self.owner.format.require_samples(samples)?;
+                let Source::Capture(format) = self.owner.source else {
+                    return Err(Stop::Protocol);
+                };
+                format.require_samples(samples)?;
                 self.received += samples.len() as u64;
             }
             Body::End(n, _) => {
@@ -73,7 +91,36 @@ impl Active {
             return Ok(());
         }
         self.owner.effect()?;
-        let stride = self.owner.format.frame_bytes() as u64;
+        let format = match &self.owner.source {
+            Source::Original(file) => {
+                match body {
+                    Body::Accept(0) if !self.file_accepted => self.file_accepted = true,
+                    Body::Ready(Mode::Direct, format)
+                        if self.file_accepted
+                            && !self.ready
+                            && self.usb_routed == file.usb()
+                            && self
+                                .owner
+                                .verified_file
+                                .get()
+                                .is_some_and(|(expected, _)| expected == format) =>
+                    {
+                        self.ready = true
+                    }
+                    Body::Complete(frames, 0)
+                        if self.ready
+                            && self
+                                .owner
+                                .verified_file
+                                .get()
+                                .is_some_and(|(_, n)| n == frames) => {}
+                    _ => return Err(Stop::Protocol),
+                }
+                return Ok(());
+            }
+            Source::Capture(format) => *format,
+        };
+        let stride = format.frame_bytes() as u64;
         match body {
             Body::Accept(bytes)
                 if self.window == 0
@@ -83,11 +130,11 @@ impl Active {
             {
                 self.window = u64::from(*bytes)
             }
-            Body::Ready(mode, format)
+            Body::Ready(mode, ready)
                 if self.window > 0
                     && !self.ready
                     && *mode == self.owner.output.mode()
-                    && *format == self.owner.format =>
+                    && *ready == format =>
             {
                 self.ready = true
             }
@@ -133,12 +180,20 @@ enum Pending {
     Reject(Uuid, Stop),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilePath {
+    Lan(u16),
+    Usb,
+}
+
 pub(crate) struct Channel {
     host: Option<PlaybackHost>,
     login: Option<Arc<dyn Registry>>,
     updates: Option<watch::Receiver<()>>,
     pair: Option<(Pair, Vec<u8>)>,
     announced: Option<Mode>,
+    files: Option<crate::transfer::classic::audio::Endpoint>,
+    advertised_file: Option<FilePath>,
     active: Option<Active>,
     used: HashSet<Uuid>,
     tx: mpsc::Sender<Delivery>,
@@ -165,6 +220,8 @@ impl Channel {
             updates,
             pair: None,
             announced: None,
+            files: None,
+            advertised_file: None,
             active: None,
             used: HashSet::new(),
             tx,
@@ -232,21 +289,56 @@ impl Channel {
             active.owner.cancel(Stop::Replaced);
         }
         self.pair = None;
+        self.files = None;
         self.pending = None;
     }
     pub(crate) fn rekey(&mut self) {
         self.invalidate();
+        self.announced = None;
+        self.advertised_file = None;
         self.used.clear();
     }
     fn mode(&self) -> Option<Mode> {
         self.pair.as_ref()?;
         self.host.as_ref()?.mode(self.login.as_ref()?)
     }
-    pub(crate) fn changed(&self) -> bool {
-        self.announced != self.mode()
+    pub(crate) fn bind_files(
+        &mut self,
+        endpoint: Option<crate::transfer::classic::audio::Endpoint>,
+    ) {
+        if self.files.is_some()
+            && endpoint.is_none()
+            && let Some(active) = &self.active
+            && matches!(active.owner.source, Source::Original(_))
+        {
+            active.owner.cancel(Stop::Replaced);
+        }
+        self.files = endpoint;
     }
-    pub(crate) fn decorate(&mut self, identity: &mut AppMessage) {
+    pub(crate) fn needs_listener(&self) -> bool {
+        self.mode() == Some(Mode::Direct)
+            && self
+                .files
+                .as_ref()
+                .is_some_and(|route| !route.usb() && route.enabled())
+    }
+    fn file_path(&self, port: Option<u16>) -> Option<FilePath> {
+        let route = self.files.as_ref().filter(|route| route.enabled())?;
+        if self.mode() != Some(Mode::Direct) {
+            return None;
+        }
+        if route.usb() {
+            Some(FilePath::Usb)
+        } else {
+            port.map(FilePath::Lan)
+        }
+    }
+    pub(crate) fn changed(&self, port: Option<u16>) -> bool {
+        self.announced != self.mode() || self.advertised_file != self.file_path(port)
+    }
+    pub(crate) fn decorate(&mut self, identity: &mut AppMessage, port: Option<u16>) {
         self.announced = self.mode();
+        self.advertised_file = self.file_path(port);
         if let (Some(mode), AppMessage::PairingIdentityExchange(message)) =
             (self.announced, identity)
         {
@@ -254,10 +346,20 @@ impl Channel {
                 Mode::System => "audio_system_pcm_receive_v1",
                 Mode::Direct => "audio_capture_receive_v1",
             };
-            message
-                .capabilities
-                .get_or_insert_with(Vec::new)
-                .push(capability.to_owned());
+            let caps = message.capabilities.get_or_insert_with(Vec::new);
+            caps.push(capability.to_owned());
+            if mode == Mode::Direct
+                && let Some(path) = self.advertised_file
+            {
+                caps.push("audio_file_receive_v1".into());
+                if !caps.iter().any(|cap| cap == "classic_approval_v1") {
+                    caps.push("classic_approval_v1".into());
+                }
+                match path {
+                    FilePath::Lan(port) => message.file_transfer_port = Some(port),
+                    FilePath::Usb => caps.push("audio_file_usb_return_receive_v1".into()),
+                }
+            }
         }
     }
     pub(crate) fn receive(&mut self, env: BusinessEnvelope) -> Result<(), P2PError> {
@@ -289,6 +391,30 @@ impl Channel {
             {
                 host.claim(account, stream, pair.clone(), mode, format)
             }
+            (Body::File(id, len, digest), Some(host), Some(account), Some((pair, transcript)))
+                if self.active.is_none()
+                    && self.announced == Some(Mode::Direct)
+                    && self.advertised_file.is_some() =>
+            {
+                self.files
+                    .as_ref()
+                    .filter(|route| {
+                        route.usb() == matches!(self.advertised_file, Some(FilePath::Usb))
+                    })
+                    .and_then(|route| {
+                        route.request(&pair.peer.device_id, transcript, id, len, digest)
+                    })
+                    .ok_or(Stop::UnsupportedSource)
+                    .and_then(|request| {
+                        host.claim(
+                            account,
+                            stream,
+                            pair.clone(),
+                            Mode::Direct,
+                            Source::Original(request),
+                        )
+                    })
+            }
             (Body::File(..), ..) => Err(Stop::UnsupportedSource),
             _ => Err(Stop::Declined),
         };
@@ -313,6 +439,8 @@ impl Channel {
                     ended: false,
                     verified: false,
                     peer_stopped: false,
+                    file_accepted: false,
+                    usb_routed: false,
                 });
             }
         }

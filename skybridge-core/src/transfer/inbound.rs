@@ -368,7 +368,7 @@ impl InboundTransferGovernor {
         self.limits
     }
 
-    fn try_reserve(&self, bytes: u64) -> io::Result<InboundReservation> {
+    pub(super) fn try_reserve(&self, bytes: u64) -> io::Result<InboundReservation> {
         if bytes > self.limits.max_file_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -402,7 +402,7 @@ impl InboundTransferGovernor {
 }
 
 #[derive(Debug)]
-struct InboundReservation {
+pub(super) struct InboundReservation {
     usage: Arc<Mutex<InboundUsage>>,
     bytes: u64,
 }

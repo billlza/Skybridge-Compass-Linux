@@ -12809,6 +12809,12 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
             settings.transfer.save_location.clone(),
         )
     };
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    transfer_keys.configure_audio_files(
+        settings
+            .allows_file_transfers()
+            .then(|| (transfer_engine.clone(), settings.transfer.local_policy())),
+    );
     let mut applied_classic = classic_policy(&settings);
     transfer_keys.configure_classic_receiver(
         applied_classic.0,
@@ -13319,6 +13325,8 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                             "changing Q-Periapt beta preference requires an application restart so runtime admission and identity key material remain one atomic snapshot",
                         );
                         security_policy_updates.publish_invalid();
+                        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                        transfer_keys_updates.configure_audio_files(None);
                         applied_classic.0 = false;
                         transfer_keys_updates.configure_classic_receiver(
                             false,
@@ -13343,10 +13351,21 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                         }
                         continue;
                     }
+                    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                    transfer_keys_updates.configure_audio_files(
+                        settings.allows_file_transfers().then(|| {
+                            (
+                                transfer_engine_updates.clone(),
+                                settings.transfer.local_policy(),
+                            )
+                        }),
+                    );
                     security_policy_updates
                         .publish_valid(connection_security_policy_from_settings(&settings));
                     if let Err(error) = settings_runtime_state.publish_valid(settings.clone()) {
                         security_policy_updates.publish_invalid();
+                        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                        transfer_keys_updates.configure_audio_files(None);
                         applied_classic.0 = false;
                         transfer_keys_updates.configure_classic_receiver(
                             false,
@@ -13365,6 +13384,8 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 }
                 Err(error) => {
                     security_policy_updates.publish_invalid();
+                    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                    transfer_keys_updates.configure_audio_files(None);
                     applied_classic.0 = false;
                     transfer_keys_updates.configure_classic_receiver(
                         false,

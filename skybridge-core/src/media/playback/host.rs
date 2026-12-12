@@ -67,9 +67,26 @@ impl Prompt {
     pub fn endpoint(&self) -> &Endpoint {
         &self.owner.output
     }
-    /// Rate, channel count, precision and encoding at the capture boundary.
+    /// A file approval covers the offered byte length and complete SHA-256.
+    /// Device format is unknown until the held file has been verified.
+    pub fn original_file(&self) -> Option<(u64, [u8; 32])> {
+        match &self.owner.source {
+            Source::Original(request) => Some((request.len, request.digest)),
+            Source::Capture(_) => None,
+        }
+    }
+    /// Source declaration bound to this exact approval request.
     pub fn description(&self) -> String {
-        let f = self.owner.format;
+        let f = match &self.owner.source {
+            Source::Capture(format) => *format,
+            Source::Original(file) => {
+                return format!(
+                    "WAVE · {} B · SHA-256 {}",
+                    file.len,
+                    hex::encode(file.digest)
+                );
+            }
+        };
         format!(
             "{} Hz · {} ch · {} bit · {:?}",
             f.rate, f.channels, f.valid_bits, f.encoding
@@ -259,9 +276,14 @@ impl PlaybackHost {
         stream: Uuid,
         pair: Pair,
         mode: Mode,
-        format: Format,
+        source: impl Into<Source>,
     ) -> Result<Arc<Owner>, Stop> {
-        format.require_output(mode)?;
+        let source = source.into();
+        match &source {
+            Source::Capture(format) => format.require_output(mode)?,
+            Source::Original(file) if mode == Mode::Direct && file.current() => {}
+            Source::Original(_) => return Err(Stop::UnsupportedSource),
+        }
         let mut state = self.0.state.lock();
         if state.closed
             || !state
@@ -293,7 +315,8 @@ impl PlaybackHost {
             pair,
             account: account.clone(),
             output,
-            format,
+            source,
+            verified_file: std::sync::OnceLock::new(),
             trust_revision: Mutex::new(None),
             grant: Mutex::new(cached),
             approved: AtomicBool::new(false),
@@ -475,12 +498,23 @@ impl Observation {
     }
 }
 
+pub(super) enum Source {
+    Capture(Format),
+    Original(Arc<crate::transfer::classic::audio::Request>),
+}
+impl From<Format> for Source {
+    fn from(format: Format) -> Self {
+        Self::Capture(format)
+    }
+}
+
 pub(super) struct Owner {
     pub stream: Uuid,
     pub pair: Pair,
     pub account: Arc<dyn Registry>,
     pub output: Endpoint,
-    pub format: Format,
+    pub source: Source,
+    pub verified_file: std::sync::OnceLock<(Format, u64)>,
     trust_revision: Mutex<Option<u64>>,
     grant: Mutex<Option<Moment>>,
     approved: AtomicBool,
@@ -488,6 +522,11 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub fn live(&self) -> Result<(), Stop> {
+        if let Source::Original(file) = &self.source
+            && !file.current()
+        {
+            self.cancel(Stop::Replaced);
+        }
         match *self.cancel.borrow() {
             None => Ok(()),
             Some(reason) => Err(reason),

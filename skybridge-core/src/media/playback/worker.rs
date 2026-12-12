@@ -4,10 +4,12 @@ use super::{
     Output, PlaybackHost, Status,
     channel::Delivery,
     flow::Flow,
-    host::Owner,
+    host::{Owner, Source},
     membership::{self, Failure, Moment},
+    wave,
     wire::{Body, Stop},
 };
+use crate::transfer::classic::audio::{Artifact, Request};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -215,8 +217,11 @@ impl Native {
     }
 
     fn run(mut self) -> (Result<(), Stop>, bool) {
+        let Source::Capture(format) = self.owner.source else {
+            return self.original();
+        };
         let started = Instant::now();
-        let opening = Output::open(&self.owner.output, self.owner.format, &|| {
+        let opening = Output::open(&self.owner.output, format, &|| {
             self.owner.effect()?;
             if started.elapsed() >= Duration::from_secs(10) {
                 return Err(Stop::Timeout);
@@ -236,6 +241,131 @@ impl Native {
         (receipt, false)
     }
 
+    fn original(&mut self) -> (Result<(), Stop>, bool) {
+        let Source::Original(request) = &self.owner.source else {
+            return (Err(Stop::Protocol), false);
+        };
+        let request = request.clone();
+        let mut file = match self.receive_file(&request) {
+            Ok(file) => file,
+            Err(reason) => return (Err(reason), false),
+        };
+        let mut uncertain = false;
+        let result = self.play_file(&mut file, &mut uncertain);
+        if let Err(error) = file.close() {
+            tracing::error!(%error,primary=?result.err(),"Private audio descriptor release was not confirmed");
+            return (Err(Stop::Source), true);
+        }
+        let receipt = result.and_then(|frames| self.announce(Body::Complete(frames, 0), true));
+        (receipt, uncertain)
+    }
+
+    fn receive_file(&mut self, request: &Arc<Request>) -> Result<Artifact, Stop> {
+        self.owner.effect()?;
+        let ticket = request.register().map_err(|_| Stop::Declined)?;
+        self.announce(Body::Accept(0), true)?;
+        let owner = &self.owner;
+        let get = async {
+            let port = if request.usb() {
+                match timeout(Duration::from_secs(60), self.input.recv())
+                    .await
+                    .map_err(|_| Stop::Timeout)?
+                {
+                    Some(Body::UsbFileRoute(port)) => Some(port),
+                    _ => return Err(Stop::Protocol),
+                }
+            } else {
+                None
+            };
+            owner.effect()?;
+            ticket
+                .receive(port, || owner.effect().is_ok())
+                .await
+                .map_err(|error| {
+                    tracing::warn!(kind=?error.kind(),"Original audio reception failed");
+                    match error.kind() {
+                        std::io::ErrorKind::InvalidData => Stop::Mismatch,
+                        std::io::ErrorKind::TimedOut => Stop::Timeout,
+                        _ => Stop::Source,
+                    }
+                })
+        };
+        tokio::runtime::Handle::current().block_on(async {
+            let transfer = timeout(Duration::from_secs(360), get);
+            tokio::pin!(transfer);
+            loop {
+                tokio::select! {
+                    biased;
+                    reason=owner.cancelled()=>return Err(reason),
+                    result=&mut transfer=>return result.map_err(|_|Stop::Timeout)?,
+                    _=tokio::time::sleep(Duration::from_millis(25))=>owner.effect()?,
+                }
+            }
+        })
+    }
+
+    fn play_file(&self, file: &mut Artifact, uncertain: &mut bool) -> Result<u64, Stop> {
+        let started = Instant::now();
+        let preparing = || {
+            self.owner.effect()?;
+            if started.elapsed() >= Duration::from_secs(10) {
+                return Err(Stop::Timeout);
+            }
+            Ok(())
+        };
+        let wave = wave::inspect(file.len, |offset, buf| {
+            preparing()?;
+            file.read(offset, buf).map_err(|_| Stop::Mismatch)
+        })?;
+        preparing()?;
+        if self.owner.output.mode() != super::Mode::Direct {
+            return Err(Stop::UnsupportedOutput);
+        }
+        self.owner
+            .verified_file
+            .set((wave.format, wave.frames()))
+            .map_err(|_| Stop::Protocol)?;
+        let (mut output, mut flow) = Output::open(&self.owner.output, wave.format, &preparing)?;
+        let result = (|| {
+            preparing()?;
+            self.announce(Body::Ready(super::Mode::Direct, wave.format), true)?;
+            let mut buffer = zeroize::Zeroizing::new(vec![0; super::wire::MAX_PACKET]);
+            let mut playing = false;
+            let mut progress = Instant::now();
+            loop {
+                self.owner.effect()?;
+                if progress.elapsed() >= Duration::from_secs(10) {
+                    return Err(Stop::Timeout);
+                }
+                let previous = flow.retired;
+                fill_file(&mut flow, wave, &mut buffer, |offset, bytes| {
+                    self.owner.effect()?;
+                    file.read(offset, bytes).map_err(|_| Stop::Mismatch)
+                })?;
+                let drained = output.tick(&mut flow, &|| self.owner.effect())?;
+                if flow.retired > previous {
+                    progress = Instant::now();
+                }
+                if flow.submitted != 0 && !playing {
+                    self.host.phase(&self.owner, Status::Playing)?;
+                    playing = true;
+                }
+                if drained {
+                    let frames = flow.complete_frames()?;
+                    if frames != wave.frames() {
+                        return Err(Stop::Mismatch);
+                    }
+                    return Ok(frames);
+                }
+            }
+        })();
+        if output.close().is_err() {
+            tracing::error!(primary=?result.err(),"Original audio output release was not confirmed");
+            *uncertain = true;
+            return Err(Stop::OutputLost);
+        }
+        result
+    }
     fn play(&mut self, output: &mut Output, flow: &mut Flow) -> Result<u64, Stop> {
         self.announce(Body::Accept(flow.window() as u32), true)?;
         self.announce(Body::Ready(self.owner.output.mode(), flow.format), true)?;
@@ -280,5 +410,102 @@ impl Native {
                 return flow.complete_frames();
             }
         }
+    }
+}
+
+fn fill_file(
+    flow: &mut Flow,
+    wave: wave::Wave,
+    buffer: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Stop>,
+) -> Result<(), Stop> {
+    let stride = wave.format.frame_bytes();
+    while flow.received < wave.bytes {
+        let free = flow.window() - (flow.received - flow.retired) as usize;
+        let n = free
+            .min(buffer.len())
+            .min((wave.bytes - flow.received) as usize);
+        let n = n - n % stride;
+        if n == 0 {
+            break;
+        }
+        read(wave.offset + flow.received, &mut buffer[..n])?;
+        flow.push(flow.received, &buffer[..n])?;
+    }
+    if !flow.verified && flow.received == wave.bytes {
+        flow.seal_file(wave)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod original_tests {
+    use super::*;
+    #[test]
+    fn held_audio_preserves_packed_samples_across_partial_retirements() {
+        let format = super::super::wire::Format {
+            rate: 48000,
+            channels: 2,
+            encoding: super::super::wire::Encoding::S24,
+            valid_bits: 24,
+            mask: Some(3),
+        };
+        let wave = wave::Wave {
+            format,
+            offset: 68,
+            bytes: 288000,
+        };
+        let expected = (0..wave.bytes).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut flow = Flow::new(super::super::Mode::Direct, format, 512).unwrap();
+        let mut read = vec![0; super::super::wire::MAX_PACKET];
+        let mut output = Vec::new();
+        let mut at = 0;
+        while !flow.verified || flow.available() != 0 {
+            fill_file(&mut flow, wave, &mut read, |position, buf| {
+                assert_eq!(position, wave.offset + at as u64);
+                buf.copy_from_slice(&expected[at..at + buf.len()]);
+                at += buf.len();
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                flow.ready()
+                    && flow.available() > 0
+                    && flow.received - flow.retired <= flow.window() as u64
+            );
+            let n = flow.available().min(1031 * 6);
+            let mut block = vec![0; n];
+            flow.read_into(&mut block).unwrap();
+            output.extend(block);
+            assert!(flow.complete_frames().is_err());
+            flow.retire(output.len() as u64).unwrap();
+        }
+        assert_eq!(flow.complete_frames(), Ok(48000));
+        assert_eq!(output, expected);
+        assert_eq!(flow.seal_file(wave), Err(Stop::Mismatch));
+    }
+    #[test]
+    fn file_read_failure_never_becomes_valid_early_end() {
+        let format = super::super::flow::stereo();
+        let wave = wave::Wave {
+            format,
+            offset: 4000,
+            bytes: 96000,
+        };
+        let mut flow = Flow::new(super::super::Mode::Direct, format, 512).unwrap();
+        let mut read = vec![0; super::super::wire::MAX_PACKET];
+        assert_eq!(
+            fill_file(&mut flow, wave, &mut read, |position, _| {
+                if position == 4000 {
+                    Ok(())
+                } else {
+                    Err(Stop::Mismatch)
+                }
+            }),
+            Err(Stop::Mismatch)
+        );
+        assert!(!flow.verified);
+        assert!(flow.seal_file(wave).is_err());
+        assert!(flow.complete_frames().is_err());
     }
 }

@@ -21,6 +21,8 @@ struct TransferKeyEntry {
 #[derive(Default)]
 pub struct TransferKeyStore {
     inner: RwLock<HashMap<String, TransferKeyEntry>>,
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub(super) audio: super::classic::audio::Registry,
     #[cfg(unix)]
     pub(super) receiver: RwLock<Option<super::classic::ReceiveOptions>>,
 }

@@ -12,6 +12,7 @@ mod direct;
 mod flow;
 mod graph;
 mod system;
+mod wave;
 mod wire;
 
 /// The sender must explicitly select the mode supported by the chosen output.

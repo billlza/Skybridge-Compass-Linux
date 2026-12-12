@@ -2076,6 +2076,10 @@ async fn drive_tcp_control_connection(
                     files.outbound_deadline =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
                 }
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                {
+                    files.listener.playback = audio.needs_listener();
+                }
                 if let Some((local, peer)) = local_file_address
                     && files
                         .listener
@@ -2093,7 +2097,7 @@ async fn drive_tcp_control_connection(
             #[cfg(not(unix))]
             let file_changed = false;
             #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
-            let changed = file_changed || audio.changed();
+            let changed = file_changed || audio.changed(files.listener.playback_port());
             #[cfg(not(all(target_os = "linux", feature = "audio", feature = "webrtc")))]
             let changed = file_changed;
             if changed {
@@ -2105,7 +2109,7 @@ async fn drive_tcp_control_connection(
                 #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
                 let update = {
                     let mut publication = update;
-                    audio.decorate(&mut publication);
+                    audio.decorate(&mut publication, files.listener.playback_port());
                     publication
                 };
                 let bytes = serde_json::to_vec(&update).map_err(|error| {
@@ -2644,6 +2648,9 @@ async fn drive_tcp_control_connection(
                                             if audio.bind(&identity,keys,&pairing,exact).is_err(){
                                                 audio.invalidate();
                                                 tracing::warn!("Audio capability withheld for an ineligible pairing identity");
+                                            } else {
+                                                audio.bind_files(transfer_keys.as_ref().and_then(|store|
+                                                    crate::transfer::classic::audio::Endpoint::new(store,&connection_id,&route,payload.capabilities.as_deref().unwrap_or_default())));
                                             }
                                         }
                                         let mut trust_store = TrustStore::load()?;

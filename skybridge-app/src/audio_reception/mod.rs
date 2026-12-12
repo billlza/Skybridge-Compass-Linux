@@ -74,9 +74,9 @@ fn detail(mode: Mode) -> &'static str {
             "システム PCM。他の音もミックスされます。レートやチャンネル順が異なる場合は停止します。",
         ),
         Mode::Direct => tr(
-            "独占 PCM。声卡被占用或不支持原格式时停止，不会切换到其他设备。",
-            "Exclusive PCM. Playback stops if the device is busy or the exact format is unavailable.",
-            "排他 PCM。デバイスが使用中、または元の形式が使えない場合は停止します。",
+            "独占 PCM 和原始 WAVE。文件传输已开启时，可逐次批准临时播放。声卡被占用或原格式不受支持时停止。",
+            "Exclusive PCM and original WAVE. With file transfers enabled, approve each temporary file for playback. A busy device or format mismatch stops playback.",
+            "排他 PCM と元の WAVE。ファイル転送が有効な場合、一時再生を毎回承認します。デバイスが使用中か形式が非対応なら停止します。",
         ),
     }
 }
@@ -108,6 +108,13 @@ fn approval(parent: &gtk::Window, prompt: Prompt) {
     output.add_css_class("heading");
     body.append(&identity);
     body.append(&output);
+    if prompt.original_file().is_some() {
+        body.append(&line(tr(
+            "仅允许接收这一份原始音频。校验后临时播放，不保存到下载目录。",
+            "Receive this audio file for one verified playback. It will not be saved to Downloads.",
+            "この音声ファイルのみを検証して一度再生します。ダウンロードには保存しません。",
+        )));
+    }
     body.append(&line(detail(prompt.endpoint().mode())));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.set_homogeneous(true);

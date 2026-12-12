@@ -309,14 +309,25 @@ impl Admission<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     store: &TransferKeyStore,
     connection: &str,
     options: &ReceiveOptions,
 ) -> Result<()> {
+    serve_scoped(stream, store, connection, Some(options)).await
+}
+
+pub(super) async fn serve_scoped(
+    mut stream: TcpStream,
+    store: &TransferKeyStore,
+    connection: &str,
+    options: Option<&ReceiveOptions>,
+) -> Result<()> {
     let (kind, bytes) = wire::read(&mut stream, 5).await?;
     let authorize = |peer: &str, id: &str| -> Result<Admission<'_>> {
+        let options = options.ok_or(Error::Revoked)?;
         let session = store
             .classic_session(peer, None, Some(connection))
             .ok_or(Error::Revoked)?;
@@ -333,12 +344,21 @@ pub(super) async fn serve(
     match kind {
         wire::METADATA => {
             let file = wire::decode::<Metadata>(&bytes)?;
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            if let Some(grant) = store.audio.pending(&file.transfer_id) {
+                // Never let a mismatched private grant fall through to Downloads.
+                return grant.deliver(connection, stream, file);
+            }
             authorize(&file.sender_device_id, &file.transfer_id)?
                 .initial(&mut stream, file)
                 .await
         }
         wire::RESUME => {
             let request = wire::decode::<wire::Resume>(&bytes)?;
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            if store.audio.pending(&request.transfer_id).is_some() {
+                return Err(Error::Revoked);
+            }
             authorize(&request.sender_device_id, &request.transfer_id)?
                 .resume(&mut stream, request)
                 .await

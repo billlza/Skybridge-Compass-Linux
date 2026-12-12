@@ -566,3 +566,100 @@ async fn receiver_half_close_during_send_precedes_completion_and_preserves_only_
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+#[tokio::test]
+async fn private_audio_slot_never_crosses_a_rekey_policy_or_listener_generation() {
+    use super::audio::Endpoint;
+    let store = Arc::new(TransferKeyStore::new());
+    let engine = Arc::new(FileTransferEngine::new());
+    let config = (engine.clone(), crate::transfer::LocalFilePolicy::default());
+    let local = "127.0.0.1:9527".parse().unwrap();
+    let connection = bind(&store, false, None, 41);
+    let endpoint = Endpoint::new(&store, "main", &Carrier::Network(local), &[]).unwrap();
+    let id = uuid::Uuid::new_v4();
+    assert!(!endpoint.enabled());
+    assert!(
+        endpoint
+            .request("sender", &[41; 32], id, 65, [1; 32])
+            .is_none()
+    );
+    store.configure_audio_files(Some(config.clone()));
+    assert!(endpoint.enabled());
+    assert!(
+        endpoint
+            .request("sender", &[42; 32], id, 65, [1; 32])
+            .is_none()
+    );
+    assert!(
+        endpoint
+            .request("sender", &[41; 32], id, wire::MAX_FILE + 1, [1; 32])
+            .is_none()
+    );
+    let approved = endpoint
+        .request("sender", &[41; 32], id, 65, [1; 32])
+        .unwrap();
+    assert!(store.audio.pending(&id.to_string()).is_none());
+    let ticket = approved.register().unwrap();
+    assert!(approved.register().is_err());
+    assert!(Arc::ptr_eq(
+        &approved,
+        &store.audio.pending(&id.to_string().to_uppercase()).unwrap()
+    ));
+    assert!(
+        store
+            .audio
+            .pending(&uuid::Uuid::new_v4().to_string())
+            .is_none()
+    );
+    assert!(ticket.receive(Some(9), || true).await.is_err());
+    assert!(approved.register().is_err());
+    store.configure_audio_files(Some(config.clone()));
+    assert!(approved.current());
+    store.configure_audio_files(None);
+    assert!(!approved.current());
+    store.configure_audio_files(Some(config.clone()));
+    assert!(!approved.current());
+    drop(approved);
+    let request = endpoint
+        .request("sender", &[41; 32], id, 65, [1; 32])
+        .unwrap();
+    let current = request.register().unwrap();
+    let new = bind(&store, false, None, 42);
+    drop(connection);
+    assert!(!request.current());
+    assert!(current.receive(None, || true).await.is_err());
+    drop(request);
+    assert!(store.audio.pending(&id.to_string()).is_none());
+    let request = endpoint
+        .request("sender", &[42; 32], id, 65, [1; 32])
+        .unwrap();
+    assert!(request.current());
+    drop(new);
+    assert!(!request.current());
+    let mut listener = Listener {
+        playback: true,
+        ..Default::default()
+    };
+    assert!(
+        listener
+            .refresh(&store, local, local, "main")
+            .await
+            .unwrap()
+    );
+    assert!(listener.port().is_none());
+    let private = listener.playback_port().unwrap();
+    listener.playback = false;
+    assert!(
+        listener
+            .refresh(&store, local, local, "main")
+            .await
+            .unwrap()
+    );
+    assert!(listener.port().is_none() && listener.playback_port().is_none());
+    assert!(
+        tokio::net::TcpStream::connect((local.ip(), private))
+            .await
+            .is_err()
+    );
+}
