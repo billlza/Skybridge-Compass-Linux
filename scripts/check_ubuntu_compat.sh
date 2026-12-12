@@ -21,6 +21,12 @@ echo "Verifying Ubuntu $VERSION_ID desktop as $(id -un)"
 tar -C "$HOME" -xzf /tmp/compat.tar.gz
 product="$HOME/skybridge-linux-$(uname -m)"
 (cd "$product" && sha256sum -c --quiet SHA256SUMS)
+# Verify late-loaded POSIX libraries against the packaged loader, independently
+# of the Rust test runner's additional shared objects.
+for library in libpthread.so.0 libdl.so.2 librt.so.1; do
+    "$product/runtime/loader" --inhibit-cache --library-path "$product/runtime" \
+        --list "$product/runtime/$library"
+done
 export SKYBRIDGE_ISOLATED_DISPLAY=1 XDG_SESSION_TYPE=x11 GSK_RENDERER=cairo
 export SKYBRIDGE_RUNTIME_APP="$product/launch.sh"
 export SKYBRIDGE_QPERIAPT_LIBRARY="$product/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"

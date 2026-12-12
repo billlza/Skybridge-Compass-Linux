@@ -39,6 +39,19 @@ def build(product, output):
     files = dict(dependencies(product / "bin/skybridge-compass"))
     if not {"loader", "libc.so.6", "libgtk-4.so.1", "libadwaita-1.so.0"} <= files.keys():
         raise ValueError("Missing desktop runtime")
+    # Since glibc 2.34 the loader can start the client without listing these
+    # former dependencies in ldd. Older desktop modules still load them by
+    # SONAME. Their private glibc interfaces must match this exact libc.
+    libc_dir = files["libc.so.6"].parent
+    compatibility = (
+        "libpthread.so.0", "libdl.so.2", "librt.so.1", "libutil.so.1",
+        "libanl.so.1", "libresolv.so.2",
+    )
+    for soname in compatibility:
+        library = (libc_dir / soname).resolve(strict=True)
+        if library.parent != libc_dir or files.get(soname, library) != library:
+            raise ValueError(f"Mixed glibc runtime for {soname}")
+        files[soname] = library
     owners = {}
     wanted = {str(path) for path in files.values()}
     for manifest in Path("/var/lib/dpkg/info").glob("*.list"):
@@ -46,6 +59,9 @@ def build(product, output):
             candidate = "/usr" + entry if entry.startswith("/lib/") else entry
             if candidate in wanted:
                 owners[candidate] = manifest.stem
+    libc_owner = owners[str(files["libc.so.6"])]
+    if any(owners[str(files[name])] != libc_owner for name in ("loader", *compatibility)):
+        raise ValueError("The loader and libc compatibility libraries must have one package owner")
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         bundle = Path(work) / product.name
         shutil.copytree(product, bundle)
