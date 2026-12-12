@@ -84,6 +84,12 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked
+          # Do not assume a restrictive desktop login umask. Limit the changed
+          # mask to a child process running only these private file tests.
+          for mask in 0022 0002 0077; do
+            (umask "$mask"; cargo test -p skybridge-core --lib --all-features --locked \
+              private_staging_has_no_live_path original_wave_has_a_private_receipt compressed_files_use_real_approval)
+          done
           cargo test -p skybridge-core --no-default-features --locked
           cargo check -p skybridge-app --no-default-features --locked
       - name: Audit locked dependencies without advisory exclusions

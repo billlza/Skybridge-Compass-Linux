@@ -9,9 +9,10 @@ use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use skybridge_desktop_usb::UsbStream;
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io,
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -265,6 +266,46 @@ pub(crate) struct Ticket {
     capacity: inbound::InboundReservation,
 }
 
+// tempfile 3.27 creates Linux O_TMPFILE descriptors with the default creation
+// mode. Set the private mode at open, without changing the process-wide umask.
+// O_EXCL also prevents linking the anonymous file into a directory later.
+fn private_staging_file(directory: &Path) -> io::Result<File> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .open(directory)
+    {
+        Ok(file) => file,
+        // Filesystems without O_TMPFILE use an empty private file, removed
+        // before granting approval and before any payload can be written.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::EISDIR | libc::ENOENT)
+            ) =>
+        {
+            unlinked_staging_file(directory)?
+        }
+        Err(error) => return Err(error),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() || info.nlink() != 0 || info.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no private staging descriptor",
+        ));
+    }
+    Ok(file)
+}
+
+fn unlinked_staging_file(directory: &Path) -> io::Result<File> {
+    let (file, name) = tempfile::NamedTempFile::new_in(directory)?.into_parts();
+    name.close()?;
+    Ok(file)
+}
+
 impl Ticket {
     pub(crate) async fn receive(
         self,
@@ -305,13 +346,9 @@ impl Ticket {
         check()?;
         let _awake = SleepLease::acquire(request.policy.local.keep_awake).await?;
         check()?;
-        let held = tokio::task::spawn_blocking(tempfile::tempfile)
+        let held = tokio::task::spawn_blocking(|| private_staging_file(&std::env::temp_dir()))
             .await
             .map_err(io::Error::other)??;
-        let info = held.metadata()?;
-        if !info.is_file() || info.nlink() != 0 || info.mode() & 0o077 != 0 {
-            return Err(Error::Invalid("no private staging descriptor"));
-        }
         let mut target = tokio::fs::File::from_std(held);
         check()?;
         if file.approval_protocol.is_some() {
@@ -536,6 +573,29 @@ pub(crate) async fn offer_test_original(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_staging_has_no_live_path_or_shared_access_before_the_first_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        for create in [private_staging_file, unlinked_staging_file] {
+            let file = create(dir.path()).unwrap();
+            let info = file.metadata().unwrap();
+            assert!(info.is_file());
+            assert_eq!(info.nlink(), 0);
+            assert_eq!(info.mode() & 0o077, 0);
+            assert_eq!(info.len(), 0);
+            assert!(dir.path().read_dir().unwrap().next().is_none());
+            file.write_all_at(b"sample", 0).unwrap();
+            let mut read = [0; 6];
+            file.read_exact_at(&mut read, 0).unwrap();
+            assert_eq!(&read, b"sample");
+        }
+        let invalid = dir.path().join("missing");
+        assert_eq!(
+            private_staging_file(&invalid).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
     #[tokio::test]
     async fn checked_descriptor_survives_block_edges_but_rejects_changes() {
         let bytes = (0..(BLOCK * 3 + 3))
@@ -545,7 +605,8 @@ mod tests {
         let reservation = crate::transfer::InboundTransferGovernor::default()
             .try_reserve(len)
             .unwrap();
-        let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let mut file =
+            tokio::fs::File::from_std(private_staging_file(&std::env::temp_dir()).unwrap());
         file.write_all(&bytes).await.unwrap();
         file.flush().await.unwrap();
         let other = file.try_clone().await.unwrap().into_std().await;
