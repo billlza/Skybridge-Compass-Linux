@@ -110,8 +110,26 @@ fn apply(dir: &Path, operation: &Operation) -> io::Result<Vec<Entry>> {
         .write(true)
         .mode(0o600)
         .open(dir.join("transfer-history.lock"))?;
+    apply_with_lock(lock, dir, operation)
+}
+
+fn apply_with_lock(lock: File, dir: &Path, operation: &Operation) -> io::Result<Vec<Entry>> {
     // A different process may have an outstanding write. Report contention without blocking GTK.
     lock.try_lock().map_err(io::Error::from)?;
+    // Closing this descriptor alone does not release flock while another
+    // process is between fork and exec. End the critical section explicitly.
+    let outcome = apply_locked(dir, operation);
+    match (outcome, lock.unlock()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(release)) => Err(io::Error::new(
+            error.kind(),
+            format!("history operation failed ({error}); unlocking also failed ({release})"),
+        )),
+    }
+}
+
+fn apply_locked(dir: &Path, operation: &Operation) -> io::Result<Vec<Entry>> {
     let path = dir.join("transfer-history.json");
     let Operation::Merge(additions) = operation else {
         match std::fs::remove_file(&path) {
@@ -393,6 +411,34 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receipt_history_releases_its_lock_even_while_an_inherited_descriptor_remains_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer-history.lock");
+        let lock = File::create(&path).unwrap();
+        let inherited = lock.try_clone().unwrap();
+        apply_with_lock(lock, dir.path(), &Operation::Clear).unwrap();
+        assert!(apply(dir.path(), &Operation::Clear).unwrap().is_empty());
+        let other = File::open(&path).unwrap();
+        other.try_lock().unwrap();
+        assert_eq!(
+            apply(dir.path(), &Operation::Clear).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        other.unlock().unwrap();
+        std::fs::write(dir.path().join("transfer-history.json"), b"broken").unwrap();
+        assert!(
+            apply_with_lock(
+                inherited.try_clone().unwrap(),
+                dir.path(),
+                &Operation::Merge(vec![])
+            )
+            .is_err()
+        );
+        assert!(apply(dir.path(), &Operation::Clear).unwrap().is_empty());
+        drop(inherited);
+    }
+
     #[test]
     fn receipt_history_roundtrips_without_paths_and_preserves_malformed_originals() {
         use std::os::unix::fs::PermissionsExt;

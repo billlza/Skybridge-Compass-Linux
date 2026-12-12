@@ -67,7 +67,18 @@ fn validate_local(stat: &fs::Metadata, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn lock(path: &Path) -> Result<fs::File> {
+struct CheckpointLock(fs::File);
+
+impl Drop for CheckpointLock {
+    fn drop(&mut self) {
+        // A child process may still hold an inherited duplicate until exec.
+        if let Err(error) = self.0.unlock() {
+            tracing::error!(%error,"Failed to release the checkpoint file lock");
+        }
+    }
+}
+
+fn lock(path: &Path) -> Result<CheckpointLock> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -79,7 +90,7 @@ fn lock(path: &Path) -> Result<fs::File> {
     validate_local(&file.metadata()?, false)?;
     file.try_lock()
         .map_err(|e| Error::State(format!("checkpoint is unavailable: {e}")))?;
-    Ok(file)
+    Ok(CheckpointLock(file))
 }
 
 fn open(path: &Path) -> Result<fs::File> {
@@ -96,7 +107,7 @@ pub(super) struct Lease {
     path: PathBuf,
     id: String,
     owner: Owner,
-    _guard: fs::File,
+    _guard: CheckpointLock,
 }
 
 struct Pending(PathBuf);
@@ -286,5 +297,24 @@ impl Prefix {
             return Err(Error::Invalid("checkpoint content changed"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    #[test]
+    fn checkpoint_owner_excludes_writers_but_releases_before_an_inherited_handle_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.lock");
+        let owner = lock(&path).unwrap();
+        let duplicate = owner.0.try_clone().unwrap();
+        assert!(matches!(lock(&path), Err(Error::State(_))));
+        drop(owner);
+        let next = lock(&path).unwrap();
+        drop(duplicate);
+        assert!(matches!(lock(&path), Err(Error::State(_))));
+        drop(next);
+        assert!(lock(&path).is_ok());
     }
 }
