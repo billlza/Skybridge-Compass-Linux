@@ -425,11 +425,11 @@ pub struct PairingIdentityExchangePayload {
     pub sent_at: SwiftDateSeconds,
 }
 
-/// Apple SKR-1 request for signed, pre-handshake PQC KEM material.
+/// Apple SKR request for signed, pre-handshake PQC KEM material.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KemRefreshRequestPayload {
-    /// SKR-1 wire version.
+    /// Signed refresh version (legacy, Q-only, or negotiated).
     pub version: u32,
     /// Stable requester device identifier.
     pub requester_device_id: String,
@@ -456,6 +456,15 @@ pub struct KemRefreshRequestPayload {
     /// Optional digest of the discovery endpoints used by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bonjour_endpoint_digest: Option<String>,
+    /// Requester platform bound into the SKR-3 request hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Requester OS version bound into the SKR-3 request hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    /// ABI2 policy identity when the requester permits Q-Periapt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_periapt_auth_profile: Option<String>,
     /// Request nonce, encoded as Base64 on the JSON wire.
     #[serde(with = "serde_base64")]
     pub nonce: Vec<u8>,
@@ -463,11 +472,11 @@ pub struct KemRefreshRequestPayload {
     pub sent_at: SwiftDateSeconds,
 }
 
-/// Apple SKR-1 signed PQC KEM refresh response.
+/// Apple SKR signed PQC KEM refresh response.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedKemRefreshPayload {
-    /// SKR-1 wire version.
+    /// Signed refresh version (legacy, Q-only, or negotiated).
     pub version: u32,
     /// Stable responder device identifier.
     pub device_id: String,
@@ -512,7 +521,13 @@ pub struct SignedKemRefreshPayload {
     /// OS version authenticated by SKR-2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_version: Option<String>,
-    /// Protocol-identity signature over the canonical SKR-1 preimage.
+    /// Sorted responder capability set authenticated by SKR-3, possibly empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permitted_suite_wire_ids: Option<Vec<u16>>,
+    /// ABI2 policy identity when the responder permits Q-Periapt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_periapt_auth_profile: Option<String>,
+    /// Protocol-identity signature over the canonical versioned preimage.
     #[serde(with = "serde_base64")]
     pub signature: Vec<u8>,
 }
@@ -719,6 +734,9 @@ mod tests {
     #[test]
     fn signed_kem_refresh_messages_use_exact_apple_tags_and_base64_fields() {
         let request = AppMessage::KemRefreshRequest(KemRefreshRequestPayload {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: 1,
             requester_device_id: "requester-device-0001".to_string(),
             target_device_id: "target-device-0000001".to_string(),
@@ -741,6 +759,8 @@ mod tests {
         );
 
         let response = AppMessage::SignedKemRefresh(SignedKemRefreshPayload {
+            permitted_suite_wire_ids: None,
+            q_periapt_auth_profile: None,
             version: 1,
             device_id: "target-device-0000001".to_string(),
             aliases: Vec::new(),

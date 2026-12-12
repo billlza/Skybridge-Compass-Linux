@@ -38,6 +38,7 @@ struct Inner {
     settings: Weak<SettingsPage>,
     window: glib::WeakRef<adw::ApplicationWindow>,
     backend: Backend,
+    chooser: RefCell<glib::WeakRef<gtk::Window>>,
     active: RefCell<HashMap<String, Option<oneshot::Sender<()>>>>,
 }
 
@@ -53,6 +54,7 @@ impl Controller {
             settings: Rc::downgrade(settings),
             window: window.downgrade(),
             backend,
+            chooser: Default::default(),
             active: RefCell::default(),
         }));
         let open = controller.clone();
@@ -60,6 +62,9 @@ impl Controller {
         controller
     }
     pub fn stop(&self) {
+        if let Some(popup) = self.0.chooser.borrow().upgrade() {
+            popup.close();
+        }
         // Dropping the sender also interrupts attachment and in-flight bootstrap.
         // Keep the port reserved until its task has closed all owned streams.
         for cancel in self.0.active.borrow_mut().values_mut() {
@@ -91,6 +96,18 @@ impl Controller {
         let Some(window) = self.0.window.upgrade() else {
             return;
         };
+        if let Some(popup) = self.0.chooser.borrow().upgrade() {
+            popup.present();
+            return;
+        }
+        if self.0.active.borrow().contains_key(&row.port) {
+            self.show(tr(
+                "此接口正在使用。",
+                "This USB port is already in use.",
+                "この USB ポートは使用中です。",
+            ));
+            return;
+        }
         let store = match TrustStore::load() {
             Ok(v) => v,
             Err(e) => {
@@ -162,9 +179,9 @@ impl Controller {
         let select =
             gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
         select.set_widget_name("usb-paired-identity");
-        if names.len() != 1 {
-            select.set_selected(gtk::INVALID_LIST_POSITION);
-        }
+        // A stored peer count never asserts the identity of the attached device.
+        select.set_selected(gtk::INVALID_LIST_POSITION);
+        select.set_sensitive(android);
         body.append(&select);
         let actions = gtk::Box::builder()
             .spacing(8)
@@ -173,11 +190,62 @@ impl Controller {
         let cancel = gtk::Button::with_label(tr("取消", "Cancel", "キャンセル"));
         let confirm = gtk::Button::with_label(title);
         confirm.add_css_class("suggested-action");
-        confirm.set_sensitive(names.len() == 1);
-        let ok = confirm.clone();
+        confirm.set_sensitive(false);
+        let ok = confirm.downgrade();
         select.connect_selected_notify(move |d| {
-            ok.set_sensitive(d.selected() != gtk::INVALID_LIST_POSITION)
+            if let Some(ok) = ok.upgrade() {
+                ok.set_sensitive(d.selected() != gtk::INVALID_LIST_POSITION);
+            }
         });
+        if !android {
+            let message = gtk::Label::builder()
+                .label(tr(
+                    "正在核对已配对身份…",
+                    "Matching the signed device identity…",
+                    "ペアリングを確認しています…",
+                ))
+                .wrap(true)
+                .max_width_chars(54)
+                .xalign(0.0)
+                .build();
+            body.append(&message);
+            let location = row.port.clone();
+            let product = row.product_id;
+            let known = peers.clone();
+            let inspect = self
+                .0
+                .backend
+                .runtime
+                .spawn(async move { UsbSelection::inspect_apple(&location, product).await });
+            let abort = inspect.abort_handle();
+            dialog.connect_close_request(move |_| {
+                abort.abort();
+                glib::Propagation::Proceed
+            });
+            let weak = select.downgrade();
+            glib::spawn_future_local(async move {
+                let ad = inspect.await;
+                let Some(select) = weak.upgrade() else {
+                    return;
+                };
+                match ad {
+                    Ok(Ok(choice)) => match known.iter().position(|p| p == &choice) {
+                        Some(index) => {
+                            select.set_selected(index as u32);
+                            message.set_visible(false);
+                        }
+                        None => message.set_text(tr(
+                            "配对已改变，请刷新。",
+                            "Pairing changed. Refresh the device list.",
+                            "ペアリングが変わりました。一覧を更新してください。",
+                        )),
+                    },
+                    Ok(Err(e)) => message.set_text(&e.to_string()),
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => message.set_text(&e.to_string()),
+                }
+            });
+        }
         actions.append(&cancel);
         actions.append(&confirm);
         body.append(&actions);
@@ -212,6 +280,7 @@ impl Controller {
                 row.name.clone(),
             );
         });
+        self.0.chooser.replace(dialog.downgrade());
         dialog.present();
     }
     fn start(&self, target: UsbSelection, name: String) {

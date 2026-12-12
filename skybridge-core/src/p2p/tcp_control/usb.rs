@@ -3,8 +3,8 @@
 use super::{ControlStream, PreparedTcpControlHandle, TcpControlService};
 use crate::crypto::{signature::SignatureAlgorithm, suite::CryptoSuiteId};
 use crate::p2p::{
-    AppMessage, ConnectionSecurityPolicy, CryptoTier, KemRefreshRequestPayload,
-    LocalCryptoSuitePolicy, P2PError, PeerIdentity, TrustStore, enforce_outbound_trust_policy,
+    AppMessage, ConnectionSecurityPolicy, CryptoTier, KemRefreshRequestPayload, P2PError,
+    PeerIdentity, TrustStore, enforce_outbound_trust_policy,
 };
 use skybridge_desktop_usb::{UsbLink, UsbPeer};
 use std::{sync::Arc, time::Duration};
@@ -51,13 +51,41 @@ impl UsbSelection {
         Ok(())
     }
 
-    fn require_advertisement(&self, ad: &UsbPeer) -> Result<(), P2PError> {
+    /// Probe an Apple attachment for selection only. The caller must confirm,
+    /// then establish a fresh physical binding and an authenticated session.
+    pub async fn inspect_apple(location: &str, product: u16) -> Result<(String, String), P2PError> {
+        let link = UsbLink::attach(location, 0x05ac, product, false).await?;
+        let ad = link.inspect_apple().await?;
+        if ad.algorithm != "ML-DSA-65" {
+            return Err(invalid(
+                "The device does not use this client's paired signing algorithm",
+            ));
+        }
+        let store = TrustStore::load()?;
+        let mut matches = store.list_peers().into_iter().filter_map(|peer| {
+            let pin = store.peer_pinned_fingerprint_for_algorithm(
+                &peer.device_id,
+                SignatureAlgorithm::MlDsa65,
+            )?;
+            Self::matches_saved(&peer.device_id, &pin, &ad).then_some((peer.device_id, pin))
+        });
+        let found = matches
+            .next()
+            .ok_or_else(|| invalid("Pair this USB device first"))?;
+        if matches.next().is_some() {
+            return Err(invalid("Multiple pairings for the signed USB device"));
+        }
+        Ok(found)
+    }
+    fn matches_saved(id: &str, pin: &str, ad: &UsbPeer) -> bool {
         let canonical = |id: &str| id.strip_prefix("id:").unwrap_or(id).to_ascii_lowercase();
-        if self.android
-            || ad.algorithm != "ML-DSA-65"
-            || canonical(&ad.device) != canonical(&self.peer_id)
-            || !ad.fingerprint.eq_ignore_ascii_case(&self.fingerprint)
-        {
+        ad.algorithm == "ML-DSA-65"
+            && canonical(&ad.device) == canonical(id)
+            && ad.fingerprint.eq_ignore_ascii_case(pin)
+    }
+
+    fn require_advertisement(&self, ad: &UsbPeer) -> Result<(), P2PError> {
+        if self.android || !Self::matches_saved(&self.peer_id, &self.fingerprint, ad) {
             return Err(invalid(
                 "The signed USB advertisement differs from the selected pairing",
             ));
@@ -125,13 +153,12 @@ impl TcpControlService {
             selected.require_advertisement(&link.inspect_apple().await?)?;
         }
         selected.require_pin(local)?;
-        let q_only = policy.local_crypto_suite_policy == LocalCryptoSuitePolicy::QPeriaptBetaOnly;
-        let request = KemRefreshRequestPayload::pinned_request(
+        let request = KemRefreshRequestPayload::negotiated_usb(
             &self.identity,
             target,
             pin,
-            q_only,
-            Some(link.endpoint_digest(target)),
+            policy,
+            link.endpoint_digest(target),
         )
         .map_err(|e| invalid(&e.to_string()))?;
         let outgoing = serde_json::to_vec(&AppMessage::KemRefreshRequest(request.clone()))
@@ -155,7 +182,9 @@ mod tests {
     use super::*;
     use crate::crypto::signature::compute_authoritative_public_key_fingerprint as fingerprint;
     use crate::discovery::Platform;
-    use crate::p2p::{ConnectionTrustPolicy, HandshakePolicy, LocalIdentity};
+    use crate::p2p::{
+        ConnectionTrustPolicy, HandshakePolicy, LocalCryptoSuitePolicy, LocalIdentity,
+    };
     const ML: CryptoSuiteId = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
     const Q: CryptoSuiteId = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
     #[test]

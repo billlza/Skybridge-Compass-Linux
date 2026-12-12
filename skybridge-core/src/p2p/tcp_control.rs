@@ -2137,11 +2137,12 @@ async fn run_tcp_control_connection(
                         if let Some(lease) = admission_lease.as_mut() {
                             lease.transition(InboundAdmissionStage::BootstrapCrypto);
                         }
-                        let response = match make_signed_kem_refresh_response(&request, &identity).await {
+                        let response = match make_signed_kem_refresh_response(&request, &identity, policy).await {
                             Ok(payload) => {
                                 tracing::info!(
                                     suite_count = payload.kem_public_keys.len(),
-                                    "SKR-1 signed LAN KEM refresh served"
+                                    version = request.version,
+                                    "Signed LAN KEM refresh served"
                                 );
                                 AppMessage::SignedKemRefresh(payload)
                             }
@@ -2149,7 +2150,8 @@ async fn run_tcp_control_connection(
                                 let failure = diagnostic_failure(&request, &error);
                                 tracing::warn!(
                                     reason_code = %failure.reason_code,
-                                    "SKR-1 signed LAN KEM refresh rejected"
+                                    version = request.version,
+                                    "Signed LAN KEM refresh rejected"
                                 );
                                 AppMessage::KemRefreshFailure(failure)
                             }
@@ -2876,6 +2878,9 @@ mod tests {
                     .expect("responder public key"),
             );
         let mut request = crate::p2p::KemRefreshRequestPayload {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: crate::p2p::signed_kem_refresh::SKR1_VERSION,
             requester_device_id: requester.device_id().to_string(),
             target_device_id: responder.device_id().to_string(),
@@ -2934,6 +2939,81 @@ mod tests {
                     .public_key
             )
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            let policy = service.policy_for_new_connection().unwrap();
+            let negotiated = crate::p2p::KemRefreshRequestPayload::negotiated_usb(
+                &requester,
+                service.identity.device_id(),
+                &responder_fingerprint,
+                policy,
+                "5".repeat(64),
+            )
+            .unwrap();
+            assert_eq!(negotiated.version, 3);
+            assert_eq!(negotiated.requested_suite_wire_ids, [suite.wire_id()]);
+            let stream = connect_tcp_endpoint(listener.local_addr()).await.unwrap();
+            let (mut read, mut write) = stream.into_split();
+            let wire =
+                serde_json::to_vec(&AppMessage::KemRefreshRequest(negotiated.clone())).unwrap();
+            send_raw_frame(&mut write, &wire, DEFAULT_MAX_CONTROL_FRAME_SIZE)
+                .await
+                .unwrap();
+            let reply = receive_bootstrap_control_frame(&mut read, DEFAULT_MAX_CONTROL_FRAME_SIZE)
+                .await
+                .unwrap();
+            let AppMessage::SignedKemRefresh(signed) = serde_json::from_slice(&reply).unwrap()
+            else {
+                panic!("expected signed SKR-3 response")
+            };
+            assert_eq!(
+                signed.permitted_suite_wire_ids.as_deref(),
+                Some([suite.wire_id()].as_slice())
+            );
+            let validated = verify_signed_kem_refresh_response(
+                &negotiated,
+                &signed,
+                service.identity.device_id(),
+                &responder_fingerprint,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(validated.kem_public_keys, verified.kem_public_keys);
+            assert_eq!(
+                make_signed_kem_refresh_response(&negotiated, &service.identity, policy)
+                    .await
+                    .unwrap(),
+                signed
+            );
+            let classic = ConnectionSecurityPolicy {
+                local_crypto_suite_policy: crate::p2p::LocalCryptoSuitePolicy::ClassicOnly,
+                ..policy
+            };
+            assert!(matches!(
+                make_signed_kem_refresh_response(&negotiated, &service.identity, classic).await,
+                Err(crate::p2p::signed_kem_refresh::SignedKemRefreshError::RequestReplay)
+            ));
+            let mut fresh = negotiated;
+            fresh.nonce[0] ^= 1;
+            let empty = make_signed_kem_refresh_response(&fresh, &service.identity, classic)
+                .await
+                .unwrap();
+            assert!(empty.kem_public_keys.is_empty());
+            assert_eq!(empty.permitted_suite_wire_ids, Some(vec![]));
+            assert!(matches!(
+                verify_signed_kem_refresh_response(
+                    &fresh,
+                    &empty,
+                    service.identity.device_id(),
+                    &responder_fingerprint,
+                    None
+                )
+                .await,
+                Err(crate::p2p::signed_kem_refresh::SignedKemRefreshError::RequestedKemUnavailable)
+            ));
+        }
 
         let mut untrusted_request = request.clone();
         untrusted_request.requester_device_id = "skr-tcp-untrusted-0001".to_string();

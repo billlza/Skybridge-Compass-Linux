@@ -101,6 +101,10 @@ struct SignedKemRefreshState {
     platform: Option<String>,
     #[serde(default)]
     os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permitted_suite_wire_ids: Option<Vec<u16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    q_periapt_auth_profile: Option<String>,
     authority_fingerprint: String,
     generation: u64,
     key_id: String,
@@ -114,11 +118,13 @@ fn legacy_signed_refresh_version() -> u32 {
     super::signed_kem_refresh::SKR1_VERSION
 }
 
-/// Cryptographically verified SKR-1 material ready for one atomic trust-store import.
+/// Cryptographically verified signed refresh material ready for one atomic trust-store import.
 pub(crate) struct VerifiedSignedKemRefresh {
     pub(crate) version: u32,
     pub(crate) platform: Option<String>,
     pub(crate) os_version: Option<String>,
+    pub(crate) permitted_suite_wire_ids: Option<Vec<u16>>,
+    pub(crate) q_periapt_auth_profile: Option<String>,
     pub(crate) trust_store_device_id: String,
     pub(crate) authority_fingerprint: String,
     pub(crate) generation: u64,
@@ -514,7 +520,7 @@ impl TrustStore {
         )
     }
 
-    /// Atomically merge a verified SKR-1 key set under the already pinned
+    /// Atomically merge a verified SKR key set under the already pinned
     /// protocol authority. This path cannot create trust or rotate authority.
     pub(crate) fn import_verified_signed_kem_refresh(
         &mut self,
@@ -530,9 +536,24 @@ impl TrustStore {
             refresh.kem_public_keys.keys().map(CryptoSuiteId::wire_id),
             refresh.platform.as_deref(),
             refresh.os_version.as_deref(),
+            refresh.permitted_suite_wire_ids.as_deref(),
+            refresh.q_periapt_auth_profile.as_deref(),
         ) {
             return Err(TrustError::Conflict(
                 "signed KEM refresh profile is invalid".to_string(),
+            ));
+        }
+        if refresh.version == super::signed_kem_refresh::SKR3_VERSION
+            && refresh
+                .kem_public_keys
+                .keys()
+                .any(CryptoSuiteId::requires_runtime_admission)
+            && !super::signed_kem_refresh::matches_local_q_profile(
+                refresh.q_periapt_auth_profile.as_deref(),
+            )
+        {
+            return Err(TrustError::Conflict(
+                "negotiated Q key no longer matches the active local policy".to_owned(),
             ));
         }
         for (suite, public_key) in &refresh.kem_public_keys {
@@ -555,6 +576,8 @@ impl TrustStore {
         let version = refresh.version;
         let platform = refresh.platform;
         let os_version = refresh.os_version;
+        let permitted_suite_wire_ids = refresh.permitted_suite_wire_ids;
+        let q_periapt_auth_profile = refresh.q_periapt_auth_profile;
         let refresh_device_id = refresh.trust_store_device_id;
         let authority_fingerprint = refresh.authority_fingerprint;
         let generation = refresh.generation;
@@ -608,6 +631,8 @@ impl TrustStore {
                         && (current.version != version
                             || current.platform != platform
                             || current.os_version != os_version
+                            || current.permitted_suite_wire_ids != permitted_suite_wire_ids
+                            || current.q_periapt_auth_profile != q_periapt_auth_profile
                             || current.key_id != key_id
                             || current.expires_at_unix_millis != expires_at_unix_millis
                             || current.kem_public_keys != kem_public_keys)
@@ -623,6 +648,8 @@ impl TrustStore {
                     version,
                     platform,
                     os_version,
+                    permitted_suite_wire_ids,
+                    q_periapt_auth_profile,
                     authority_fingerprint,
                     generation,
                     key_id,
@@ -635,7 +662,7 @@ impl TrustStore {
         )
     }
 
-    /// Highest imported SKR-1 generation still owned by the active authority.
+    /// Highest imported signed refresh generation still owned by the active authority.
     pub(crate) fn signed_kem_refresh_generation(&self, device_id: &str) -> Option<u64> {
         let peer = self.data.peers.get(device_id)?;
         if !peer.verified {
@@ -765,6 +792,8 @@ impl TrustStore {
             refresh.kem_public_keys.keys().copied(),
             refresh.platform.as_deref(),
             refresh.os_version.as_deref(),
+            refresh.permitted_suite_wire_ids.as_deref(),
+            refresh.q_periapt_auth_profile.as_deref(),
         ) {
             return result;
         }
@@ -781,6 +810,18 @@ impl TrustStore {
             };
             if !suite.is_negotiable() || !suite.is_pqc() || key.len() != expected {
                 return result;
+            }
+            if refresh.version == super::signed_kem_refresh::SKR3_VERSION
+                && suite.requires_runtime_admission()
+                && !super::signed_kem_refresh::matches_local_q_profile(
+                    refresh.q_periapt_auth_profile.as_deref(),
+                )
+            {
+                tracing::warn!(
+                    "Signed Q key ignored because its local policy binding has expired or changed"
+                );
+                result.remove(&suite);
+                continue;
             }
             validated_refresh.insert(suite, key.clone());
         }
@@ -1350,6 +1391,8 @@ mod tests {
 
         store
             .import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1371,6 +1414,8 @@ mod tests {
 
         store
             .import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1388,6 +1433,8 @@ mod tests {
         colliding_key[0] ^= 1;
         assert!(matches!(
             store.import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1402,6 +1449,8 @@ mod tests {
         ));
         assert!(matches!(
             store.import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1425,6 +1474,8 @@ mod tests {
         ));
         assert!(matches!(
             store.import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1448,6 +1499,8 @@ mod tests {
         ));
         assert!(matches!(
             store.import_verified_signed_kem_refresh(VerifiedSignedKemRefresh {
+                permitted_suite_wire_ids: None,
+                q_periapt_auth_profile: None,
                 version: 1,
                 platform: None,
                 os_version: None,
@@ -1512,6 +1565,66 @@ mod tests {
             Some(10),
             "expiry must not erase rollback protection"
         );
+    }
+
+    #[test]
+    fn negotiated_refresh_persists_only_the_authenticated_set_and_rejects_capability_rewrites() {
+        let dir = tempdir().unwrap();
+        let path = TrustStore::store_path_for_tests(dir.path());
+        let mut store = TrustStore {
+            path: path.clone(),
+            data: TrustStoreData::default(),
+        };
+        let id = "negotiated-refresh-peer";
+        let pin = "9".repeat(64);
+        let peer = PeerIdentity {
+            device_id: id.to_owned(),
+            public_key_fingerprint: pin.clone(),
+            signing_algorithm: SignatureAlgorithm::MlDsa65,
+            signing_public_key: vec![1; SignatureAlgorithm::MlDsa65.public_key_size()],
+            kem_public_key: Vec::new(),
+            platform: Platform::Ubuntu,
+            protocol_version: "2".to_owned(),
+        };
+        store
+            .commit_approved_peer(approved_transaction_with_keys(peer, HashMap::new()))
+            .unwrap();
+        let ml = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let material = vec![
+            0x32;
+            crate::crypto::suite::CryptoSuite::from_id(ml)
+                .kem
+                .public_key_size()
+                .unwrap()
+        ];
+        let expiry = current_unix_millis().unwrap() + 60_000;
+        let receipt = |ids| VerifiedSignedKemRefresh {
+            version: 3,
+            platform: Some("Ubuntu".to_owned()),
+            os_version: Some("24.04".to_owned()),
+            permitted_suite_wire_ids: Some(ids),
+            q_periapt_auth_profile: None,
+            trust_store_device_id: id.to_owned(),
+            authority_fingerprint: pin.clone(),
+            generation: 45,
+            key_id: "negotiated-45".to_owned(),
+            expires_at_unix_millis: expiry,
+            kem_public_keys: HashMap::from([(ml, material.clone())]),
+        };
+        store
+            .import_verified_signed_kem_refresh(receipt(vec![ml.wire_id()]))
+            .unwrap();
+        let mut reopened = TrustStore::load_at(path.clone()).unwrap();
+        assert_eq!(reopened.peer_kem_keys(id).get(&ml), Some(&material));
+        let before = fs::read(&path).unwrap();
+        for changed in [vec![], vec![0x0001], vec![0x0001, ml.wire_id()]] {
+            assert!(matches!(
+                reopened.import_verified_signed_kem_refresh(receipt(changed)),
+                Err(TrustError::Conflict(_))
+            ));
+        }
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(reopened.signed_kem_refresh_generation(id), Some(45));
     }
 
     #[test]

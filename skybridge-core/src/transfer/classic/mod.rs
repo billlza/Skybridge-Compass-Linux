@@ -94,7 +94,13 @@ impl Route {
             ));
         }
         let has = |name: &str| features.iter().any(|f| f.trim().eq_ignore_ascii_case(name));
-        let port = payload.file_transfer_port.filter(|_| has("file_transfer"));
+        let supports_port = match &carrier {
+            Carrier::Network(_) => true,
+            Carrier::Usb(link) => link.has_file_ports(),
+        };
+        let port = payload
+            .file_transfer_port
+            .filter(|_| supports_port && has("file_transfer"));
         Ok(Self {
             local_id: identity.device_id.clone(),
             local_signer: identity

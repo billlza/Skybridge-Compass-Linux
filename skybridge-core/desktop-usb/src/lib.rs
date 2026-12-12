@@ -140,9 +140,21 @@ impl UsbLink {
         self.open(9527, true).await
     }
 
+    /// Only a usbmux device can receive the ordinary advertised file port.
+    /// Android AOA currently accepts inbound MAIN streams only. Its outbound
+    /// audio-file capability is a separate protocol direction and purpose.
+    pub fn has_file_ports(&self) -> bool {
+        matches!(self.transport, Transport::Apple(_))
+    }
+
     /// Opens a separate file channel. The caller obtains this port from the
     /// encrypted identity exchange, never a hardware descriptor or IP route.
     pub async fn file(&self, port: u16) -> io::Result<UsbStream> {
+        if !self.has_file_ports() {
+            return Err(invalid(
+                "This USB endpoint does not accept ordinary file streams",
+            ));
+        }
         if port == 0 {
             return Err(invalid("file port cannot be zero"));
         }

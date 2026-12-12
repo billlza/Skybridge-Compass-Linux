@@ -107,17 +107,20 @@ impl Request {
             .map_err(io::Error::other)
     }
     pub fn verify(&self, bytes: &[u8]) -> io::Result<UsbPeer> {
+        self.verify_at(bytes, milliseconds()?)
+    }
+
+    fn verify_at(&self, bytes: &[u8], now: u64) -> io::Result<UsbPeer> {
         use ml_dsa::{
             EncodedSignature, EncodedVerifyingKey, MlDsa65, MlDsa87, Signature, VerifyingKey,
         };
         let Envelope { response } = serde_json::from_slice(bytes)
             .map_err(|_| invalid("invalid signed USB advertisement"))?;
         let id = &response.identity;
-        let now = milliseconds()?;
         if response.request != *self
             || self.version != 1
-            || self.issued_at_milliseconds > now + 5000
-            || self.issued_at_milliseconds + 30000 < now
+            || self.issued_at_milliseconds > now.saturating_add(5000)
+            || self.issued_at_milliseconds.saturating_add(30000) < now
             || response.name.is_empty()
             || response.name.len() > 128
             || response.name.chars().any(char::is_control)
@@ -173,6 +176,25 @@ impl Request {
 mod tests {
     use super::*;
     use ml_dsa::{Generate as _, MlDsa65, SigningKey, signature::Keypair as _};
+
+    // Generated from USBPeerDiscoveryResponse.signingData, with a disposable
+    // CryptoKit MLDSA65 key. The fixture contains only public material.
+    #[test]
+    fn swift_signed_advertisement_uses_the_same_bytes_and_time_window() {
+        let expected = Request {
+            issued_at_milliseconds: 1_800_000_000_000,
+            nonce: "82A689F1-B469-4068-93A7-6D42B401B263".into(),
+            version: 1,
+        };
+        let bytes = include_bytes!("apple-usb-v1.json");
+        let now = expected.issued_at_milliseconds;
+        let peer = expected.verify_at(bytes, now + 30_000).unwrap();
+        assert_eq!(peer.name, "Tablet / 平板");
+        assert_eq!(peer.device, "3e1c4280-9f35-4b37-aebb-e55524b80bad");
+        assert!(expected.verify_at(bytes, now - 5000).is_ok());
+        assert!(expected.verify_at(bytes, now - 5001).is_err());
+        assert!(expected.verify_at(bytes, now + 30_001).is_err());
+    }
 
     #[test]
     fn apple_discovery_is_bound_to_the_fresh_challenge_and_exact_key() {

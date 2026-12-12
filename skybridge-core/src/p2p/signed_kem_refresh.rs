@@ -1,4 +1,4 @@
-//! Apple-compatible SKR-1 signed LAN KEM refresh.
+//! Apple-compatible SKR-1, SKR-2 and SKR-3 signed LAN and cable KEM refresh.
 //!
 //! Q-Periapt is intentionally a no-fallback handshake. An already trusted peer
 //! may therefore need its current `0x0012` public key before MessageA can be
@@ -29,6 +29,9 @@ use crate::crypto::signature::{
 use crate::crypto::suite::{CryptoSuite, CryptoSuiteId};
 use crate::device_id::is_valid_legacy_remote_device_id;
 
+mod negotiation;
+pub(super) use negotiation::matches_local_q_profile;
+pub(crate) const SKR3_VERSION: u32 = 3;
 pub(crate) const SKR1_VERSION: u32 = 1;
 pub(crate) const SKR2_Q_VERSION: u32 = 2;
 const SKR1_REQUEST_MAXIMUM_AGE: Duration = Duration::from_secs(120);
@@ -78,10 +81,17 @@ pub(super) fn valid_signed_refresh_profile(
     suites: impl IntoIterator<Item = u16>,
     platform: Option<&str>,
     os_version: Option<&str>,
+    permitted: Option<&[u16]>,
+    profile: Option<&str>,
 ) -> bool {
     let suites: Vec<_> = suites.into_iter().collect();
     let q = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65.wire_id();
     match version {
+        SKR3_VERSION => permitted.is_some_and(|ids| {
+            negotiation::capabilities(ids, platform, os_version, profile, true)
+                && suites.iter().all(|id| ids.contains(id))
+        }),
+        _ if permitted.is_some() || profile.is_some() => false,
         SKR1_VERSION => !suites.contains(&q) && platform.is_none() && os_version.is_none(),
         SKR2_Q_VERSION => {
             suites == [q] && super::qperiapt_peer_app_platform_is_eligible(platform, os_version)
@@ -130,6 +140,9 @@ impl KemRefreshRequestPayload {
         let mut nonce = vec![0u8; SKR1_NONCE_BYTES];
         rand::rng().fill(nonce.as_mut_slice());
         let mut request = Self {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: if q_only { SKR2_Q_VERSION } else { SKR1_VERSION },
             requester_device_id: identity.device_id().to_string(),
             target_device_id: target_device_id.to_string(),
@@ -150,6 +163,41 @@ impl KemRefreshRequestPayload {
             nonce,
             sent_at: SwiftDateSeconds::from_unix_millis(sent_at_millis),
         };
+        request.policy_hash_hex = Some(request.expected_policy_hash_hex());
+        request.validate(current_unix_millis()?)?;
+        Ok(request)
+    }
+
+    /// Construct a single negotiated request for a current USB peer. Never retry
+    /// a signed failure as an older version or with a less restrictive policy.
+    #[cfg(unix)]
+    pub(crate) fn negotiated_usb(
+        identity: &LocalIdentity,
+        target: &str,
+        pin: &str,
+        policy: super::ConnectionSecurityPolicy,
+        endpoint: String,
+    ) -> Result<Self, SignedKemRefreshError> {
+        let inventory = negotiation::Inventory::capture(
+            identity,
+            identity.primary_signing_algorithm(),
+            policy,
+        )?;
+        if inventory.ids.is_empty() {
+            return Err(SignedKemRefreshError::RequestedKemUnavailable);
+        }
+        let mut request = Self::pinned_request(
+            identity,
+            target,
+            pin,
+            inventory.ids == [negotiation::Q],
+            Some(endpoint),
+        )?;
+        request.version = SKR3_VERSION;
+        request.platform = Some(inventory.platform);
+        request.os_version = Some(inventory.version);
+        request.q_periapt_auth_profile = inventory.profile;
+        request.requested_suite_wire_ids = inventory.ids;
         request.policy_hash_hex = Some(request.expected_policy_hash_hex());
         request.validate(current_unix_millis()?)?;
         Ok(request)
@@ -183,9 +231,7 @@ impl KemRefreshRequestPayload {
     }
 
     fn canonical_preimage_at(&self, sent_at_millis: i64) -> Vec<u8> {
-        let mut suite_ids = self.requested_suite_wire_ids.clone();
-        suite_ids.sort_unstable();
-        let fields = [
+        let mut fields = vec![
             ("domain", format!("SkyBridge-SKR-{}-Request", self.version)),
             ("version", self.version.to_string()),
             (
@@ -208,11 +254,7 @@ impl KemRefreshRequestPayload {
             ),
             (
                 "requestedSuiteWireIds",
-                suite_ids
-                    .iter()
-                    .map(|wire_id| format!("0x{wire_id:04X}"))
-                    .collect::<Vec<_>>()
-                    .join(","),
+                negotiation::canonical_ids(&self.requested_suite_wire_ids),
             ),
             (
                 "policyRequirePQC",
@@ -235,6 +277,16 @@ impl KemRefreshRequestPayload {
             ("nonce", BASE64_STANDARD.encode(&self.nonce)),
             ("sentAtMs", sent_at_millis.to_string()),
         ];
+        if self.version == SKR3_VERSION {
+            fields.extend([
+                ("platform", self.platform.clone().unwrap_or_default()),
+                ("osVersion", self.os_version.clone().unwrap_or_default()),
+                (
+                    "qPeriaptAuthProfile",
+                    self.q_periapt_auth_profile.clone().unwrap_or_default(),
+                ),
+            ]);
+        }
         canonical_line_encoding(&fields)
     }
 
@@ -246,7 +298,26 @@ impl KemRefreshRequestPayload {
         &self,
         now_unix_millis: i64,
     ) -> Result<Vec<CryptoSuiteId>, SignedKemRefreshError> {
-        if !matches!(self.version, SKR1_VERSION | SKR2_Q_VERSION) {
+        if self.version == SKR3_VERSION {
+            if !negotiation::capabilities(
+                &self.requested_suite_wire_ids,
+                self.platform.as_deref(),
+                self.os_version.as_deref(),
+                self.q_periapt_auth_profile.as_deref(),
+                false,
+            ) {
+                return Err(SignedKemRefreshError::InvalidRequest(
+                    "invalid negotiated capabilities",
+                ));
+            }
+        } else if self.platform.is_some()
+            || self.os_version.is_some()
+            || self.q_periapt_auth_profile.is_some()
+        {
+            return Err(SignedKemRefreshError::InvalidRequest(
+                "unsigned negotiation metadata",
+            ));
+        } else if !matches!(self.version, SKR1_VERSION | SKR2_Q_VERSION) {
             return Err(SignedKemRefreshError::InvalidRequest("unsupported version"));
         }
         let requester = normalized_device_id(&self.requester_device_id).ok_or(
@@ -425,7 +496,7 @@ impl SignedKemRefreshPayload {
                     .unwrap_or_default(),
             ),
         ];
-        if self.version == SKR2_Q_VERSION {
+        if matches!(self.version, SKR2_Q_VERSION | SKR3_VERSION) {
             fields.push((
                 "platform",
                 normalized_token(self.platform.as_deref().unwrap_or("")).unwrap_or_default(),
@@ -435,6 +506,16 @@ impl SignedKemRefreshPayload {
                 normalized_token(self.os_version.as_deref().unwrap_or("")).unwrap_or_default(),
             ));
         }
+        if self.version == SKR3_VERSION {
+            let ids = self.permitted_suite_wire_ids.as_deref().ok_or(
+                SignedKemRefreshError::InvalidResponse("missing permitted suite list"),
+            )?;
+            fields.push(("permittedSuiteWireIds", negotiation::canonical_ids(ids)));
+            fields.push((
+                "qPeriaptAuthProfile",
+                self.q_periapt_auth_profile.clone().unwrap_or_default(),
+            ));
+        }
         Ok(canonical_line_encoding(&fields))
     }
 }
@@ -442,6 +523,7 @@ impl SignedKemRefreshPayload {
 pub(crate) async fn make_signed_kem_refresh_response(
     request: &KemRefreshRequestPayload,
     identity: &LocalIdentity,
+    policy: super::ConnectionSecurityPolicy,
 ) -> Result<SignedKemRefreshPayload, SignedKemRefreshError> {
     let now_millis = current_unix_millis()?;
     let requested_suites = request.validate(now_millis)?;
@@ -478,40 +560,81 @@ pub(crate) async fn make_signed_kem_refresh_response(
         ));
     }
 
+    let mut permitted_suite_wire_ids = None;
+    let mut q_periapt_auth_profile = None;
+    let (platform, os_version, selected) = if request.version == SKR3_VERSION {
+        let inventory =
+            negotiation::Inventory::capture(identity, signing_authority.algorithm, policy)?;
+        let ids = negotiation::intersection(request, &inventory.ids, inventory.profile.as_deref());
+        permitted_suite_wire_ids = Some(inventory.ids);
+        q_periapt_auth_profile = inventory.profile;
+        let selected = requested_suites
+            .into_iter()
+            .filter(|suite| ids.contains(&suite.wire_id()))
+            .collect();
+        (Some(inventory.platform), Some(inventory.version), selected)
+    } else {
+        let (platform, version) = if request.version == SKR2_Q_VERSION {
+            if signing_authority.algorithm != SignatureAlgorithm::MlDsa65 {
+                return Err(SignedKemRefreshError::TargetAuthorityMismatch);
+            }
+            let version = super::qperiapt_local_platform_string()
+                .map_err(|_| SignedKemRefreshError::RequestedKemUnavailable)?;
+            (Some("Ubuntu".to_string()), Some(version))
+        } else {
+            (None, None)
+        };
+        let advertised = super::driver::HandshakeDriver::runtime_advertised_crypto_suites();
+        let allowed = policy
+            .local_crypto_suite_policy
+            .control_path_suite_allowlist();
+        let selected: Vec<_> = requested_suites
+            .into_iter()
+            .filter(|suite| {
+                advertised.contains(suite)
+                    && allowed.contains(suite)
+                    && policy.handshake.allows_suite(*suite)
+                    && identity.supports_suite(*suite)
+            })
+            .collect();
+        if selected.is_empty() {
+            return Err(SignedKemRefreshError::RequestedKemUnavailable);
+        }
+        (platform, version, selected)
+    };
+    let mut kem_public_keys = Vec::new();
+    for suite in selected {
+        let key_share = identity
+            .key_share_for_suite(suite)
+            .ok_or(SignedKemRefreshError::RequestedKemUnavailable)?;
+        kem_public_keys.push(KemPublicKeyInfo {
+            suite_wire_id: suite.wire_id(),
+            public_key: key_share.public_key,
+        });
+    }
+    let kem_public_keys = normalized_kem_public_keys(&kem_public_keys);
     match admission_gate_begin(
         &request_hash,
         &request.requester_device_id,
         &requester_fingerprint,
     )? {
-        AdmissionDecision::Cached(payload) => return Ok(*payload),
+        AdmissionDecision::Cached(payload) => {
+            if payload.protocol_identity_fingerprint != signing_authority.fingerprint
+                || payload.kem_public_keys != kem_public_keys
+                || payload.platform != platform
+                || payload.os_version != os_version
+                || payload.permitted_suite_wire_ids != permitted_suite_wire_ids
+                || payload.q_periapt_auth_profile != q_periapt_auth_profile
+                || payload
+                    .expires_at
+                    .unix_millis()
+                    .is_none_or(|expiry| expiry <= now_millis)
+            {
+                return Err(SignedKemRefreshError::RequestReplay);
+            }
+            return Ok(*payload);
+        }
         AdmissionDecision::Allowed => {}
-    }
-
-    let (platform, os_version) = if request.version == SKR2_Q_VERSION {
-        if signing_authority.algorithm != SignatureAlgorithm::MlDsa65 {
-            return Err(SignedKemRefreshError::TargetAuthorityMismatch);
-        }
-        let local_version = super::qperiapt_local_platform_string()
-            .map_err(|_| SignedKemRefreshError::RequestedKemUnavailable)?;
-        (Some("Ubuntu".to_string()), Some(local_version))
-    } else {
-        (None, None)
-    };
-    let mut kem_public_keys = Vec::new();
-    for suite in requested_suites {
-        if suite.requires_runtime_admission() && !super::qperiapt_is_enabled_for_local_runtime() {
-            continue;
-        }
-        if let Some(key_share) = identity.key_share_for_suite(suite) {
-            kem_public_keys.push(KemPublicKeyInfo {
-                suite_wire_id: suite.wire_id(),
-                public_key: key_share.public_key,
-            });
-        }
-    }
-    let kem_public_keys = normalized_kem_public_keys(&kem_public_keys);
-    if kem_public_keys.is_empty() {
-        return Err(SignedKemRefreshError::RequestedKemUnavailable);
     }
     let expires_at_millis = now_millis
         .checked_add(duration_millis_i64(SKR1_RESPONSE_VALIDITY)?)
@@ -542,6 +665,8 @@ pub(crate) async fn make_signed_kem_refresh_response(
         bonjour_endpoint_digest: request.bonjour_endpoint_digest.clone(),
         platform,
         os_version,
+        permitted_suite_wire_ids,
+        q_periapt_auth_profile,
         signature: Vec::new(),
     };
     let provider = signing_crypto_provider(signing_authority.algorithm)?;
@@ -648,7 +773,10 @@ async fn verify_signed_kem_refresh_response_at(
             "protocol identity fingerprint does not match its public key",
         ));
     }
-    if !authority_fingerprint.eq_ignore_ascii_case(pinned_protocol_identity_fingerprint) {
+    if !authority_fingerprint.eq_ignore_ascii_case(pinned_protocol_identity_fingerprint)
+        || normalized_fingerprint(request.target_protocol_identity_fingerprint.as_deref())
+            .is_some_and(|pin| pin != authority_fingerprint)
+    {
         return Err(SignedKemRefreshError::ResponseAuthorityMismatch);
     }
     if response.request_nonce != request.nonce {
@@ -696,7 +824,14 @@ async fn verify_signed_kem_refresh_response_at(
         response.kem_public_keys.iter().map(|key| key.suite_wire_id),
         response.platform.as_deref(),
         response.os_version.as_deref(),
-    ) || (response.version == SKR2_Q_VERSION && algorithm != SignatureAlgorithm::MlDsa65)
+        response.permitted_suite_wire_ids.as_deref(),
+        response.q_periapt_auth_profile.as_deref(),
+    ) || ((response.version == SKR2_Q_VERSION
+        || response
+            .permitted_suite_wire_ids
+            .as_deref()
+            .is_some_and(|ids| ids.contains(&negotiation::Q)))
+        && algorithm != SignatureAlgorithm::MlDsa65)
         || normalized_token(response.bonjour_endpoint_digest.as_deref().unwrap_or(""))
             != normalized_token(request.bonjour_endpoint_digest.as_deref().unwrap_or(""))
     {
@@ -704,12 +839,12 @@ async fn verify_signed_kem_refresh_response_at(
             "signed Q profile or endpoint binding is invalid",
         ));
     }
-    if response.version == SKR2_Q_VERSION
+    if matches!(response.version, SKR2_Q_VERSION | SKR3_VERSION)
         && (expires_at > sent_at.saturating_add(300_000)
             || sent_at > now_millis.saturating_add(30_000))
     {
         return Err(SignedKemRefreshError::InvalidResponse(
-            "Q validity window exceeds bounds",
+            "signed validity window exceeds bounds",
         ));
     }
     let normalized_keys = normalized_kem_public_keys(&response.kem_public_keys);
@@ -718,7 +853,16 @@ async fn verify_signed_kem_refresh_response_at(
             "duplicate or empty KEM key",
         ));
     }
-    if normalized_keys.is_empty() {
+    if let Some(ids) = response.permitted_suite_wire_ids.as_deref() {
+        let mut expected =
+            negotiation::intersection(request, ids, response.q_periapt_auth_profile.as_deref());
+        expected.sort_unstable();
+        if !normalized_keys.iter().map(|k| k.suite_wire_id).eq(expected) {
+            return Err(SignedKemRefreshError::InvalidResponse(
+                "incomplete negotiated key set",
+            ));
+        }
+    } else if normalized_keys.is_empty() {
         return Err(SignedKemRefreshError::InvalidResponse(
             "KEM key list is empty",
         ));
@@ -755,8 +899,14 @@ async fn verify_signed_kem_refresh_response_at(
     {
         return Err(SignedKemRefreshError::InvalidSignature);
     }
+    if kem_public_keys.is_empty() {
+        // Authenticate a negative answer too. Do not install an empty key set.
+        return Err(SignedKemRefreshError::RequestedKemUnavailable);
+    }
     Ok(VerifiedSignedKemRefresh {
         version: response.version,
+        permitted_suite_wire_ids: response.permitted_suite_wire_ids.clone(),
+        q_periapt_auth_profile: response.q_periapt_auth_profile.clone(),
         platform: response.platform.clone(),
         os_version: response.os_version.clone(),
         trust_store_device_id: trust_store_device_id.to_string(),
@@ -796,7 +946,10 @@ pub(crate) fn diagnostic_failure(
         .unix_millis()
         .map(|sent_at_millis| sha256_hex(&request.canonical_preimage_at(sent_at_millis)));
     KemRefreshFailurePayload {
-        version: SKR1_VERSION,
+        version: match request.version {
+            SKR2_Q_VERSION | SKR3_VERSION => request.version,
+            _ => SKR1_VERSION,
+        },
         requester_device_id: request.requester_device_id.clone(),
         target_device_id: request.target_device_id.clone(),
         stage: "kem_refresh".to_string(),
@@ -1162,9 +1315,204 @@ mod tests {
         (0u8..24).collect()
     }
 
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        vectors: Vec<Vector>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Vector {
+        name: String,
+        request: KemRefreshRequestPayload,
+        response: SignedKemRefreshPayload,
+        request_hash_hex: String,
+        response_hash_hex: String,
+        selected_suite_wire_id: Option<u16>,
+    }
+    fn apple_skr3() -> Vectors {
+        serde_json::from_str(include_str!("../../tests/fixtures/skr3-golden.json")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn desktop_skr3_matches_the_six_apple_negotiation_vectors() {
+        let cases = apple_skr3();
+        assert_eq!(cases.vectors.len(), 6);
+        for vector in cases.vectors {
+            let (request, response) = (vector.request, vector.response);
+            let now = request.sent_at.unix_millis().unwrap();
+            request.validate(now).unwrap();
+            assert_eq!(
+                request.canonical_hash_hex().unwrap(),
+                vector.request_hash_hex,
+                "{}",
+                vector.name
+            );
+            let preimage = response.signature_preimage().unwrap();
+            assert_eq!(
+                sha256_hex(&preimage),
+                vector.response_hash_hex,
+                "{}",
+                vector.name
+            );
+            assert!(
+                verify_with_algorithm(
+                    SignatureAlgorithm::MlDsa65,
+                    &preimage,
+                    &response.signature,
+                    &response.protocol_identity_public_key
+                )
+                .await
+                .unwrap()
+            );
+            let result = verify_signed_kem_refresh_response_at(
+                &request,
+                &response,
+                &response.device_id,
+                &response.protocol_identity_fingerprint,
+                None,
+                now,
+            )
+            .await;
+            if let Some(expected) = vector.selected_suite_wire_id {
+                let admitted = result.unwrap();
+                let best = [0x0012, 0x0001, 0x0101].into_iter().find(|id| {
+                    admitted
+                        .kem_public_keys
+                        .keys()
+                        .any(|key| key.wire_id() == *id)
+                });
+                assert_eq!(best, Some(expected));
+            } else {
+                assert!(
+                    matches!(result, Err(SignedKemRefreshError::RequestedKemUnavailable)),
+                    "{} must authenticate and decline an empty key set",
+                    vector.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiation_authenticates_denials_and_rejects_incomplete_or_unsorted_keys() {
+        let mut vectors = apple_skr3().vectors;
+        for vector in &mut vectors {
+            let r = &vector.request;
+            let reply = &mut vector.response;
+            let now = r.sent_at.unix_millis().unwrap();
+            let pin = reply.protocol_identity_fingerprint.clone();
+            let mut damaged = reply.clone();
+            damaged.signature[0] ^= 1;
+            assert!(matches!(
+                verify_signed_kem_refresh_response_at(
+                    r,
+                    &damaged,
+                    &reply.device_id,
+                    &pin,
+                    None,
+                    now
+                )
+                .await,
+                Err(SignedKemRefreshError::InvalidSignature)
+            ));
+            if !reply.kem_public_keys.is_empty() {
+                let mut partial = reply.clone();
+                partial.kem_public_keys.remove(0);
+                assert!(matches!(
+                    verify_signed_kem_refresh_response_at(
+                        r,
+                        &partial,
+                        &reply.device_id,
+                        &pin,
+                        None,
+                        now
+                    )
+                    .await,
+                    Err(SignedKemRefreshError::InvalidResponse(
+                        "incomplete negotiated key set"
+                    ))
+                ));
+            }
+            if reply.permitted_suite_wire_ids.as_ref().unwrap().len() > 1 {
+                let before = reply.signature_preimage().unwrap();
+                reply.permitted_suite_wire_ids.as_mut().unwrap().reverse();
+                // Canonical sorting cannot legitimize a malformed wire array.
+                assert_eq!(reply.signature_preimage().unwrap(), before);
+                assert!(matches!(
+                    verify_signed_kem_refresh_response_at(
+                        r,
+                        reply,
+                        &reply.device_id,
+                        &pin,
+                        None,
+                        now
+                    )
+                    .await,
+                    Err(SignedKemRefreshError::InvalidResponse(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_versions_reject_unsigned_extensions_and_v3_requires_canonical_metadata() {
+        let (mut request, mut response, pin, _) = signed_response_fixture().await;
+        let now = request.sent_at.unix_millis().unwrap();
+        response.permitted_suite_wire_ids = Some(request.requested_suite_wire_ids.clone());
+        assert!(matches!(
+            verify_signed_kem_refresh_response_at(
+                &request,
+                &response,
+                &response.device_id,
+                &pin,
+                None,
+                now
+            )
+            .await,
+            Err(SignedKemRefreshError::InvalidResponse(_))
+        ));
+        request.os_version = Some("24.04".to_owned());
+        assert!(request.validate(now).is_err());
+        let vector = apple_skr3().vectors.remove(0).request;
+        let now = vector.sent_at.unix_millis().unwrap();
+        for value in [
+            "",
+            " 22.04",
+            "Ubuntu=24.04",
+            "24\n04",
+            "24\u{7f}04",
+            &"😀".repeat(129),
+        ] {
+            let mut malformed = vector.clone();
+            malformed.os_version = Some(value.into());
+            assert!(malformed.validate(now).is_err());
+        }
+        let profile = vector.q_periapt_auth_profile.as_ref().unwrap();
+        for bad in [
+            None,
+            Some(profile.replace("/7/", "/07/")),
+            Some(profile.replace('1', "A")),
+            Some(profile.replace("/7/", "/18446744073709551616/")),
+        ] {
+            let mut malformed = vector.clone();
+            malformed.q_periapt_auth_profile = bad;
+            assert!(malformed.validate(now).is_err());
+        }
+        let mut downgraded = vector.clone();
+        downgraded.platform = Some("Ubuntu".to_owned());
+        downgraded.os_version = Some("20.04".to_owned());
+        assert!(downgraded.validate(now).is_err());
+        downgraded.requested_suite_wire_ids = vec![0x0101];
+        assert!(downgraded.validate(now).is_err());
+        downgraded.q_periapt_auth_profile = None;
+        assert!(downgraded.validate(now).is_ok());
+    }
+
     #[test]
     fn apple_android_policy_and_request_golden_vectors_match() {
         let request = KemRefreshRequestPayload {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: 1,
             requester_device_id: "id:android-1".to_string(),
             target_device_id: "id:mac-1".to_string(),
@@ -1269,6 +1617,8 @@ mod tests {
     #[test]
     fn apple_android_signed_response_preimage_golden_vector_matches() {
         let response = SignedKemRefreshPayload {
+            permitted_suite_wire_ids: None,
+            q_periapt_auth_profile: None,
             version: 1,
             device_id: "id:mac-1".to_string(),
             aliases: vec!["id:mac-1".to_string(), "bonjour:mac@local.".to_string()],
@@ -1312,6 +1662,9 @@ mod tests {
     fn request_validation_rejects_fallback_legacy_and_delimiter_injection() {
         let now = 1_700_000_000_000;
         let mut request = KemRefreshRequestPayload {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: SKR2_Q_VERSION,
             requester_device_id: "requester-device-0001".to_string(),
             target_device_id: "target-device-0000001".to_string(),
@@ -1395,6 +1748,9 @@ mod tests {
             compute_authoritative_public_key_fingerprint(algorithm, &protocol_public_key);
         let now = current_unix_millis().expect("current time");
         let mut request = KemRefreshRequestPayload {
+            platform: None,
+            os_version: None,
+            q_periapt_auth_profile: None,
             version: SKR1_VERSION,
             requester_device_id: "requester-device-0001".to_string(),
             target_device_id: identity.device_id().to_string(),
@@ -1419,6 +1775,8 @@ mod tests {
             public_key: kem_public_key.clone(),
         }];
         let mut response = SignedKemRefreshPayload {
+            permitted_suite_wire_ids: None,
+            q_periapt_auth_profile: None,
             version: SKR1_VERSION,
             device_id: identity.device_id().to_string(),
             aliases: Vec::new(),
