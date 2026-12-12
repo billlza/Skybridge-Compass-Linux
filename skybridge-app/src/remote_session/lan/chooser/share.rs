@@ -2,15 +2,45 @@ use super::super::sharing::{Decision, Invite, Prompt};
 use super::*;
 use skybridge_core::p2p::LanDirectPublication;
 
+#[derive(Clone)]
+pub(super) struct Viewer {
+    pub(super) entry: Arc<Entry>,
+    id: String,
+    fingerprint: String,
+}
+
 impl Controller {
     pub(crate) fn bind_sharing(&self, listener: Option<Arc<LanDirectPublication>>) {
         let (Some(page), Some(listener)) = (self.0.page.upgrade(), listener) else {
             return;
         };
+        let manage =
+            gtk::Button::with_label(tr("管理观看设备", "Manage viewers", "閲覧端末を管理"));
+        manage.set_visible(false);
+        page.session_controls.append(&manage);
+        let controller = self.clone();
+        let invitations = listener.clone();
+        manage.connect_clicked(move |_| {
+            if controller.0.choosing.replace(true) {
+                return;
+            }
+            let ui = controller.clone();
+            let invitations = invitations.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let result = ui.manage(invitations).await;
+                ui.0.choosing.set(false);
+                if let Err(e) = result {
+                    ui.share_error(&e);
+                }
+            });
+        });
         let controller = self.clone();
         page.share_desktop.connect_clicked(move |_| {
-            if let Some(active) = controller.0.host.borrow().as_ref() {
-                active.local_departure.send_replace(true);
+            if !controller.0.hosts.borrow().is_empty() {
+                controller.0.generation.set(Uuid::new_v4());
+                for active in controller.0.hosts.borrow().iter() {
+                    active.entry.local_departure.send_replace(true);
+                }
                 return;
             }
             if controller.0.choosing.replace(true) {
@@ -35,7 +65,9 @@ impl Controller {
             if ui.backend.registry.stopped.load(Ordering::Acquire) {
                 return glib::ControlFlow::Break;
             }
-            let active = ui.host.borrow().is_some();
+            let active = !ui.hosts.borrow().is_empty();
+            manage.set_visible(active);
+            manage.set_sensitive(!ui.choosing.get());
             let available = ui
                 .backend
                 .settings
@@ -47,6 +79,134 @@ impl Controller {
             page.share_desktop.set_visible(active || available);
             glib::ControlFlow::Continue
         });
+    }
+
+    async fn manage(&self, listener: Arc<LanDirectPublication>) -> Result<(), String> {
+        let ui = &self.0;
+        let parent = ui.parent.upgrade().ok_or("window closed")?;
+        let generation = ui.generation.get();
+        if !self.current_account(generation) {
+            return Err("the local account changed".into());
+        }
+        let choices: Vec<_> = ui
+            .hosts
+            .borrow()
+            .iter()
+            .map(|view| {
+                (
+                    view.clone(),
+                    ui.backend.registry.hosts.intent(view.entry.token),
+                )
+            })
+            .collect();
+        if choices.is_empty() {
+            return Ok(());
+        }
+        let labels = gtk::StringList::new(&[]);
+        for (view, _) in &choices {
+            labels.append(&view.entry.session);
+        }
+        let select = gtk::DropDown::new(Some(labels), None::<gtk::Expression>);
+        select.update_property(&[gtk::accessible::Property::Label(tr(
+            "观看设备",
+            "Viewer",
+            "閲覧端末",
+        ))]);
+        select.set_hexpand(true);
+        let identity = gtk::Label::new(None);
+        identity.set_wrap(true);
+        identity.set_wrap_mode(gtk::pango::WrapMode::Char);
+        identity.set_xalign(0.);
+        let fields = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        fields.append(&select);
+        fields.append(&identity);
+        let dialog=adw::AlertDialog::builder()
+            .heading(tr("管理观看设备","Manage viewers","閲覧端末を管理"))
+            .body(tr(
+                "最多两台设备可同时观看。移交控制会先让原控制端退回仅查看。停止共享只断开所选设备。",
+                "Up to two devices can watch. Transferring control returns the previous controller to view only. Stop sharing disconnects the selected viewer.",
+                "同時に閲覧できるのは 2 台までです。操作権を移すと、元の端末は閲覧のみに戻ります。共有の停止は選択した端末にのみ適用されます。"))
+            .extra_child(&fields).build();
+        dialog.add_response("close", tr("关闭", "Close", "閉じる"));
+        if choices.len() < host_access::LIMIT && ui.backend.registry.hosts.can_invite() {
+            dialog.add_response(
+                "invite",
+                tr("再邀请一台", "Invite another", "別の端末を招待"),
+            );
+        }
+        dialog.add_response("change", tr("移交控制", "Transfer control", "操作権を移す"));
+        dialog.add_response("stop", tr("停止共享", "Stop sharing", "共有を停止"));
+        dialog.set_response_appearance("change", adw::ResponseAppearance::Destructive);
+        dialog.set_response_appearance("stop", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("close");
+        dialog.set_default_response(Some("close"));
+        let update = {
+            let weak_dialog = dialog.downgrade();
+            let choices = choices.clone();
+            move |select: &gtk::DropDown| {
+                let Some(dialog) = weak_dialog.upgrade() else {
+                    return;
+                };
+                let Some((view, intent)) = choices.get(select.selected() as usize) else {
+                    dialog.set_response_enabled("change", false);
+                    dialog.set_response_enabled("stop", false);
+                    return;
+                };
+                let change = match intent {
+                    Some(plan) if !plan.grant => tr("收回控制", "Reclaim control", "操作権を戻す"),
+                    Some(plan) if plan.clipboard => tr(
+                        "移交控制和剪贴板",
+                        "Transfer control and clipboard",
+                        "操作権とクリップボードを移す",
+                    ),
+                    _ => tr("移交控制", "Transfer control", "操作権を移す"),
+                };
+                dialog.set_response_label("change", change);
+                dialog.set_response_enabled("change", intent.is_some());
+                dialog.set_response_enabled("stop", true);
+                let status = view.entry.snapshot.lock().status.clone();
+                identity.set_text(&format!("{status}\n{}\n{}", view.id, view.fingerprint));
+            }
+        };
+        update(&select);
+        select.connect_selected_notify(update);
+        let choice = dialog.choose_future(Some(&parent)).await;
+        if choice == "close" {
+            return Ok(());
+        }
+        if !self.current_account(generation) {
+            return Err("the local account changed".into());
+        }
+        if choice == "invite" {
+            return self.choose_viewer(listener).await;
+        }
+        let (view, selection) = choices
+            .get(select.selected() as usize)
+            .ok_or("the selected viewer has gone")?;
+        if !ui
+            .hosts
+            .borrow()
+            .iter()
+            .any(|v| v.entry.token == view.entry.token)
+        {
+            return Err("the selected viewer has gone".into());
+        }
+        match choice.as_str() {
+            "stop" => {
+                view.entry.local_departure.send_replace(true);
+                Ok(())
+            }
+            "change" => {
+                let plan = selection.ok_or("the selected device was not approved for control")?;
+                let pool = ui.backend.registry.hosts.clone();
+                ui.backend
+                    .runtime
+                    .spawn(async move { pool.transfer(plan).await })
+                    .await
+                    .map_err(|e| format!("the desktop handoff worker ended: {e}"))?
+            }
+            _ => Err("unrecognized viewer action".into()),
+        }
     }
 
     fn share_error(&self, reason: &str) {
@@ -84,6 +244,15 @@ impl Controller {
             .into());
         }
         let parent = ui.parent.upgrade().ok_or("window closed")?;
+        if ui.hosts.borrow().len() >= host_access::LIMIT || !ui.backend.registry.hosts.can_invite()
+        {
+            return Err(tr(
+                "请等待当前邀请结束或先断开一名观看者。",
+                "Finish the pending invitation or disconnect a viewer first.",
+                "招待が完了するまで待つか、閲覧端末を切断してください。",
+            )
+            .into());
+        }
         let settings = ui.backend.settings.require_current()?;
         if !settings.remote_desktop.allow_screen_sharing || !settings.network.enable_mdns {
             return Err(tr(
@@ -97,7 +266,7 @@ impl Controller {
         let routes = listener.options(&name).map_err(|e| e.to_string())?;
         let candidates = ui.backend.devices.borrow().clone();
         let service = ui.backend.service.clone();
-        let viewers = ui
+        let mut viewers = ui
             .backend
             .runtime
             .spawn_blocking(move || service.paired_desktop_viewers(candidates))
@@ -107,6 +276,7 @@ impl Controller {
         if !self.current_account(generation) {
             return Err("the local account changed".into());
         }
+        viewers.retain(|peer| !ui.backend.registry.hosts.has_peer(&peer.device_id));
         if viewers.is_empty() {
             return Err(tr(
                 "请先在附近设备中配对并核对验证码。",
@@ -218,6 +388,12 @@ impl Controller {
         if !self.current_account(generation) {
             return Err("the local account changed".into());
         }
+        if !ui.backend.registry.hosts.can_invite()
+            || ui.backend.registry.hosts.has_peer(&viewer.device_id)
+            || ui.hosts.borrow().len() >= host_access::LIMIT
+        {
+            return Err("the selected viewer or desktop availability changed".into());
+        }
         self.begin_share(
             Invite {
                 listener,
@@ -251,11 +427,18 @@ impl Controller {
                 "一時的な招待を開始中",
             ),
         );
-        ui.host.replace(Some(entry.clone()));
+        ui.hosts.borrow_mut().push(Viewer {
+            entry: entry.clone(),
+            id: id.clone(),
+            fingerprint: fp.clone(),
+        });
         if let Some(page) = ui.page.upgrade() {
             page.share_desktop.add_css_class("destructive-action");
-            page.share_desktop
-                .set_label(tr("停止共享", "Stop sharing", "共有を停止"));
+            page.share_desktop.set_label(tr(
+                "停止全部共享",
+                "Stop all sharing",
+                "すべての共有を停止",
+            ));
         }
         let (tx, rx) = oneshot::channel();
         let task = ui.backend.runtime.spawn(ui.backend.clone().share(
@@ -279,17 +462,14 @@ impl Controller {
                 .map_err(|e| format!("desktop worker stopped: {e}"))
                 .and_then(|out| out);
             entry.closed.store(true, Ordering::Release);
-            if controller
+            controller
                 .0
-                .host
-                .borrow()
-                .as_ref()
-                .is_none_or(|e| e.token != entry.token)
+                .hosts
+                .borrow_mut()
+                .retain(|v| v.entry.token != entry.token);
+            if controller.0.hosts.borrow().is_empty()
+                && let Some(page) = controller.0.page.upgrade()
             {
-                return;
-            }
-            controller.0.host.take();
-            if let Some(page) = controller.0.page.upgrade() {
                 page.share_desktop.remove_css_class("destructive-action");
                 page.share_desktop.set_label(tr(
                     "共享本机屏幕",
@@ -351,7 +531,12 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
         "This device has been verified. Sharing the primary screen also shows other apps and notifications.",
         "この端末の本人確認が完了しました。メイン画面のアプリや通知も共有されます。",
     );
-    let text = format!("{note}\n\n{peer}\n{id}\n{fp}");
+    let policy = tr(
+        "第二台设备先以仅查看方式连接。只有你批准过控制的设备，才能在「管理观看设备」中接收控制权。",
+        "A second viewer starts in view-only mode. Only devices you approved for control can receive it later in Manage viewers.",
+        "2 台目は閲覧のみで開始します。「閲覧端末を管理」で操作権を移せるのは、操作を許可した端末のみです。",
+    );
+    let text = format!("{note}\n{policy}\n\n{peer}\n{id}\n{fp}");
     let dialog = adw::AlertDialog::builder()
         .heading(tr(
             "允许查看本机屏幕？",

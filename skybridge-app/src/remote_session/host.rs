@@ -79,6 +79,7 @@ impl Host {
         config: StreamConfigurationWire,
         staged: StreamConfigurationNegotiator,
         acknowledgement: StreamConfigurationAckWire,
+        #[cfg(target_os = "linux")] ticket: host_access::Ticket,
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::super::WebRtcSessionState,
         #[cfg(feature = "audio")] media: MediaAccess,
@@ -93,6 +94,8 @@ impl Host {
                 owned_config,
                 handle,
                 state,
+                #[cfg(target_os = "linux")]
+                ticket,
                 WorkerControl {
                     inputs: receiver,
                     stopped,
@@ -228,12 +231,25 @@ impl SessionRemote {
                     self.retire();
                     return Ok(());
                 }
+                // This lane has no per-event lease. Its entire media worker,
+                // including native cleanup, must have exclusive ownership.
+                #[cfg(target_os = "linux")]
+                let ticket = match self.registry.hosts.reserve(self.entry.clone(), None) {
+                    Ok(ticket) => ticket,
+                    Err(reason) => {
+                        send_screen_stop(handle).await?;
+                        self.entry.snapshot.lock().status = reason;
+                        return Ok(());
+                    }
+                };
                 // Namespace confirmation is granted only after local input approval.
                 acknowledgement.keyboard_code_namespace = None;
                 self.host = Some(Host::begin(
                     config,
                     staged,
                     *acknowledgement,
+                    #[cfg(target_os = "linux")]
+                    ticket,
                     handle.clone(),
                     state.clone(),
                     #[cfg(feature = "audio")]
@@ -410,7 +426,10 @@ struct Resources {
     pictures: PictureSequence,
     capturer: ScreenCapturer,
     frames: mpsc::Receiver<CapturedFrame>,
-    encoder: UnifiedEncoder,
+    // One encoder and at most one outstanding operation per host. The
+    // owned guard also serializes shutdown with a cancelled frame job.
+    encoder: Arc<tokio::sync::Mutex<UnifiedEncoder>>,
+    framerate: u32,
     encoded_size: (u32, u32),
     input: Option<UnifiedInputHandler>,
     keys: BTreeSet<HidKey>,
@@ -420,21 +439,32 @@ struct Resources {
     audio: Option<(skybridge_core::media::AudioSessionRuntime, Vec<u8>)>,
 }
 impl Resources {
-    async fn close(&mut self) -> Result<(), String> {
+    fn input_released(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+
+    // Keep failed transitions for the final shutdown attempt. Never
+    // re-send a release which has already succeeded.
+    async fn release_held(&mut self) -> Result<(), String> {
+        if self.input_released() {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         if let Some(input) = self.input.as_ref() {
-            for key in &self.keys {
+            for key in self.keys.clone() {
                 if let Err(error) = input
-                    .send_key(&KeyEvent::physical(*key, KeyEventType::KeyUp))
+                    .send_key(&KeyEvent::physical(key, KeyEventType::KeyUp))
                     .await
                 {
                     errors.push(format!("key release failed: {error}"));
+                } else {
+                    self.keys.remove(&key);
                 }
             }
-            for button in &self.buttons {
+            for button in self.buttons.clone() {
                 if let Err(error) = input
                     .send_mouse(&MouseEvent::button_up(
-                        if *button == 1 {
+                        if button == 1 {
                             MouseButton::Left
                         } else {
                             MouseButton::Right
@@ -445,11 +475,24 @@ impl Resources {
                     .await
                 {
                     errors.push(format!("button release failed: {error}"));
+                } else {
+                    self.buttons.remove(&button);
                 }
             }
+        } else {
+            return Err("held input has no native owner".into());
         }
-        self.keys.clear();
-        self.buttons.clear();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+    async fn close(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(reason) = self.release_held().await {
+            errors.push(reason);
+        }
         #[cfg(feature = "audio")]
         if let Some((audio, _)) = self.audio.as_mut()
             && let Err(error) = audio.stop().await
@@ -459,7 +502,7 @@ impl Resources {
         if let Err(error) = self.capturer.stop().await {
             errors.push(format!("capture cleanup failed: {error}"));
         }
-        if let Err(error) = self.encoder.shutdown().await {
+        if let Err(error) = self.encoder.lock().await.shutdown().await {
             errors.push(format!("encoder cleanup failed: {error}"));
         }
         if errors.is_empty() {
@@ -657,6 +700,7 @@ async fn run_host(
     config: StreamConfigurationWire,
     handle: Arc<WebRtcCrossNetworkHandle>,
     state: super::super::WebRtcSessionState,
+    #[cfg(target_os = "linux")] mut ticket: host_access::Ticket,
     mut control: WorkerControl,
     #[cfg(feature = "audio")] media: MediaAccess,
 ) -> Result<(), String> {
@@ -694,11 +738,17 @@ async fn run_host(
             return Err(error);
         }
     };
+    #[cfg(target_os = "linux")]
+    if approval == ScreenApproval::Control {
+        ticket.arm_exclusive();
+    }
     if let Some(ready) = control.ready.take() {
         let _ = ready.send(Ok(approval));
     }
     let result = host_loop(&config, &handle, &state, &mut resources, first, control).await;
     let cleanup = resources.close().await;
+    #[cfg(target_os = "linux")]
+    ticket.retire(resources.input_released());
     match (result, cleanup) {
         (Ok(()), result) | (result, Ok(())) => result,
         (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
@@ -918,7 +968,8 @@ async fn prepare_capture(
         pictures: PictureSequence::default(),
         capturer,
         frames,
-        encoder,
+        encoder: Arc::new(tokio::sync::Mutex::new(encoder)),
+        framerate: capture_config.target_fps,
         encoded_size,
         input: None,
         keys: BTreeSet::new(),
@@ -934,6 +985,8 @@ async fn prepare_capture(
             .ok_or("capture ended before the first frame")?;
         resources
             .encoder
+            .lock()
+            .await
             .initialize(encoded_size.0, encoded_size.1)
             .await
             .map_err(|e| e.to_string())?;
@@ -970,7 +1023,8 @@ async fn encode_capture(
         return Ok(None);
     }
     let ceiling = video_policy.video_bitrate_bps(config.video_compression_level)?;
-    let encoder = resources.encoder.config();
+    let mut backend = resources.encoder.clone().lock_owned().await;
+    let encoder = backend.config();
     let bitrate = pacing.bitrate(at, encoder.bitrate, ceiling, video_policy.adaptive_bitrate);
     let max_bitrate = if video_policy.bandwidth_limit_mbps > 0 {
         video_policy.bandwidth_limit_mbps * 1_000_000
@@ -992,17 +1046,25 @@ async fn encode_capture(
             rate_control,
             ..encoder.clone()
         };
-        resources
-            .encoder
+        backend
             .update_config(&adjusted)
             .map_err(|e| e.to_string())?;
     }
-    let frame = scale_frame(frame, resources.encoded_size)?;
-    let encoded = resources
-        .encoder
-        .encode(&frame)
-        .await
-        .map_err(|e| e.to_string())?;
+    // A saturated capture queue can always be ready. Running scale,
+    // color conversion and compression inline would then keep the control
+    // executor busy across many frames, including while input is revoked.
+    let size = resources.encoded_size;
+    let encoded = tokio::task::spawn_blocking(move || {
+        let scaled = scale_frame(frame, size)?;
+        tokio::runtime::Handle::current()
+            .block_on(backend.encode_for_stream(&scaled))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("desktop frame worker stopped: {e}"))??;
+    let Some(encoded) = encoded else {
+        return Ok(None);
+    };
     let payload = ScreenDataWire {
         width: encoded.width as i32,
         height: encoded.height as i32,
@@ -1066,9 +1128,13 @@ async fn host_loop(
                 let frame = frame.ok_or("capture frame stream ended unexpectedly")?;
                 let Some(payload) = encode_capture(resources,frame,config,&video_policy,&mut pacing).await? else{continue;};
                 if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) { return Ok(()); }
+                let role=if resources.input.is_some(){ScreenApproval::Control}else{ScreenApproval::View};
+                if !state.runtime_settings.inspect_current(|settings| still_allowed(settings,config,role))? {
+                    return Err("sharing permission changed during frame preparation".into());
+                }
                 let sent_at = std::time::Instant::now();
                 let bytes = send_counted(handle, RemoteMessageTypeWire::ScreenData, &payload).await?;
-                pacing.delivered(sent_at,std::time::Instant::now(),bytes,video_policy.bandwidth_limit_mbps,video_policy.adaptive_bandwidth,resources.encoder.config().framerate);
+                pacing.delivered(sent_at,std::time::Instant::now(),bytes,video_policy.bandwidth_limit_mbps,video_policy.adaptive_bandwidth,resources.framerate);
             }
         }
     }

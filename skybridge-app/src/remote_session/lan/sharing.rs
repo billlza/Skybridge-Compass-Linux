@@ -2,7 +2,10 @@
 //! confirming this request and running the native media owner are distinct
 //! phases. No capture, input or clipboard operation precedes approval.
 use super::*;
-use crate::remote_session::host::DesktopMedia;
+use crate::remote_session::{
+    host::DesktopMedia,
+    host_access::{Change, Ticket},
+};
 use serde::Deserialize;
 use skybridge_core::{
     p2p::{
@@ -329,6 +332,22 @@ impl Sharing {
                     .await,
             );
         }
+        let mut ticket = match self
+            .backend
+            .registry
+            .hosts
+            .reserve(self.entry.clone(), Some(socket.peer_id()))
+        {
+            Ok(seat) => seat,
+            Err(reason) => {
+                return both(
+                    Err(reason),
+                    request
+                        .refuse(&mut socket, "busy", "The requested desktop is occupied.")
+                        .await,
+                );
+            }
+        };
         let (tx, mut rx) = oneshot::channel();
         let clipboard = request.stream.clipboard_sync_enabled;
         let allow_input = self
@@ -378,15 +397,17 @@ impl Sharing {
         self.enabled()?;
         socket.require_current().map_err(|e| e.to_string())?;
         let settings = self.backend.settings.require_current()?;
-        let control = decision == Decision::Control;
-        if control && (!allow_input || !can_control(&settings, clipboard)) {
+        let approved = decision == Decision::Control;
+        if approved && (!allow_input || !can_control(&settings, clipboard)) {
             return Err("the requested control permission is no longer available".into());
         }
         // A host can only offer its primary screen. No remote metadata is
         // accepted as the source of an operating system permission.
-        let lease = control.then(Uuid::new_v4);
+        // Native permission for a later handoff is prepared only after
+        // explicit approval. A second viewer initially receives no lease.
+        let lease = ticket.approve(approved, clipboard)?.then(Uuid::new_v4);
         let grant = request.receipt(lease)?;
-        let media = DesktopMedia::open(&request.stream, &settings, control).await;
+        let media = DesktopMedia::open(&request.stream, &settings, approved).await;
         let mut media = match media {
             Ok(media) => media,
             Err(error) => {
@@ -409,6 +430,9 @@ impl Sharing {
             media: &mut media,
             socket: &mut socket,
             lease,
+            previous_lease: None,
+            ticket: &mut ticket,
+            approved,
             committed: false,
         };
         let exchange = session.exchange(commands).await;
@@ -429,6 +453,7 @@ impl Sharing {
         };
         self.entry.closed.store(true, Ordering::Release);
         result = both(result, media.close().await);
+        ticket.retire(media.input_released());
         if let Some(end) = end {
             let notice = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -465,18 +490,24 @@ struct Active<'a> {
     media: &'a mut DesktopMedia,
     socket: &'a mut SharedDesktop,
     lease: Option<Uuid>,
+    previous_lease: Option<Uuid>,
+    ticket: &'a mut Ticket,
+    approved: bool,
     committed: bool,
 }
 
 impl Active<'_> {
     fn clipboard(&self) -> bool {
-        self.lease.is_some() && self.request.stream.clipboard_sync_enabled
+        self.lease.is_some()
+            && self.request.stream.clipboard_sync_enabled
+            && self.ticket.permits_input()
     }
 
     fn enabled(&self) -> Result<bool, String> {
         self.sharing.backend.settings.inspect_current(|settings| {
             require_sharing(settings, &self.sharing.hostname).is_ok()
-                && (self.lease.is_none() || can_control(settings, self.clipboard()))
+                && (!self.approved
+                    || can_control(settings, self.request.stream.clipboard_sync_enabled))
         })
     }
 
@@ -513,8 +544,9 @@ impl Active<'_> {
                 .map(|_| false);
             }
             next.validate()?;
-            let grant = next.receipt(self.lease)?;
-            self.media.request_refresh();
+            let mut grant = next.receipt(self.lease)?;
+            grant.ack.control_access = self.grant.ack.control_access.clone();
+            self.media.request_refresh().await;
             self.socket
                 .notify(DesktopNotification::StreamConfigurationAck, &grant, None)
                 .await
@@ -523,7 +555,20 @@ impl Active<'_> {
             self.request = next;
             return Ok(true);
         }
-        if !self.committed || self.lease.is_none() || message.lease != self.lease {
+        if message.lease.is_some()
+            && (message.lease == self.previous_lease
+                || (message.lease == self.lease && !self.ticket.permits_input()))
+        {
+            // The previous owner can have events in flight when it sees
+            // the demotion. They cannot become input for the next lease.
+            tracing::debug!("discarded a retired desktop input event");
+            return Ok(true);
+        }
+        if !self.committed
+            || self.lease.is_none()
+            || message.lease != self.lease
+            || !self.ticket.permits_input()
+        {
             return Err("the viewer does not own the current input grant".into());
         }
         match message.kind {
@@ -548,6 +593,85 @@ impl Active<'_> {
             _ => return Err("unapproved desktop operation".into()),
         }
         Ok(true)
+    }
+
+    fn publish(&mut self, revision: u64) -> Result<(), String> {
+        let status = if self.lease.is_some() && self.request.stream.clipboard_sync_enabled {
+            tr(
+                "正在共享屏幕、控制权和剪贴板",
+                "Sharing screen, control and clipboard",
+                "画面、操作、クリップボードを共有中",
+            )
+        } else if self.lease.is_some() {
+            tr(
+                "正在共享屏幕和控制权",
+                "Sharing screen and control",
+                "画面と操作を共有中",
+            )
+        } else {
+            tr(
+                "正在共享屏幕，仅限查看",
+                "Sharing screen · View only",
+                "画面を共有中 · 閲覧のみ",
+            )
+        };
+        let entry = &self.sharing.entry;
+        self.ticket
+            .publish(self.lease.is_some(), revision, status)?;
+        self.sharing
+            .backend
+            .report(entry, ConnectionPhase::Connected, status)
+    }
+
+    async fn change(&mut self, change: &Change) -> Result<(), String> {
+        if !self.committed
+            || !self.approved
+            || change.grant == self.lease.is_some()
+            || change.withdrawn()
+        {
+            return Err("unexpected or cancelled desktop handoff".into());
+        }
+        let next_revision = self
+            .grant
+            .ack
+            .control_access
+            .as_ref()
+            .ok_or("missing desktop grant")?
+            .revision
+            .checked_add(1)
+            .ok_or("control grant revision exhausted")?;
+        if !change.grant {
+            self.previous_lease = self.lease.take();
+            self.media.release_held().await?;
+        }
+        self.sharing.enabled()?;
+        if !self.enabled()? || change.withdrawn() {
+            return Err("desktop role is no longer authorized".into());
+        }
+        let grant = RemoteControlAccessWire {
+            version: 1,
+            revision: next_revision,
+            lease: change.grant.then(Uuid::new_v4),
+            role: if change.grant {
+                "controller"
+            } else {
+                "observer"
+            }
+            .into(),
+        };
+        grant.validate().map_err(str::to_string)?;
+        self.socket
+            .notify(DesktopNotification::ControlAccess, &grant, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.sharing.enabled()?;
+        let revision = self.socket.require_current().map_err(|e| e.to_string())?;
+        if !self.enabled()? || change.withdrawn() {
+            return Err("desktop handoff expired during publication".into());
+        }
+        self.lease = grant.lease;
+        self.grant.ack.control_access = Some(grant);
+        self.publish(revision)
     }
 
     async fn exchange(&mut self, mut commands: CommandReceiver) -> Result<EndReason, Failure> {
@@ -587,6 +711,16 @@ impl Active<'_> {
                     }
                     video_policy=self.sharing.backend.settings.require_current()?.remote_desktop;
                 }
+                next=self.ticket.incoming.recv(), if self.committed=>{
+                    let change=next.ok_or("desktop grant coordinator stopped".to_string())?;
+                    let result=self.change(&change).await;
+                    let delivered=change.reply.send(result.clone());
+                    result?;
+                    delivered.map_err(|_|"desktop handoff was withdrawn".to_string())?;
+                    // Let the coordinator commit the next phase before serving
+                    // a continuously ready stream of capture/input events.
+                    tokio::task::yield_now().await;
+                }
                 command=commands.recv()=>{
                     let (generation,command)=command.ok_or_else(||"the desktop control queue closed".to_string())?;
                     match command {
@@ -595,7 +729,7 @@ impl Active<'_> {
                             if item.data.len()>4*1024*1024 || item.data.is_empty(){
                                 return Err("the item is outside the LAN clipboard size limit".to_string().into());
                             }
-                            if !*self.sharing.stop.borrow() && self.enabled()? {
+                            if !*self.sharing.stop.borrow() && self.enabled()? && self.ticket.permits_input() {
                                 self.socket.notify(DesktopNotification::Clipboard,&item,self.lease).await?;
                             }
                         },
@@ -625,21 +759,7 @@ impl Active<'_> {
                         self.socket.notify(DesktopNotification::StreamConfigurationAck,&self.grant,None).await?;
                         self.committed=true;
                         deadline=None;
-                        let status=if self.clipboard(){
-                            tr("正在共享屏幕、控制权和剪贴板","Sharing screen, control and clipboard","画面、操作、クリップボードを共有中")
-                        }else if self.lease.is_some(){
-                            tr("正在共享屏幕和控制权","Sharing screen and control","画面と操作を共有中")
-                        }else{
-                            tr("正在共享屏幕，仅限查看","Sharing screen · View only","画面を共有中 · 閲覧のみ")
-                        };
-                        {
-                            let mut state=entry.snapshot.lock();
-                            state.status=status.into();
-                            state.revision=revision;
-                            state.generation=1;
-                            state.clipboard=self.clipboard();
-                        }
-                        self.sharing.backend.report(&entry,ConnectionPhase::Connected,status)?;
+                        self.publish(revision)?;
                     }
                     if *self.sharing.stop.borrow() || entry.closed.load(Ordering::Acquire){return Ok(EndReason::UserStopped);}
                     if !self.enabled()?{return Ok(EndReason::PermissionRevoked);}

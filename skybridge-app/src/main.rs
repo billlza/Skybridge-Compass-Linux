@@ -12477,7 +12477,9 @@ async fn stream_ultrastream_for_connection(
                     last_size = (frame.width, frame.height);
                 }
 
-                let encoded = encoder.encode(&frame).await.map_err(|err| err.to_string())?;
+                let Some(encoded) = encoder.encode_for_stream(&frame).await.map_err(|err| err.to_string())? else {
+                    continue;
+                };
                 if service_shutdown_requested(&shutdown)
                     || service_shutdown_requested(&policy_shutdown)
                 {

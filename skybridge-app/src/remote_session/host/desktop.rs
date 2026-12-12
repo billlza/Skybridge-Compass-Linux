@@ -49,8 +49,8 @@ impl DesktopMedia {
         encode_capture(&mut self.resources, frame, config, policy, &mut self.pacing).await
     }
 
-    pub(in crate::remote_session) fn request_refresh(&mut self) {
-        self.resources.encoder.request_keyframe();
+    pub(in crate::remote_session) async fn request_refresh(&mut self) {
+        self.resources.encoder.lock().await.request_keyframe();
     }
 
     pub(in crate::remote_session) fn delivered(
@@ -65,7 +65,7 @@ impl DesktopMedia {
             size,
             policy.bandwidth_limit_mbps,
             policy.adaptive_bandwidth,
-            self.resources.encoder.config().framerate,
+            self.resources.framerate,
         );
     }
 
@@ -82,6 +82,14 @@ impl DesktopMedia {
     pub(in crate::remote_session) async fn pointer(&mut self, bytes: &[u8]) -> Result<(), String> {
         let mouse = normalized(bytes, self.resources.encoded_size)?;
         self.resources.input(HostInput::Mouse(mouse), None).await
+    }
+
+    pub(in crate::remote_session) async fn release_held(&mut self) -> Result<(), String> {
+        self.resources.release_held().await
+    }
+
+    pub(in crate::remote_session) fn input_released(&self) -> bool {
+        self.resources.input_released()
     }
 
     pub(in crate::remote_session) async fn close(&mut self) -> Result<(), String> {

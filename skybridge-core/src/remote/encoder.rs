@@ -24,6 +24,10 @@ pub enum EncoderError {
     #[error("Encoding error: {0}")]
     Encoding(String),
 
+    /// Rate control deliberately omitted this input. No picture was emitted.
+    #[error("Frame skipped by encoder rate control")]
+    FrameSkipped,
+
     /// Invalid frame
     #[error("Invalid frame: {0}")]
     InvalidFrame(String),
@@ -502,7 +506,7 @@ impl std::fmt::Debug for EncodedFrame {
 /// Frame type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameType {
-    /// I-frame (keyframe)
+    /// Intra picture. Only an IDR guarantees an H.264 decoder refresh.
     I,
     /// P-frame (predicted)
     P,
@@ -772,6 +776,19 @@ impl UnifiedEncoder {
     /// Encode a frame
     pub async fn encode(&mut self, frame: &CapturedFrame) -> Result<EncodedFrame, EncoderError> {
         self.encoder.encode(frame).await
+    }
+
+    /// Encode for a continuous stream. Only a rate-control skip permits
+    /// continuing with no outgoing frame and unchanged reference history.
+    pub async fn encode_for_stream(
+        &mut self,
+        frame: &CapturedFrame,
+    ) -> Result<Option<EncodedFrame>, EncoderError> {
+        match self.encode(frame).await {
+            Ok(picture) => Ok(Some(picture)),
+            Err(EncoderError::FrameSkipped) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Request keyframe

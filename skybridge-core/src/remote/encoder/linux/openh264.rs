@@ -4,7 +4,8 @@
 
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig as H264Config, FrameRate, RateControlMode, UsageType,
+    BitRate, Encoder, EncoderConfig as H264Config, FrameRate, FrameType as H264FrameType,
+    RateControlMode, UsageType,
 };
 use openh264::formats::YUVBuffer;
 
@@ -41,13 +42,13 @@ impl OpenH264Encoder {
         }
     }
 
-    fn build_encoder(&self) -> Result<Encoder, EncoderError> {
-        let tune_for_screen = self.config.tune_screen;
+    fn build_encoder(config: &EncoderConfig) -> Result<Encoder, EncoderError> {
+        let tune_for_screen = config.tune_screen;
         let h264_config = H264Config::new()
-            .bitrate(BitRate::from_bps(self.config.bitrate))
-            .max_frame_rate(FrameRate::from_hz(self.config.framerate as f32))
+            .bitrate(BitRate::from_bps(config.bitrate))
+            .max_frame_rate(FrameRate::from_hz(config.framerate as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .usage_type(if self.config.tune_screen {
+            .usage_type(if tune_for_screen {
                 UsageType::ScreenContentRealTime
             } else {
                 UsageType::CameraVideoRealTime
@@ -69,12 +70,11 @@ impl Default for OpenH264Encoder {
 #[async_trait::async_trait]
 impl VideoEncoder for OpenH264Encoder {
     async fn initialize(&mut self, width: u32, height: u32) -> Result<(), EncoderError> {
+        let encoder = Self::build_encoder(&self.config)?;
         self.width = width;
         self.height = height;
-
-        let encoder = self.build_encoder()?;
-
         self.encoder = Some(encoder);
+        self.force_keyframe = true;
         self.initialized = true;
 
         tracing::info!(
@@ -109,7 +109,12 @@ impl VideoEncoder for OpenH264Encoder {
         // Create YUV buffer
         let yuv_buffer = YUVBuffer::from_vec(yuv_data, self.width as usize, self.height as usize);
 
-        // Request keyframe if needed
+        // Only count emitted pictures. A skipped input must not consume a
+        // refresh request, a periodic IDR boundary, or a wire sequence number.
+        let period = u64::from(self.config.keyframe_interval);
+        if period != 0 && self.frame_count.is_multiple_of(period) {
+            self.force_keyframe = true;
+        }
         if self.force_keyframe {
             encoder.force_intra_frame();
         }
@@ -121,14 +126,28 @@ impl VideoEncoder for OpenH264Encoder {
 
         let encode_time = start.elapsed().as_micros() as u64;
 
-        // Get encoded data
+        // A requested intra picture is not proof of a random-access point.
+        // Wire readers can reset their H.264 reference history only on IDR.
+        let (frame_type, is_keyframe) = match bitstream.frame_type() {
+            H264FrameType::IDR => (FrameType::I, true),
+            H264FrameType::I => (FrameType::I, false),
+            H264FrameType::P => (FrameType::P, false),
+            H264FrameType::Skip => {
+                self.stats.dropped_frames += 1;
+                return Err(EncoderError::FrameSkipped);
+            }
+            kind @ (H264FrameType::Invalid | H264FrameType::IPMixed) => {
+                return Err(EncoderError::Encoding(format!(
+                    "unexpected OpenH264 frame type: {kind:?}"
+                )));
+            }
+        };
         let encoded_data = bitstream.to_vec();
-
-        // Determine frame type
-        let is_keyframe = self.force_keyframe
-            || self
-                .frame_count
-                .is_multiple_of(self.config.keyframe_interval as u64);
+        if encoded_data.is_empty() {
+            return Err(EncoderError::Encoding(
+                "OpenH264 produced an empty picture".into(),
+            ));
+        }
 
         // Update stats
         self.stats.frames_encoded += 1;
@@ -154,11 +173,7 @@ impl VideoEncoder for OpenH264Encoder {
             pts,
             dts: pts,
             is_keyframe,
-            frame_type: if is_keyframe {
-                FrameType::I
-            } else {
-                FrameType::P
-            },
+            frame_type,
             width: frame.width,
             height: frame.height,
         })
@@ -169,12 +184,11 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn update_config(&mut self, config: &EncoderConfig) -> Result<(), EncoderError> {
-        self.config = config.clone();
-
         if self.initialized {
-            self.encoder = Some(self.build_encoder()?);
+            self.encoder = Some(Self::build_encoder(config)?);
             self.force_keyframe = true;
         }
+        self.config = config.clone();
 
         Ok(())
     }
@@ -234,5 +248,108 @@ mod tests {
         let encoded = encoded.unwrap();
         assert!(encoded.is_keyframe); // First frame should be keyframe
         assert!(!encoded.data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn advertised_sync_frames_match_annex_b_after_periodic_and_requested_refreshes() {
+        let mut config = EncoderConfig {
+            keyframe_interval: 30,
+            ..EncoderConfig::default()
+        };
+        let mut encoder = OpenH264Encoder::new(config.clone());
+        encoder.initialize(320, 240).await.unwrap();
+        let mut frame = CapturedFrame {
+            width: 320,
+            height: 240,
+            format: PixelFormat::Rgba8888,
+            data: vec![128; 320 * 240 * 4],
+            timestamp: 0,
+            frame_number: 0,
+            capture_latency_us: 0,
+        };
+        let mut keyframes = 0;
+        for n in 0..70 {
+            if n == 35 {
+                encoder.request_keyframe();
+            }
+            if n == 38 {
+                config.bitrate /= 2;
+                encoder.update_config(&config).unwrap();
+            }
+            frame.frame_number = n;
+            let encoded = encoder.encode(&frame).await.unwrap();
+            let kinds: Vec<_> = openh264::nal_units(&encoded.data)
+                .map(|nal| {
+                    let contents = nal
+                        .strip_prefix(&[0, 0, 0, 1])
+                        .or_else(|| nal.strip_prefix(&[0, 0, 1]))
+                        .expect("Annex B prefix");
+                    contents[0] & 0x1f
+                })
+                .collect();
+            let idr = kinds.contains(&5);
+            assert!(idr || kinds.contains(&1), "no slice at {n}: {kinds:?}");
+            assert_eq!(encoded.is_keyframe, idr, "NAL types at {n}: {kinds:?}");
+            if matches!(n, 0 | 30 | 35 | 38 | 60) {
+                assert!(idr, "missing refresh at {n}");
+            }
+            if idr {
+                assert!(kinds.contains(&7) && kinds.contains(&8));
+                keyframes += 1;
+            }
+        }
+        assert_eq!(encoder.stats().keyframes, keyframes);
+        assert_eq!(encoder.stats().frames_encoded, 70);
+    }
+
+    #[tokio::test]
+    async fn rate_control_skip_keeps_sequence_and_invalid_capture_errors_visible() {
+        use crate::remote::encoder::UnifiedEncoder;
+        let config = EncoderConfig {
+            keyframe_interval: 0,
+            bitrate: 96_000,
+            hardware: HardwareEncoder::Software,
+            ..EncoderConfig::default()
+        };
+        let mut encoder = UnifiedEncoder::new(config).unwrap();
+        encoder.initialize(320, 240).await.unwrap();
+        let mut frame = CapturedFrame {
+            width: 320,
+            height: 240,
+            format: PixelFormat::Rgba8888,
+            data: vec![0; 320 * 240 * 4],
+            timestamp: 0,
+            frame_number: 0,
+            capture_latency_us: 0,
+        };
+        // High motion at a low bitrate drives the real codec's rate controller.
+        let mut pixels = 23_u32;
+        let (mut sent, mut skipped) = (0, 0);
+        for n in 0..75 {
+            for pixel in frame.data.as_chunks_mut::<4>().0 {
+                pixels = pixels.wrapping_mul(1664525).wrapping_add(1013904223);
+                *pixel = pixels.to_le_bytes();
+            }
+            frame.frame_number = n;
+            match encoder.encode_for_stream(&frame).await.unwrap() {
+                Some(picture) => {
+                    assert!(!picture.data.is_empty());
+                    assert_eq!(picture.pts, sent);
+                    if sent == 0 {
+                        assert!(picture.is_keyframe);
+                    }
+                    sent += 1;
+                }
+                None => skipped += 1,
+            }
+        }
+        assert!(sent > 1 && skipped > 0, "sent={sent}, skipped={skipped}");
+        assert_eq!(encoder.stats().frames_encoded, sent);
+        assert_eq!(encoder.stats().dropped_frames, skipped);
+        frame.width -= 2;
+        assert!(matches!(
+            encoder.encode_for_stream(&frame).await,
+            Err(EncoderError::InvalidFrame(_))
+        ));
     }
 }

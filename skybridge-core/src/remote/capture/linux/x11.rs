@@ -403,6 +403,17 @@ fn run_x11_capture_loop(
         }
         next_frame = Instant::now() + frame_interval;
 
+        // Avoid reading shared memory and converting pixels that cannot
+        // reach the next encode. Wait for the next sampling tick when full.
+        let permit = match tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                tracing::debug!("Skipping X11 capture while a frame is pending");
+                frame_number += 1;
+                continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => break Ok(()),
+        };
         match X11Capture::capture_frame_shm(
             &conn,
             root,
@@ -413,15 +424,7 @@ fn run_x11_capture_loop(
             frame_number,
         ) {
             Ok(frame) => {
-                match tx.try_send(frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        tracing::debug!(
-                            "Dropping X11 capture frame because the bounded output queue is full"
-                        );
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
-                }
+                permit.send(frame);
                 frame_number += 1;
             }
             Err(error) => break Err(error),
@@ -564,7 +567,7 @@ impl CaptureBackend for X11Capture {
         let layout = self.layout.ok_or(CaptureError::NotInitialized)?;
         layout.buffer_size(self.width, self.height)?;
 
-        let (tx, rx) = mpsc::channel(config.target_fps as usize * 2);
+        let (tx, rx) = mpsc::channel(super::PENDING_FRAMES);
         let (ready_tx, ready_rx) = oneshot::channel();
         self.pause_flag.store(false, Ordering::Release);
 

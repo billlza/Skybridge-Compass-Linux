@@ -114,6 +114,8 @@ struct ClipboardWrite {
     reply: oneshot::Sender<Result<(), String>>,
 }
 pub(super) struct Registry {
+    #[cfg(target_os = "linux")]
+    hosts: Arc<host_access::HostPool>,
     entries: Mutex<BTreeMap<String, Arc<Entry>>>,
     clipboard: mpsc::Sender<ClipboardWrite>,
     stopped: AtomicBool,
@@ -122,6 +124,8 @@ impl Registry {
     pub fn new() -> (Arc<Self>, impl std::future::Future<Output = ()> + 'static) {
         let (clipboard, requests) = mpsc::channel(4);
         let registry = Arc::new(Self {
+            #[cfg(target_os = "linux")]
+            hosts: Arc::default(),
             entries: Mutex::new(BTreeMap::new()),
             clipboard,
             stopped: AtomicBool::new(false),
@@ -729,6 +733,8 @@ mod audio;
 pub(super) use audio::MediaAccess;
 
 mod host;
+#[cfg(target_os = "linux")]
+mod host_access;
 
 #[cfg(test)]
 mod pointer_sensitivity_tests {

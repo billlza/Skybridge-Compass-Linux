@@ -24,7 +24,7 @@ struct Ui {
     choosing: Cell<bool>,
     active: RefCell<Option<Arc<Entry>>>,
     #[cfg(target_os = "linux")]
-    host: RefCell<Option<Arc<Entry>>>,
+    hosts: RefCell<Vec<share::Viewer>>,
 }
 
 pub(crate) fn install(
@@ -43,7 +43,7 @@ pub(crate) fn install(
         choosing: Cell::new(false),
         active: RefCell::default(),
         #[cfg(target_os = "linux")]
-        host: RefCell::default(),
+        hosts: RefCell::default(),
     }));
     let clicked = controller.clone();
     page.paired_desktop.connect_clicked(move |_| {
@@ -78,7 +78,7 @@ pub(crate) fn install(
         }
         let active = update.0.active.borrow().is_some();
         #[cfg(target_os = "linux")]
-        let sharing = update.0.host.borrow().is_some();
+        let sharing = !update.0.hosts.borrow().is_empty();
         #[cfg(not(target_os = "linux"))]
         let sharing = false;
         if (active || sharing) && (!update.signed_in() || update.0.identity.borrow().is_none()) {
@@ -151,9 +151,9 @@ impl Controller {
     pub(crate) fn stop(&self) {
         self.0.generation.set(Uuid::new_v4());
         #[cfg(target_os = "linux")]
-        if let Some(host) = self.0.host.borrow().as_ref() {
-            host.closed.store(true, Ordering::Release);
-            host.local_departure.send_replace(true);
+        for host in self.0.hosts.borrow().iter() {
+            host.entry.closed.store(true, Ordering::Release);
+            host.entry.local_departure.send_replace(true);
         }
         if let Some(entry) = self.0.active.borrow().as_ref() {
             entry.closed.store(true, Ordering::Release);

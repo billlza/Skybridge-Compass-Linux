@@ -587,7 +587,7 @@ impl CaptureBackend for WaylandCapture {
             }
         }
 
-        let (tx, rx) = mpsc::channel(config.target_fps.max(1) as usize * 2);
+        let (tx, rx) = mpsc::channel(super::PENDING_FRAMES);
         let (ready_tx, ready_rx) = oneshot::channel();
 
         self.pause_flag.store(false, Ordering::Release);
