@@ -21,6 +21,10 @@ struct Admission<'a> {
 impl Admission<'_> {
     fn authorize(&self) -> Result<()> {
         self.session.authorize()?;
+        self.check_receiver()
+    }
+
+    fn check_receiver(&self) -> Result<()> {
         if self
             .store
             .receiver
@@ -110,13 +114,11 @@ impl Admission<'_> {
         .await?)
     }
 
-    async fn receive(
+    async fn read_content(
         &self,
         stream: &mut TcpStream,
         file: &Metadata,
-        lease: &Lease,
-        mut stage: AtomicInboundFile,
-        resumed: bool,
+        stage: &mut AtomicInboundFile,
     ) -> Result<()> {
         let mut live = self.session.live.clone();
         while stage.bytes_written() < file.file_size {
@@ -126,15 +128,7 @@ impl Admission<'_> {
                 _=live.changed()=>return Err(Error::Revoked),
                 result=wire::expect::<wire::Chunk>(stream,wire::CHUNK,wire::FRAME_SECS)=>result,
             };
-            let chunk = match frame {
-                Ok(chunk) => chunk,
-                Err(Error::Interrupted(_)) if stage.bytes_written() > 0 => {
-                    self.authorize()?;
-                    lease.save(file, &mut stage).await?;
-                    return Err(Error::Paused(stage.bytes_written()));
-                }
-                Err(e) => return Err(e),
-            };
+            let chunk = frame?;
             let clear = chunk.open(file, stage.bytes_written(), &self.key)?;
             self.authorize()?;
             stage
@@ -149,12 +143,36 @@ impl Admission<'_> {
         match complete {
             Ok((wire::COMPLETE, _)) => {}
             Ok(_) => return Err(Error::Invalid("missing completion")),
-            Err(Error::Interrupted(_)) if stage.bytes_written() > 0 => {
-                self.authorize()?;
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    async fn receive(
+        &self,
+        stream: &mut TcpStream,
+        file: &Metadata,
+        lease: &Lease,
+        mut stage: AtomicInboundFile,
+        resumed: bool,
+    ) -> Result<()> {
+        if let Err(error) = self.read_content(stream, file, &mut stage).await {
+            let main_lost = self.session.interrupted();
+            // Never restore authority to an expired session. On transport loss
+            // only the already verified, non-public prefix may survive.
+            if stage.bytes_written() > 0
+                && (matches!(error, Error::Interrupted(_))
+                    || (matches!(error, Error::Revoked) && main_lost))
+            {
+                if main_lost {
+                    self.check_receiver()?;
+                } else {
+                    self.authorize()?;
+                }
                 lease.save(file, &mut stage).await?;
                 return Err(Error::Paused(stage.bytes_written()));
             }
-            Err(e) => return Err(e),
+            return Err(error);
         }
         self.authorize()?;
         stage.verify_disk_content().await?;

@@ -43,14 +43,27 @@ pub(super) enum Error {
 }
 pub(super) type Result<T> = std::result::Result<T, Error>;
 
-pub(super) fn network_error(error: io::Error) -> Error {
+pub(crate) fn connection_lost(kind: io::ErrorKind) -> bool {
     use io::ErrorKind::*;
-    match error.kind() {
-        ConnectionAborted | ConnectionReset | UnexpectedEof | BrokenPipe | TimedOut
-        | HostUnreachable | NetworkDown | NetworkUnreachable | NotConnected => {
-            Error::Interrupted(error)
-        }
-        _ => Error::Io(error),
+    matches!(
+        kind,
+        ConnectionAborted
+            | ConnectionReset
+            | UnexpectedEof
+            | BrokenPipe
+            | TimedOut
+            | HostUnreachable
+            | NetworkDown
+            | NetworkUnreachable
+            | NotConnected
+    )
+}
+
+pub(super) fn network_error(error: io::Error) -> Error {
+    if connection_lost(error.kind()) {
+        Error::Interrupted(error)
+    } else {
+        Error::Io(error)
     }
 }
 

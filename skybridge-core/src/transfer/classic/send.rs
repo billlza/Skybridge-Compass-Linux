@@ -112,10 +112,8 @@ impl TransferKeyStore {
             attempt.resumable = target.resume
                 && attempt.offered > 0
                 && !request.completion_attempted.load(Ordering::Acquire)
-                && matches!(
-                    error,
-                    Error::Paused(_) | Error::Interrupted(_) | Error::Revoked
-                );
+                && (matches!(error, Error::Paused(_) | Error::Interrupted(_))
+                    || (matches!(error, Error::Revoked) && session.interrupted()));
             let id = attempt.id().ok_or("no prepared file")?;
             let status = if attempt.resumable {
                 engine.pause_transfer(id).await

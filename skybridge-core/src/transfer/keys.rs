@@ -76,13 +76,20 @@ impl TransferKeyStore {
             .map(|entry| entry.keys.recv_file_key.clone())
     }
 
-    fn remove_exact(&self, peer_id: &str, connection_id: &str, generation: uuid::Uuid) {
+    fn remove_exact(
+        &self,
+        peer_id: &str,
+        connection_id: &str,
+        generation: uuid::Uuid,
+    ) -> Option<TransferKeyEntry> {
         let mut entries = self.inner.write();
         let matches = entries.get(peer_id).is_some_and(|entry| {
             entry.connection_id == connection_id && entry.generation == generation
         });
         if matches {
-            entries.remove(peer_id);
+            entries.remove(peer_id)
+        } else {
+            None
         }
     }
 }
@@ -96,16 +103,28 @@ impl Drop for TransferKeyLease {
 }
 
 #[cfg(unix)]
-use super::classic::{ClassicTarget, Route, Session};
+use super::classic::{ClassicTarget, Route, Session, SessionState};
 
 #[cfg(unix)]
 struct ClassicBinding {
     route: Route,
-    live: tokio::sync::watch::Sender<()>,
+    live: tokio::sync::watch::Sender<SessionState>,
 }
 
 #[cfg(unix)]
 impl TransferKeyLease {
+    /// Retire the route before waking admitted workers. Dropping a revoked or
+    /// superseded lease never grants the right to suspend an inbound prefix.
+    pub(crate) fn transport_interrupted(self) {
+        if let Some(store) = self.store.upgrade()
+            && let Some(entry) =
+                store.remove_exact(&self.peer_id, &self.connection_id, self.generation)
+            && let Some(binding) = entry.classic
+        {
+            binding.live.send_replace(SessionState::Interrupted);
+        }
+    }
+
     pub(crate) fn current_tcp_material(
         &self,
         peer: &str,
@@ -143,7 +162,7 @@ impl TransferKeyLease {
             self.generation = uuid::Uuid::new_v4();
             entry.generation = self.generation;
         }
-        let (live, _) = tokio::sync::watch::channel(());
+        let (live, _) = tokio::sync::watch::channel(SessionState::Live);
         entry.classic = Some(ClassicBinding { route, live });
         Ok(())
     }

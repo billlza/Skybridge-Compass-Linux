@@ -13,6 +13,7 @@ use crate::p2p::{
 pub use send::{ClassicAttempt, ClassicSend, Delivery};
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::watch;
+pub(crate) use wire::connection_lost;
 
 pub(super) fn validate_identifier(id: &str) -> io::Result<()> {
     wire::validate_id(id).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -137,9 +138,19 @@ impl Route {
 pub(super) struct Session {
     pub(super) route: Route,
     pub(super) keys: SessionKeys,
-    pub(super) live: watch::Receiver<()>,
+    pub(super) live: watch::Receiver<SessionState>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionState {
+    Live,
+    Interrupted,
+}
+
 impl Session {
+    fn interrupted(&self) -> bool {
+        *self.live.borrow() == SessionState::Interrupted
+    }
+
     fn key(&self, id: &str) -> wire::Result<wire::Key> {
         self.authorize()?;
         wire::Key::derive(
@@ -149,7 +160,8 @@ impl Session {
         )
     }
     fn authorize(&self) -> wire::Result<()> {
-        if self.live.has_changed().is_err() || self.route.transcript != self.keys.transcript_hash()
+        if !matches!(self.live.has_changed(), Ok(false))
+            || self.route.transcript != self.keys.transcript_hash()
         {
             return Err(wire::Error::Revoked);
         }
@@ -192,10 +204,41 @@ impl TransferKeyStore {
 #[derive(Default)]
 pub(crate) struct Listener {
     workers: tokio::task::JoinSet<io::Result<()>>,
+    drain: Option<tokio::sync::oneshot::Sender<()>>,
     active: Option<(uuid::Uuid, u16)>,
 }
 
 impl Listener {
+    /// Stop accepting and give already approved workers a bounded window to
+    /// flush verified bytes. Explicit shutdown instead aborts them immediately.
+    pub(crate) async fn transport_interrupted(&mut self, lease: Option<super::TransferKeyLease>) {
+        if let Some(lease) = lease {
+            lease.transport_interrupted();
+        }
+        self.active = None;
+        let Some(stop) = self.drain.take() else {
+            return;
+        };
+        if stop.send(()).is_err() {
+            tracing::warn!("classic file listener ended before transport shutdown");
+        }
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(result) = self.workers.join_next().await {
+                result.map_err(io::Error::other)??;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await;
+        match drained {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "file listener shutdown failed"),
+            Err(_) => {
+                tracing::warn!("timed out retaining interrupted file prefixes");
+                self.workers.shutdown().await;
+            }
+        }
+    }
+
     pub(crate) fn port(&self) -> Option<u16> {
         self.active.map(|(_, port)| port)
     }
@@ -216,6 +259,7 @@ impl Listener {
             return Ok(false);
         }
         self.workers.shutdown().await;
+        self.drain = None;
         self.active = None;
         if let Some(config) = config {
             let mut bind = local;
@@ -224,11 +268,21 @@ impl Listener {
             self.active = Some((config.generation, socket.local_addr()?.port()));
             let store = Arc::clone(store);
             let connection = connection.to_string();
+            let (stop, mut drain) = tokio::sync::oneshot::channel();
+            self.drain = Some(stop);
             self.workers.spawn(async move{
                 let mut clients=tokio::task::JoinSet::new();
                 loop{
                     tokio::select!{
                         biased;
+                        result = &mut drain => {
+                            result.map_err(io::Error::other)?;
+                            drop(socket);
+                            while let Some(done) = clients.join_next().await {
+                                done.map_err(io::Error::other)?;
+                            }
+                            return Ok(());
+                        }
                         Some(done)=clients.join_next(), if !clients.is_empty()=>{done.map_err(io::Error::other)?;}
                         accepted=socket.accept(), if clients.len()<5=>{
                             let (stream,addr)=accepted?;

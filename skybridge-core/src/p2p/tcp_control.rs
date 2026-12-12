@@ -1390,7 +1390,7 @@ async fn send_raw_frame(
     .map_err(|_| P2PError::Timeout {
         stage: "TCP control frame write",
     })?
-    .map_err(|e| P2PError::Protocol(format!("tcp write failed: {e}")))
+    .map_err(P2PError::Io)
 }
 
 async fn dial_with_retry<T, F, Fut>(retries: u8, mut connect: F) -> Result<T, P2PError>
@@ -1647,12 +1647,7 @@ impl TcpInboundFrameReader {
             if self.pending.is_none() {
                 while self.prefix_filled < self.prefix.len() {
                     let was_empty = self.prefix_filled == 0;
-                    let bytes_read = reader
-                        .read(&mut self.prefix[self.prefix_filled..])
-                        .await
-                        .map_err(|error| {
-                            P2PError::Protocol(format!("TCP frame prefix read failed: {error}"))
-                        })?;
+                    let bytes_read = reader.read(&mut self.prefix[self.prefix_filled..]).await?;
                     if bytes_read == 0 {
                         if was_empty {
                             self.phase = None;
@@ -1728,12 +1723,7 @@ impl TcpInboundFrameReader {
             let pending = self.pending.as_mut().ok_or_else(|| {
                 P2PError::Protocol("TCP frame reader lost pending state".to_string())
             })?;
-            let bytes_read = reader
-                .read(&mut pending.bytes[pending.filled..])
-                .await
-                .map_err(|error| {
-                    P2PError::Protocol(format!("TCP frame payload read failed: {error}"))
-                })?;
+            let bytes_read = reader.read(&mut pending.bytes[pending.filled..]).await?;
             if bytes_read == 0 {
                 return Err(P2PError::Protocol(
                     "TCP stream ended within a frame payload".to_string(),
@@ -1786,8 +1776,37 @@ impl TcpInboundFrameReader {
     }
 }
 
+#[derive(Default)]
+struct ControlFiles {
+    lease: Option<TransferKeyLease>,
+    #[cfg(unix)]
+    listener: crate::transfer::classic::Listener,
+}
+
+impl ControlFiles {
+    async fn interrupted(&mut self) {
+        #[cfg(unix)]
+        self.listener.transport_interrupted(self.lease.take()).await;
+    }
+}
+
 async fn run_tcp_control_connection(
     parameters: TcpControlConnectionTaskParams,
+) -> Result<(), P2PError> {
+    let mut files = ControlFiles::default();
+    let result = drive_tcp_control_connection(parameters, &mut files).await;
+    #[cfg(unix)]
+    if let Err(P2PError::Io(error)) = &result
+        && crate::transfer::classic::connection_lost(error.kind())
+    {
+        files.interrupted().await;
+    }
+    result
+}
+
+async fn drive_tcp_control_connection(
+    parameters: TcpControlConnectionTaskParams,
+    files: &mut ControlFiles,
 ) -> Result<(), P2PError> {
     let TcpControlConnectionTaskParams {
         stream,
@@ -1832,8 +1851,6 @@ async fn run_tcp_control_connection(
     };
     #[cfg(not(unix))]
     let ControlStream::Network(stream, fresh_keys) = stream;
-    #[cfg(unix)]
-    let mut file_listener = crate::transfer::classic::Listener::default();
     #[cfg(unix)]
     let mut pending_file_route = None;
     #[cfg(unix)]
@@ -1949,7 +1966,6 @@ async fn run_tcp_control_connection(
     let mut established = false;
     let mut authorized = false;
     let mut established_session_keys: Option<SessionKeys> = None;
-    let mut transfer_key_lease: Option<TransferKeyLease> = None;
     let mut peer_device_id: Option<String> = None;
     let mut pending_pairing_reply = false;
     let mut queued_app_plaintexts: Vec<BufferedTcpAppPayload> = Vec::new();
@@ -1976,17 +1992,16 @@ async fn run_tcp_control_connection(
             && !channel.rekey_in_progress()
             && let Some(store) = transfer_keys.as_ref()
         {
-            if let (Some(lease), Some(route)) =
-                (transfer_key_lease.as_mut(), pending_file_route.take())
-            {
+            if let (Some(lease), Some(route)) = (files.lease.as_mut(), pending_file_route.take()) {
                 lease.bind_classic(route)?;
             }
             if let Some((local, peer)) = local_file_address
-                && file_listener
+                && files
+                    .listener
                     .refresh(store, local, peer, &connection_id)
                     .await?
             {
-                file_port = file_listener.port();
+                file_port = files.listener.port();
                 let update = build_pairing_identity_exchange(
                     &identity,
                     channel.advertised_pqc_kem_public_keys(),
@@ -2033,6 +2048,7 @@ async fn run_tcp_control_connection(
                 });
             }
             _ = tokio::time::sleep_until(last_authenticated_rx + crate::p2p::AUTHENTICATED_LIVENESS_TIMEOUT), if established => {
+                files.interrupted().await;
                 return Err(P2PError::Timeout {
                     stage: "authenticated TCP peer liveness",
                 });
@@ -2105,7 +2121,7 @@ async fn run_tcp_control_connection(
                 authorized = true;
                 if let Some(keys) = established_session_keys.as_ref() {
                     activate_tcp_transfer_keys(
-                        &mut transfer_key_lease,
+                        &mut files.lease,
                         &transfer_keys,
                         &peer.device_id,
                         &connection_id,
@@ -2152,6 +2168,7 @@ async fn run_tcp_control_connection(
                 inbound_admission.as_ref(),
             ) => {
                 let Some(mut frame) = frame? else {
+                    files.interrupted().await;
                     break;
                 };
                 inbound_frame_reader.commit_decoder_growth(&mut frame)?;
@@ -2283,7 +2300,7 @@ async fn run_tcp_control_connection(
                                 && let Some(peer_id) = peer_device_id.as_ref()
                             {
                                 activate_tcp_transfer_keys(
-                                    &mut transfer_key_lease,
+                                    &mut files.lease,
                                     &transfer_keys,
                                     peer_id,
                                     &connection_id,
@@ -2378,7 +2395,7 @@ async fn run_tcp_control_connection(
                             last_authenticated_rx = tokio::time::Instant::now();
                             if let Some(peer_id) = peer_device_id.as_ref() {
                                 activate_tcp_transfer_keys(
-                                    &mut transfer_key_lease,
+                                    &mut files.lease,
                                     &transfer_keys,
                                     peer_id,
                                     &connection_id,
@@ -2501,7 +2518,7 @@ async fn run_tcp_control_connection(
                                                     established_session_keys.as_ref()
                                                 {
                                                     activate_tcp_transfer_keys(
-                                                        &mut transfer_key_lease,
+                                                        &mut files.lease,
                                                         &transfer_keys,
                                                         &device_id,
                                                         &connection_id,

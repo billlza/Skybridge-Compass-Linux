@@ -218,3 +218,159 @@ async fn closing_a_lease_revokes_metadata_and_file_endpoints() {
     assert!(store.classic_targets().is_empty());
     assert!(matches!(session.key("transfer"), Err(wire::Error::Revoked)));
 }
+
+#[tokio::test]
+async fn main_eof_suspends_only_an_approved_prefix_and_revocation_discards_it() {
+    for transport_lost in [false, true] {
+        tokio::time::timeout(Duration::from_secs(10), interrupt_control(transport_lost))
+            .await
+            .expect("control loss must not wait for the file socket to close");
+    }
+}
+
+async fn interrupt_control(transport_lost: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let destination = dir.join("saved.bin");
+    let checkpoints = dir.join("checkpoints");
+    let incoming = Arc::new(TransferKeyStore::new());
+    let (tx, mut prompts) = mpsc::channel(2);
+    incoming.configure_classic_receiver(
+        true,
+        Arc::new(FileTransferEngine::with_config(TransferConfig {
+            chunk_size: 65536,
+            ..Default::default()
+        })),
+        IncomingTransferPromptConfig {
+            request_tx: tx,
+            completed_tx: None,
+            decision_timeout: Duration::from_secs(3),
+        },
+        dir.clone(),
+        checkpoints.clone(),
+    );
+    let lease = bind(&incoming, false, None, 10);
+    let session = incoming
+        .classic_session("sender", None, Some("main"))
+        .unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let mut listener = Listener::default();
+    listener
+        .refresh(&incoming, local, local, "main")
+        .await
+        .unwrap();
+    let mut address = local;
+    address.set_port(listener.port().unwrap());
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let payload = vec![17u8; 65549];
+    let mut file = wire::Metadata {
+        transfer_id: "main-before-transfer".into(),
+        file_name: "local.bin".into(),
+        file_size: payload.len() as u64,
+        file_hash: hex::encode(Sha256::digest(&payload)),
+        chunk_size: 65536,
+        security_version: 2,
+        metadata_auth_tag: String::new(),
+        sender_device_id: "sender".into(),
+        compression: None,
+        sender_device_name: None,
+        sender_platform: None,
+        sender_os_version: None,
+        sender_model_name: None,
+        sender_chip: None,
+        approval_protocol: Some(wire::APPROVAL_PROTOCOL.into()),
+    };
+    let key = session.key(&file.transfer_id).unwrap();
+    file.sign(&key).unwrap();
+    wire::write(&mut stream, wire::METADATA, &file)
+        .await
+        .unwrap();
+    let request = prompts.recv().await.unwrap();
+    request
+        .decision_tx
+        .send(IncomingTransferDecision {
+            accept: true,
+            save_path: Some(destination.clone()),
+            overwrite: false,
+        })
+        .unwrap();
+    let approved: wire::Approval = wire::expect(&mut stream, wire::APPROVAL, 2).await.unwrap();
+    approved.verify(&file, &key).unwrap();
+    let chunk = wire::Chunk::seal(0, &payload[..65536], &key).unwrap();
+    wire::write(&mut stream, wire::CHUNK, &chunk).await.unwrap();
+    // Observe an actual verified write. Keep the data socket open until MAIN has gone.
+    loop {
+        if std::fs::read_dir(&dir).unwrap().any(|entry| {
+            let meta = entry.unwrap().metadata().unwrap();
+            meta.is_file() && meta.len() == 65536
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if transport_lost {
+        listener.transport_interrupted(Some(lease)).await;
+    } else {
+        drop(lease);
+    }
+    drop(listener);
+    assert!(session.key(&file.transfer_id).is_err());
+    assert!(matches!(
+        wire::read(&mut stream, 2).await,
+        Err(wire::Error::Interrupted(_))
+    ));
+    assert!(!destination.exists());
+    let saved = std::fs::read_dir(&checkpoints)
+        .unwrap()
+        .filter(|f| {
+            f.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "resume")
+        })
+        .count();
+    assert_eq!(
+        saved,
+        usize::from(transport_lost),
+        "MAIN loss dropped the prefix or a revocation retained it"
+    );
+    if !transport_lost {
+        return;
+    }
+    let _new = bind(&incoming, false, None, 20);
+    let current = incoming
+        .classic_session("sender", None, Some("main"))
+        .unwrap();
+    let next = current.key(&file.transfer_id).unwrap();
+    let mut renewed = Listener::default();
+    renewed
+        .refresh(&incoming, local, local, "main")
+        .await
+        .unwrap();
+    address.set_port(renewed.port().unwrap());
+    let mut resumed = tokio::net::TcpStream::connect(address).await.unwrap();
+    wire::write(
+        &mut resumed,
+        wire::RESUME,
+        &wire::Resume::new(&file, 65536, &next).unwrap(),
+    )
+    .await
+    .unwrap();
+    let accepted: wire::Ack = wire::expect(&mut resumed, wire::ACK, 2).await.unwrap();
+    assert_eq!(accepted.verify(&file, 65536, &next).unwrap(), 65536);
+    wire::write(
+        &mut resumed,
+        wire::CHUNK,
+        &wire::Chunk::seal(1, &payload[65536..], &next).unwrap(),
+    )
+    .await
+    .unwrap();
+    wire::write(&mut resumed, wire::COMPLETE, &())
+        .await
+        .unwrap();
+    let receipt: wire::Receipt = wire::expect(&mut resumed, wire::RECEIPT, 3).await.unwrap();
+    receipt.verify(&file, &next).unwrap();
+    assert!(prompts.try_recv().is_err());
+    assert_eq!(tokio::fs::read(&destination).await.unwrap(), payload);
+}
