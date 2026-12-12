@@ -3,7 +3,7 @@ run-name: ${{ inputs.track == 'historical' && 'Archived Linux visual comparison'
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/0.1.0-beta.1']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -122,6 +122,12 @@ jobs:
           tar -xzf "$output/SkyBridge-Linux-$arch.tar.gz" -C "$output"
           product="$output/skybridge-linux-$arch"
           (cd "$product" && sha256sum --check --quiet SHA256SUMS)
+          version=$(cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "skybridge-app") | .version')
+          if [[ "$GITHUB_REF" == refs/heads/release/* ]]; then
+            test "$version" = "${GITHUB_REF#refs/heads/release/}"
+          fi
+          test "$("$product/launch.sh" --version)" = "skybridge-compass $version"
           export SKYBRIDGE_QPERIAPT_LIBRARY="$product/lib/skybridge-compass/qperiapt/libq_periapt_ffi.so.2"
           SB_ENABLE_QPERIAPT=1 "$CARGO_TARGET_DIR/release/examples/qperiapt_runtime_probe"
           SKYBRIDGE_RUNTIME_APP="$product/launch.sh" SKYBRIDGE_RUNTIME_PROFILE=release bash scripts/native-runtime-check.sh

@@ -6855,6 +6855,11 @@ fn post_system_notification(
 }
 
 fn main() -> glib::ExitCode {
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("skybridge-compass {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+
     if let Some(exit_code) = maybe_run_portal_command() {
         return exit_code;
     }
