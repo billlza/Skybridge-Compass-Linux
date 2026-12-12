@@ -1582,6 +1582,67 @@ mod tests {
         std::iter::repeat_n(byte, 64).collect()
     }
 
+    #[test]
+    fn v2_advertises_the_selected_protocol_signer_across_all_service_kinds() {
+        use crate::{
+            crypto::signature::{SignatureAlgorithm, compute_authoritative_public_key_fingerprint},
+            crypto::suite::CryptoSuiteId,
+            discovery::DeviceDiscoveryManager,
+            p2p::{
+                ConnectionSecurityPolicy, ConnectionTrustPolicy, HandshakePolicy,
+                LocalCryptoSuitePolicy, LocalIdentity, PqcSuitePreference,
+            },
+        };
+        let identity =
+            LocalIdentity::generate(TEST_DEVICE_ID.to_owned(), CryptoSuiteId::all()).unwrap();
+        let ml = LocalCryptoSuitePolicy::PqcRequired {
+            preference: PqcSuitePreference::MlKemFirst,
+        };
+        let mut fingerprints = HashSet::new();
+        for (suites, algorithm) in [
+            (ml, SignatureAlgorithm::MlDsa65),
+            (
+                LocalCryptoSuitePolicy::QPeriaptBetaOnly,
+                SignatureAlgorithm::MlDsa65,
+            ),
+            (
+                LocalCryptoSuitePolicy::ClassicOnly,
+                SignatureAlgorithm::Ed25519,
+            ),
+        ] {
+            let policy = ConnectionSecurityPolicy::with_local_crypto_suite_policy(
+                HandshakePolicy::default_policy(),
+                suites,
+                ConnectionTrustPolicy::default(),
+            );
+            let expected = compute_authoritative_public_key_fingerprint(
+                algorithm,
+                identity.signing_public_key(algorithm).unwrap(),
+            );
+            let manager = DeviceDiscoveryManager::new(
+                identity.device_id().to_owned(),
+                "Device".into(),
+                identity.discovery_fingerprint(policy).unwrap(),
+            );
+            assert_ne!(expected, identity.primary_signing_fingerprint().unwrap());
+            for (service, _) in MdnsAdvertiser::service_plan(9527, Some(9530), Some(9531)) {
+                let fields =
+                    MdnsAdvertiser::canonical_properties(manager.local_device(), &service).unwrap();
+                assert_eq!(fields[txt_fields::DEVICE_ID], TEST_DEVICE_ID);
+                assert_eq!(fields[txt_fields::PUB_KEY_FP], expected);
+            }
+            fingerprints.insert(expected);
+        }
+        assert_eq!(fingerprints.len(), 2);
+        let only_classic =
+            LocalIdentity::generate(TEST_DEVICE_ID.to_owned(), CryptoSuiteId::classic()).unwrap();
+        let strict = ConnectionSecurityPolicy::new(
+            HandshakePolicy::strict_pqc(),
+            ConnectionTrustPolicy::default(),
+        );
+        assert!(only_classic.discovery_fingerprint(strict).is_none());
+    }
+
     fn version2_properties(
         device_id: &str,
         public_key_fingerprint: &str,

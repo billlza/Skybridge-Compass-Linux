@@ -1,4 +1,4 @@
-//! Foreground connections to current Apple, Android and Windows peers use
+//! Foreground connections to current Apple, Android, Linux and Windows peers use
 //! signed pairing on first use and fresh KEM material on each connection.
 use super::super::{
     ControlStream, PreparedTcpControlHandle, TcpControlService, connect_tcp_endpoint,
@@ -88,6 +88,8 @@ impl TcpControlService {
                     | Platform::IPadOS
                     | Platform::Android
                     | Platform::Windows
+                    | Platform::Linux
+                    | Platform::Ubuntu
             )
             && policy.local_crypto_suite_policy.allows_pqc()
             && HandshakeDriver::runtime_advertised_crypto_suites()

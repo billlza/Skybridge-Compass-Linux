@@ -519,12 +519,48 @@ impl LocalIdentity {
         }
     }
 
-    /// Primary signing public key (used for discovery fingerprinting)
+    /// Primary signing public key for this stored identity.
     pub fn primary_signing_public_key(&self) -> Option<&[u8]> {
         self.signing_public_key(self.primary_signing_algorithm())
     }
 
-    /// Primary signing public key fingerprint (SHA-256 hex)
+    /// The public key advertised for a new Bonjour connection must be the
+    /// signer selected for the initial handshake on this OS. Never infer a
+    /// weaker authority from a failed handshake or a remote TXT field.
+    fn initial_signer_for_profile(
+        &self,
+        policy: super::ConnectionSecurityPolicy,
+        profile: RuntimeCryptoProfile,
+    ) -> SignatureAlgorithm {
+        match HandshakeDriver::default_attempt_strategy(
+            self,
+            policy.handshake,
+            policy.local_crypto_suite_policy,
+            profile,
+        ) {
+            HandshakeAttemptStrategy::ClassicOnly => SignatureAlgorithm::Ed25519,
+            HandshakeAttemptStrategy::PqcOnly => SignatureAlgorithm::MlDsa65,
+        }
+    }
+
+    pub(super) fn initial_signer(
+        &self,
+        policy: super::ConnectionSecurityPolicy,
+    ) -> SignatureAlgorithm {
+        self.initial_signer_for_profile(policy, HandshakeDriver::detect_runtime_crypto_profile())
+    }
+
+    /// Bonjour v2 pubKeyFP is compared with the signed binding candidate by
+    /// Apple and Windows. Use the protocol fingerprint including algorithm
+    /// and key length. A discovery record alone never grants trust.
+    pub fn discovery_fingerprint(&self, policy: super::ConnectionSecurityPolicy) -> Option<String> {
+        let algorithm = self.initial_signer(policy);
+        self.signing_public_key(algorithm)
+            .map(|key| compute_authoritative_public_key_fingerprint(algorithm, key))
+    }
+
+    /// Legacy local digest retained for existing checkpoint owners. Do not
+    /// use this value as the protocol fingerprint in a v2 advertisement.
     pub fn primary_signing_fingerprint(&self) -> Option<String> {
         self.primary_signing_public_key()
             .map(compute_legacy_public_key_fingerprint)
@@ -3268,6 +3304,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn classic_handshake_checks_bonjour_pins_with_multi_algorithm_identities() {
+        use crate::p2p::{ConnectionSecurityPolicy, ConnectionTrustPolicy};
+        let client =
+            LocalIdentity::generate("desktop-initiator".into(), CryptoSuiteId::all()).unwrap();
+        let server =
+            LocalIdentity::generate("desktop-responder".into(), CryptoSuiteId::all()).unwrap();
+        let mut policy = ConnectionSecurityPolicy::new(
+            HandshakePolicy::default_policy(),
+            ConnectionTrustPolicy::default(),
+        );
+        // Older Ubuntu takes the normal preferred policy. On a PQC-capable
+        // runtime the user must explicitly select a classic-only attempt.
+        if HandshakeDriver::detect_runtime_crypto_profile() != RuntimeCryptoProfile::ClassicOnly {
+            policy.local_crypto_suite_policy = LocalCryptoSuitePolicy::ClassicOnly;
+            policy.handshake.allow_classic_fallback = false;
+        }
+        let pin = server.discovery_fingerprint(policy).unwrap();
+        let initial = client.initial_signer(policy);
+        assert_eq!(initial, SignatureAlgorithm::Ed25519);
+        assert_ne!(pin, server.primary_signing_fingerprint().unwrap());
+        let mut initiator = HandshakeDriver::new_initiator_with_crypto_policy(
+            client,
+            policy.handshake,
+            policy.local_crypto_suite_policy,
+        )
+        .unwrap();
+        initiator.set_expected_peer_signing_algorithm(Some(initial));
+        initiator.set_expected_peer_fingerprint(Some(pin.clone()));
+        let mut responder = HandshakeDriver::new_responder_with_crypto_policy(
+            server,
+            policy.handshake,
+            policy.local_crypto_suite_policy,
+        )
+        .unwrap();
+        let offer = initiator.start().await.unwrap();
+        let reply = responder.process_message(offer).await.unwrap().unwrap();
+        let finished = initiator.process_message(reply).await.unwrap().unwrap();
+        let ack = responder.process_message(finished).await.unwrap().unwrap();
+        initiator.process_message(ack).await.unwrap();
+        assert!(initiator.state().is_established() && responder.state().is_established());
+        assert_eq!(
+            initiator.peer_identity().unwrap().public_key_fingerprint,
+            pin
+        );
+        assert_eq!(
+            initiator.session_keys().unwrap().suite_id,
+            CryptoSuiteId::X25519Aes256GcmEd25519
+        );
+    }
+
+    #[tokio::test]
     async fn test_handshake_classic() {
         let suites = vec![CryptoSuiteId::X25519Aes256GcmEd25519];
 
@@ -3650,6 +3737,48 @@ mod tests {
         );
         assert_eq!(init_keys.send_control_key, resp_keys.recv_control_key);
         assert_eq!(init_keys.recv_control_key, resp_keys.send_control_key);
+    }
+
+    #[test]
+    fn discovery_uses_the_initial_local_offer_and_never_relaxes_strict_policies() {
+        use crate::p2p::{ConnectionSecurityPolicy, ConnectionTrustPolicy};
+        let identity =
+            LocalIdentity::generate("local-advertisement".into(), CryptoSuiteId::all()).unwrap();
+        let preferred = ConnectionSecurityPolicy::new(
+            HandshakePolicy::default_policy(),
+            ConnectionTrustPolicy::default(),
+        );
+        let strict = ConnectionSecurityPolicy::new(
+            HandshakePolicy::strict_pqc(),
+            ConnectionTrustPolicy::default(),
+        );
+        for major in [20, 21, 22, 24, 26] {
+            let profile = HandshakeDriver::runtime_crypto_profile_for_ubuntu_major(major);
+            let signer = |policy| identity.initial_signer_for_profile(policy, profile);
+            assert_eq!(
+                signer(preferred),
+                if major < 22 {
+                    SignatureAlgorithm::Ed25519
+                } else {
+                    SignatureAlgorithm::MlDsa65
+                }
+            );
+            assert_eq!(signer(strict), SignatureAlgorithm::MlDsa65);
+            assert_eq!(
+                signer(ConnectionSecurityPolicy {
+                    local_crypto_suite_policy: LocalCryptoSuitePolicy::QPeriaptBetaOnly,
+                    ..strict
+                }),
+                SignatureAlgorithm::MlDsa65
+            );
+            assert_eq!(
+                signer(ConnectionSecurityPolicy {
+                    local_crypto_suite_policy: LocalCryptoSuitePolicy::ClassicOnly,
+                    ..preferred
+                }),
+                SignatureAlgorithm::Ed25519
+            );
+        }
     }
 
     #[test]

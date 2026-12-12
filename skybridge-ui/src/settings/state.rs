@@ -14,7 +14,10 @@ use skybridge_core::DEFAULT_TCP_PORT;
 use skybridge_core::crypto::suite::CryptoSuiteId;
 use skybridge_core::discovery::DeviceCapability;
 use skybridge_core::media::AudioMode;
-use skybridge_core::p2p::LocalIdentityStore;
+use skybridge_core::p2p::{
+    ConnectionSecurityPolicy, ConnectionTrustPolicy, CryptoTier, HandshakePolicy,
+    LocalCryptoSuitePolicy, LocalIdentityStore, PqcSuitePreference,
+};
 use skybridge_core::remote::{EncoderPreset, HardwareEncoder, VideoCodec};
 use skybridge_core::transfer::{CROSS_PLATFORM_MAX_CHUNK_SIZE_BYTES, CompressionStrategy};
 
@@ -622,12 +625,14 @@ impl AppSettings {
             self.device.device_id = identity.device_id().to_string();
             changed = true;
         }
-        let fingerprint = identity.primary_signing_fingerprint().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "local identity has no primary signing fingerprint",
-            )
-        })?;
+        let fingerprint = identity
+            .discovery_fingerprint(self.security.connection_security_policy())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "local identity has no discovery signing key for this policy",
+                )
+            })?;
         if self.device.public_key_fingerprint != fingerprint {
             self.device.public_key_fingerprint = fingerprint;
             changed = true;
@@ -1244,6 +1249,71 @@ impl Default for SecuritySettings {
 }
 
 impl SecuritySettings {
+    fn handshake_policy(&self) -> HandshakePolicy {
+        if self.prefer_qperiapt_beta {
+            return HandshakePolicy {
+                require_pqc: true,
+                allow_classic_fallback: false,
+                minimum_tier: CryptoTier::QPeriaptPqc,
+                require_secure_enclave_pop: false,
+            };
+        }
+        let mut policy = HandshakePolicy::default_policy();
+        if !self.enable_pqc {
+            policy.require_pqc = false;
+            policy.allow_classic_fallback = false;
+            policy.minimum_tier = CryptoTier::Classic;
+        } else if self.allow_classic_only {
+            policy.require_pqc = false;
+            policy.allow_classic_fallback = true;
+            policy.minimum_tier = CryptoTier::Classic;
+        } else {
+            policy.require_pqc = true;
+            policy.allow_classic_fallback = false;
+            policy.minimum_tier = if self.prefer_hybrid {
+                CryptoTier::NativePqc
+            } else {
+                CryptoTier::LiboqsPqc
+            };
+        }
+        policy
+    }
+
+    fn local_crypto_suite_policy(&self) -> LocalCryptoSuitePolicy {
+        if self.prefer_qperiapt_beta {
+            return LocalCryptoSuitePolicy::QPeriaptBetaOnly;
+        }
+        let preference = if self.prefer_hybrid {
+            PqcSuitePreference::HybridFirst
+        } else {
+            PqcSuitePreference::MlKemFirst
+        };
+        if !self.enable_pqc {
+            LocalCryptoSuitePolicy::ClassicOnly
+        } else if self.allow_classic_only {
+            LocalCryptoSuitePolicy::PqcPreferred { preference }
+        } else {
+            LocalCryptoSuitePolicy::PqcRequired { preference }
+        }
+    }
+
+    fn connection_trust_policy(&self) -> ConnectionTrustPolicy {
+        ConnectionTrustPolicy {
+            block_unknown: self.block_unknown,
+            require_verification: self.require_verification,
+        }
+    }
+
+    /// One mapping for the signing identity shown in settings, the record
+    /// advertised to nearby devices and the next connection's policy.
+    pub fn connection_security_policy(&self) -> ConnectionSecurityPolicy {
+        ConnectionSecurityPolicy::with_local_crypto_suite_policy(
+            self.handshake_policy(),
+            self.local_crypto_suite_policy(),
+            self.connection_trust_policy(),
+        )
+    }
+
     pub fn exact_webrtc_suites(&self) -> Option<Vec<CryptoSuiteId>> {
         self.webrtc_suite.map(|choice| vec![choice.suite_id()])
     }

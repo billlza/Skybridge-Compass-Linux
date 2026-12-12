@@ -37,13 +37,12 @@ use skybridge_core::{
     discovery::{DeviceCapability, DeviceDiscoveryManager, DiscoveredDevice, DiscoveryConfig},
     p2p::{
         ApprovedPeerTrustTransaction, ConnectionSecurityPolicy, ConnectionSecurityPolicyPublisher,
-        ConnectionTrustPolicy, CryptoTier, HandshakePolicy, INBOUND_APPROVAL_DEADLINE,
-        InboundWorkAdmissionController, LocalCryptoSuitePolicy, LocalIdentity, LocalIdentityStore,
-        P2PConnectionManager, P2PError, PairingAdmissionCoordinator, PairingApprovalDecision,
-        PqcSuitePreference, TcpControlEvent, TcpControlService, TcpControlTaskHandle, TrustStore,
-        ValidatedPairingIdentity, prepare_qperiapt_production_runtime,
-        qperiapt_is_enabled_for_local_runtime, qperiapt_is_environment_requested,
-        qperiapt_is_requested, set_qperiapt_settings_requested,
+        INBOUND_APPROVAL_DEADLINE, InboundWorkAdmissionController, LocalCryptoSuitePolicy,
+        LocalIdentity, LocalIdentityStore, P2PConnectionManager, P2PError,
+        PairingAdmissionCoordinator, PairingApprovalDecision, TcpControlEvent, TcpControlService,
+        TcpControlTaskHandle, TrustStore, ValidatedPairingIdentity,
+        prepare_qperiapt_production_runtime, qperiapt_is_enabled_for_local_runtime,
+        qperiapt_is_environment_requested, qperiapt_is_requested, set_qperiapt_settings_requested,
     },
     remote::{
         AutoDecoder, CaptureConfig, EncoderConfig, MacRemoteControlServer,
@@ -3387,7 +3386,7 @@ fn validate_inbound_webrtc_peer(
     payload: &PairingIdentityExchangePayload,
     peer_identity: Option<&PeerIdentity>,
 ) -> Result<Option<String>, String> {
-    let policy = connection_trust_policy_from_settings(settings);
+    let policy = connection_security_policy_from_settings(settings).trust;
     let peer_identity = peer_identity
         .ok_or_else(|| "Pairing identity arrived before peer authentication".to_string())?;
     let device_id = payload.device_id.trim();
@@ -6908,9 +6907,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         }
     };
     let identity_fingerprint = identity
-        .primary_signing_fingerprint()
-        .filter(|fingerprint| !fingerprint.trim().is_empty())
-        .ok_or_else(|| "local identity has no non-empty primary signing fingerprint".to_string())?;
+        .discovery_fingerprint(connection_security_policy_from_settings(&settings))
+        .ok_or_else(|| "local identity has no discovery signing key for this policy".to_string())?;
     let quic_port = settings.network.quic_port;
     if quic_port == 0 {
         return Err("configured control/QUIC port must be between 1 and 65535".to_string());
@@ -7367,7 +7365,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 .map_err(|error| error.to_string())?
                 .with_user_auth(Some(session.token.access_token().to_string()), Some(tenant))
                 .map_err(|error| error.to_string())?;
-                let algorithm = local_crypto_suite_policy_from_settings(&settings)
+                let algorithm = connection_security_policy_from_settings(&settings)
+                    .local_crypto_suite_policy
                     .control_path_signing_algorithm();
                 let binding = local_protocol_identity_binding(&account_identity, algorithm)?;
                 let model = match std::fs::read_to_string("/sys/class/dmi/id/product_name") {
@@ -8975,7 +8974,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     };
 
                     let control_path_signing_algorithm =
-                        local_crypto_suite_policy_from_settings(&settings)
+                        connection_security_policy_from_settings(&settings).local_crypto_suite_policy
                             .control_path_signing_algorithm();
                     let binding = match local_protocol_identity_binding(
                         &identity,
@@ -9383,7 +9382,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             };
 
                             let control_path_signing_algorithm =
-                                local_crypto_suite_policy_from_settings(&settings)
+                                connection_security_policy_from_settings(&settings).local_crypto_suite_policy
                                     .control_path_signing_algorithm();
                             let binding = match local_protocol_identity_binding(
                                 &identity,
@@ -11288,36 +11287,6 @@ fn auth_error_message(error: AuthError) -> String {
     }
 }
 
-fn handshake_policy_from_settings(settings: &AppSettings) -> HandshakePolicy {
-    if settings.security.prefer_qperiapt_beta {
-        return HandshakePolicy {
-            require_pqc: true,
-            allow_classic_fallback: false,
-            minimum_tier: CryptoTier::QPeriaptPqc,
-            require_secure_enclave_pop: false,
-        };
-    }
-    let mut policy = HandshakePolicy::default_policy();
-    if !settings.security.enable_pqc {
-        policy.require_pqc = false;
-        policy.allow_classic_fallback = false;
-        policy.minimum_tier = CryptoTier::Classic;
-    } else if settings.security.allow_classic_only {
-        policy.require_pqc = false;
-        policy.allow_classic_fallback = true;
-        policy.minimum_tier = CryptoTier::Classic;
-    } else {
-        policy.require_pqc = true;
-        policy.allow_classic_fallback = false;
-        policy.minimum_tier = if settings.security.prefer_hybrid {
-            CryptoTier::NativePqc
-        } else {
-            CryptoTier::LiboqsPqc
-        };
-    }
-    policy
-}
-
 fn apply_qperiapt_launch_mode(settings: &mut AppSettings, requested: bool) {
     if requested {
         settings.security.enable_pqc = true;
@@ -11326,37 +11295,8 @@ fn apply_qperiapt_launch_mode(settings: &mut AppSettings, requested: bool) {
     }
 }
 
-fn local_crypto_suite_policy_from_settings(settings: &AppSettings) -> LocalCryptoSuitePolicy {
-    if settings.security.prefer_qperiapt_beta {
-        return LocalCryptoSuitePolicy::QPeriaptBetaOnly;
-    }
-    let preference = if settings.security.prefer_hybrid {
-        PqcSuitePreference::HybridFirst
-    } else {
-        PqcSuitePreference::MlKemFirst
-    };
-    if !settings.security.enable_pqc {
-        LocalCryptoSuitePolicy::ClassicOnly
-    } else if settings.security.allow_classic_only {
-        LocalCryptoSuitePolicy::PqcPreferred { preference }
-    } else {
-        LocalCryptoSuitePolicy::PqcRequired { preference }
-    }
-}
-
-fn connection_trust_policy_from_settings(settings: &AppSettings) -> ConnectionTrustPolicy {
-    ConnectionTrustPolicy {
-        block_unknown: settings.security.block_unknown,
-        require_verification: settings.security.require_verification,
-    }
-}
-
 fn connection_security_policy_from_settings(settings: &AppSettings) -> ConnectionSecurityPolicy {
-    ConnectionSecurityPolicy::with_local_crypto_suite_policy(
-        handshake_policy_from_settings(settings),
-        local_crypto_suite_policy_from_settings(settings),
-        connection_trust_policy_from_settings(settings),
-    )
+    settings.security.connection_security_policy()
 }
 
 #[cfg(feature = "webrtc")]
@@ -11932,10 +11872,18 @@ fn effective_device_name(settings: &AppSettings) -> String {
 fn reconcile_discovery_settings(
     discovery: &mut DeviceDiscoveryManager,
     name: &str,
+    fingerprint: &str,
     capabilities: &[DeviceCapability],
     config: &DiscoveryConfig,
     expected_control_port: Option<u16>,
 ) -> Result<(), String> {
+    if discovery.local_device().public_key_fingerprint != fingerprint {
+        discovery
+            .set_public_key_fingerprint(fingerprint.to_owned())
+            .map_err(|error| {
+                format!("failed to apply the discovery signing fingerprint: {error}")
+            })?;
+    }
     if discovery.local_device().name != name {
         discovery
             .set_device_name(name.to_string())
@@ -13391,18 +13339,36 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                     *scan_requests.borrow(),
                     std::time::Instant::now(),
                 );
-            let desired_discovery_state =
-                (name.clone(), caps.clone(), discovery_config.clone(), browse);
+            // Use the live listener's identity, not an editable display field.
+            // An authority change also invalidates the previous retry target.
+            let fingerprint =
+                identity.discovery_fingerprint(connection_security_policy_from_settings(&settings));
+            let desired_discovery_state = (
+                name.clone(),
+                caps.clone(),
+                discovery_config.clone(),
+                browse,
+                fingerprint.clone(),
+            );
             if discovery_retry.can_attempt(&desired_discovery_state) {
                 let (result, enabled) = {
                     let mut discovery = discovery_updates.lock().await;
-                    let result = reconcile_discovery_settings(
-                        &mut discovery,
-                        &name,
-                        &caps,
-                        &discovery_config,
-                        expected_discovery_control_port,
-                    );
+                    let result = fingerprint
+                        .as_deref()
+                        .ok_or_else(|| {
+                            "local identity has no discovery signing key for this policy"
+                                .to_string()
+                        })
+                        .and_then(|fp| {
+                            reconcile_discovery_settings(
+                                &mut discovery,
+                                &name,
+                                fp,
+                                &caps,
+                                &discovery_config,
+                                expected_discovery_control_port,
+                            )
+                        });
                     let result = result.and_then(|()| {
                         discovery
                             .set_browsing(browse)
@@ -13817,6 +13783,7 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
 #[cfg(all(test, feature = "webrtc"))]
 mod webrtc_security_tests {
     use super::*;
+    use skybridge_core::p2p::{CryptoTier, PqcSuitePreference};
 
     #[test]
     fn pending_file_review_waits_for_existing_prompt_and_selects_the_oldest_live_item() {
@@ -16112,6 +16079,29 @@ mod webrtc_security_tests {
                 .expect("connection-name registry")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn discovery_reloads_the_signer_even_if_the_name_and_routes_are_unchanged() {
+        // The core tests derive both fingerprints from a generated identity.
+        // This boundary exercises only publication of a changed public field.
+        let initial = "a".repeat(64);
+        let classic = "b".repeat(64);
+        let config = discovery_config_from_settings(&AppSettings::default());
+        let mut discovery = DeviceDiscoveryManager::with_config(
+            "desktop-discovery".into(),
+            "Desktop".into(),
+            initial.clone(),
+            config.clone(),
+        );
+        let caps = discovery.local_device().capabilities.clone();
+        assert_ne!(classic, initial);
+        for expected in [&classic, &initial] {
+            reconcile_discovery_settings(&mut discovery, "Desktop", expected, &caps, &config, None)
+                .unwrap();
+            assert_eq!(discovery.local_device().public_key_fingerprint, *expected);
+            assert!(!discovery.is_running());
+        }
     }
 
     #[test]

@@ -213,11 +213,18 @@ async fn responder_requires_live_policy_and_the_exact_local_decision_before_writ
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn independent_desktops_pair_refresh_and_finish_before_installing_file_keys() {
-    use crate::{
-        discovery::{DiscoveredDevice, Platform},
-        p2p::TcpControlService,
-        transfer::TransferKeyStore,
-    };
+    run_desktop_pairing(crate::discovery::Platform::Windows).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_version_two_linux_advertisement_can_pair_and_reopen() {
+    run_desktop_pairing(crate::discovery::Platform::Linux).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn run_desktop_pairing(platform: crate::discovery::Platform) {
+    use crate::{discovery::DiscoveredDevice, p2p::TcpControlService, transfer::TransferKeyStore};
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -388,10 +395,14 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
     timeout(Duration::from_secs(35), async {
         let local = participant();
         let my_id = local.device_id().to_owned();
-        let pin = proof::fingerprint(
-            local
-                .signing_public_key(SignatureAlgorithm::MlDsa65)
-                .unwrap(),
+        let pin = local.discovery_fingerprint(policy()).unwrap();
+        assert_eq!(
+            pin,
+            proof::fingerprint(
+                local
+                    .signing_public_key(SignatureAlgorithm::MlDsa65)
+                    .unwrap()
+            )
         );
         let (tx, mut ui) = mpsc::unbounded_channel();
         let mut service = TcpControlService::new(local, HandshakePolicy::default_policy());
@@ -446,6 +457,8 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("approval.sock");
             let comparison = UnixListener::bind(&socket).unwrap();
+            // Both clients use the same independent listener. Only the
+            // initiating side interprets the advertised platform token.
             let mut server = tokio::process::Command::new(std::env::current_exe().unwrap())
                 .arg("--exact")
                 .arg(
@@ -477,7 +490,7 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
                 String::from_utf8(remote.into()).unwrap(),
                 "Comparison".into(),
                 String::from_utf8(pin.into()).unwrap(),
-                Platform::Windows,
+                platform,
             );
             device.protocol_version = "2".into();
             device.addresses.push(address);

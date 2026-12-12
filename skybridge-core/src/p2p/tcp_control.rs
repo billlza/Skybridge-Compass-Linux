@@ -1051,11 +1051,9 @@ impl TcpControlService {
     ) -> Result<PreparedTcpControlHandle, P2PError> {
         let connection_policy = self.policy_for_new_connection()?;
         let expected_peer_signing_algorithm = expected_peer_signing_algorithm.or_else(|| {
-            expected_peer_fingerprint.map(|_| {
-                connection_policy
-                    .local_crypto_suite_policy
-                    .control_path_signing_algorithm()
-            })
+            // An explicit pin always wins. A discovery hint without an
+            // algorithm is scoped to the same initial offer as the driver.
+            expected_peer_fingerprint.map(|_| self.identity.initial_signer(connection_policy))
         });
         enforce_outbound_trust_policy(
             connection_policy.trust,
