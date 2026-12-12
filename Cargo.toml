@@ -62,6 +62,9 @@ reqwest = { version = "0.13.5", features = ["json", "rustls"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 url = "2.5.9"
 webrtc = "0.21.1"
+# The async facade exposes the setting, while its existing RTC dependency
+# owns the corresponding typed DTLS role.
+rtc = { version = "0.21.1", default-features = false }
 
 # Realtime audio (Opus). opusic-sys builds a vendored libopus with CMake, which
 # the workspace already requires for liboqs, so no system libopus is needed.

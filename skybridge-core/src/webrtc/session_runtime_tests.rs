@@ -119,6 +119,7 @@ async fn real_dtls_routes_the_screen_channel_without_claiming_control_readiness(
             .local_description()
             .await
             .ok_or("missing native offer")?;
+        assert!(offer.sdp.lines().any(|line| line == "a=setup:actpass"));
         stage = "installing native offer";
         receiver
             .set_remote_offer(offer.sdp)
@@ -129,6 +130,14 @@ async fn real_dtls_routes_the_screen_channel_without_claiming_control_readiness(
             .local_description()
             .await
             .ok_or("missing native answer")?;
+        // The offerer already owns the ordered channel. A second active
+        // association races its INIT on the Windows helper.
+        let roles: Vec<_> = answer
+            .sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=setup:"))
+            .collect();
+        assert_eq!(roles, ["passive"]);
         peer.set_remote_description(answer)
             .await
             .map_err(|e| e.to_string())?;

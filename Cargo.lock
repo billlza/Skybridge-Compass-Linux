@@ -4239,9 +4239,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-sctp"
-version = "0.21.1"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb430b379d90e7984306036d1646454a26b300c9c3256009eb8f7e0615e90b9"
+checksum = "10aa64252834d924ccdc9525da35680d57131310f4a39886882f1a512df8e447"
 dependencies = [
  "bytes",
  "crc32c",
@@ -4266,9 +4266,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-shared"
-version = "0.21.1"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1250e81796ac6d3d67bd04ecdb891b8371ff97c8a2ce0a5a1c1321f2e12b657b"
+checksum = "c5ac632fd876e212601befb5bf94e2d0384e703360168527f81d7fff1e6b8d9d"
 dependencies = [
  "bitflags 1.3.2",
  "bytes",
@@ -4906,6 +4906,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rtc",
  "rustls",
  "secrecy",
  "serde",

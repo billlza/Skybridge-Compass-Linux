@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
+use rtc::peer_connection::transport::RTCDtlsRole;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -626,13 +627,18 @@ impl WebRtcSession {
             .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
             .with_data_channel_send_buffer_limit(DATA_CHANNEL_SEND_BUFFER_LIMIT_BYTES);
 
+        let mut settings = SettingEngineBuilder::new();
+        if role == WebRtcRole::Answerer {
+            // An actpass offer already owns the ordered channel. Let its
+            // sender initiate SCTP. With two active openers the Windows
+            // helper stays in COOKIE-WAIT and neither channel opens.
+            settings = settings.with_answering_dtls_role(RTCDtlsRole::Server);
+        }
         if let Some(public_ip) = explicit_public_nat_ip()? {
             info!("Configuring WebRTC 1:1 NAT public host candidate");
-            let setting_engine = SettingEngineBuilder::new()
-                .with_nat_1to1_ips(vec![public_ip], RTCIceCandidateType::Host)
-                .build();
-            builder = builder.with_setting_engine(setting_engine);
+            settings = settings.with_nat_1to1_ips(vec![public_ip], RTCIceCandidateType::Host);
         }
+        builder = builder.with_setting_engine(settings.build());
 
         let peer_connection: Arc<dyn PeerConnection> = Arc::new(
             builder
