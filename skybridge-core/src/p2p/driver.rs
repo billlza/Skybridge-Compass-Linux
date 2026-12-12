@@ -3014,7 +3014,7 @@ impl HandshakeDriver {
         Ok(Some(HandshakeMessage::Finished(finished)))
     }
 
-    /// WebRTC peers expect Message B followed by the responder's Finished.
+    /// Current TCP, USB MAIN and WebRTC peers expect Message B followed by the responder's Finished.
     /// This only produces the local proof; the peer's proof still gates establishment.
     pub(crate) fn take_responder_finished(&mut self) -> Result<HandshakeMessage, P2PError> {
         let HandshakeState::WaitingFinished { session_keys } = &self.state else {

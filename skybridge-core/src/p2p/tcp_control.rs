@@ -117,6 +117,14 @@ pub enum TcpControlEvent {
         /// One-shot acknowledgement that downstream consumers installed the new epoch.
         consumer_ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// A signed LAN identity transaction requires an independent comparison.
+    /// This can grant a signing pin only and carries no session keys.
+    IdentityBindingApprovalRequired {
+        /// The exact, verified identity transcript for the six-digit prompt.
+        pairing: crate::p2p::ValidatedPairingIdentity,
+        /// Only the binding owner may consume the result.
+        decision_tx: tokio::sync::oneshot::Sender<PairingApprovalDecision>,
+    },
     /// An authenticated but unknown peer requires local SAS approval.
     PairingApprovalRequired {
         /// Remote TCP endpoint.
@@ -213,6 +221,9 @@ impl std::fmt::Debug for TcpControlEvent {
                 .field("peer_addr", peer_addr)
                 .field("suite", suite)
                 .finish_non_exhaustive(),
+            Self::IdentityBindingApprovalRequired { .. } => formatter
+                .debug_struct("TcpControlEvent::IdentityBindingApprovalRequired")
+                .finish_non_exhaustive(),
             Self::PairingApprovalRequired { peer_addr, .. } => formatter
                 .debug_struct("TcpControlEvent::PairingApprovalRequired")
                 .field("peer_addr", peer_addr)
@@ -278,6 +289,8 @@ impl From<&crate::p2p::ValidatedPairingIdentity> for PendingPairingAuthority {
         }
     }
 }
+
+mod identity_binding;
 
 type TcpControlCallback = Arc<dyn Fn(TcpControlEvent) + Send + Sync>;
 
@@ -779,6 +792,7 @@ impl TcpControlService {
 
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
+            let binding = Arc::new(identity_binding::Responder::new(security_policy.clone()));
             let mut shutdown_channel_open = true;
             loop {
                 if *shutdown_rx.borrow() {
@@ -851,9 +865,11 @@ impl TcpControlService {
                 let cb = cb.clone();
                 let transfer_keys = transfer_keys.clone();
                 let connection_admission = Arc::clone(&inbound_admission);
+                let binding = Arc::clone(&binding);
                 connections.spawn(async move {
                     let parameters = TcpControlConnectionTaskParams {
-                        stream: ControlStream::Network(stream),
+                        stream: ControlStream::Network(stream, None),
+                        binding: Some(binding),
                         peer_addr: Some(peer_addr),
                         connection_id: connection_id.clone(),
                         role: ConnectionRole::Responder,
@@ -1051,7 +1067,7 @@ impl TcpControlService {
 
         let stream = dial_with_retry(retries, || connect_tcp_endpoint(peer_addr)).await?;
         self.prepare_owned_connection(
-            ControlStream::Network(stream),
+            ControlStream::Network(stream, None),
             connection_policy,
             peer_device_id,
             expected_peer_signing_algorithm,
@@ -1068,7 +1084,7 @@ impl TcpControlService {
         expected_peer_fingerprint: Option<&str>,
     ) -> Result<PreparedTcpControlHandle, P2PError> {
         let peer_addr = match &stream {
-            ControlStream::Network(stream) => Some(stream.peer_addr()?),
+            ControlStream::Network(stream, _) => Some(stream.peer_addr()?),
             #[cfg(unix)]
             ControlStream::Usb { .. } => None,
         };
@@ -1118,6 +1134,7 @@ impl TcpControlService {
             let connection_id_for_run = connection_id_task.clone();
             let parameters = TcpControlConnectionTaskParams {
                 stream,
+                binding: None,
                 peer_addr,
                 connection_id: connection_id_for_run,
                 role: ConnectionRole::Initiator,
@@ -1287,7 +1304,7 @@ enum ConnectionRole {
 }
 
 enum ControlStream {
-    Network(TcpStream),
+    Network(TcpStream, Option<HashMap<CryptoSuiteId, Vec<u8>>>),
     #[cfg(unix)]
     Usb {
         stream: skybridge_desktop_usb::UsbStream,
@@ -1302,6 +1319,7 @@ pub use usb::UsbSelection;
 
 struct TcpControlConnectionTaskParams {
     stream: ControlStream,
+    binding: Option<Arc<identity_binding::Responder>>,
     peer_addr: Option<SocketAddr>,
     connection_id: String,
     role: ConnectionRole,
@@ -1421,27 +1439,40 @@ async fn receive_bootstrap_control_frame(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     max_frame_size: usize,
 ) -> Result<Vec<u8>, P2PError> {
+    receive_bootstrap_until(
+        reader,
+        max_frame_size,
+        crate::p2p::INBOUND_FIRST_FRAME_DEADLINE,
+    )
+    .await
+}
+
+async fn receive_bootstrap_until(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    max_frame_size: usize,
+    wait: std::time::Duration,
+) -> Result<Vec<u8>, P2PError> {
     let maximum = max_frame_size.min(crate::p2p::admission::MAXIMUM_PRE_AUTHENTICATION_FRAME_BYTES);
-    tokio::time::timeout(crate::p2p::INBOUND_FIRST_FRAME_DEADLINE, async {
+    tokio::time::timeout(wait, async {
         let mut prefix = [0u8; 4];
         reader.read_exact(&mut prefix).await.map_err(|error| {
-            P2PError::Protocol(format!("SKR-1 response prefix read failed: {error}"))
+            P2PError::Protocol(format!("bootstrap response prefix read failed: {error}"))
         })?;
         let length = u32::from_be_bytes(prefix) as usize;
         if length == 0 || length > maximum {
             return Err(P2PError::InvalidMessage(format!(
-                "SKR-1 response frame length {length} exceeds maximum {maximum}"
+                "bootstrap response frame length {length} exceeds maximum {maximum}"
             )));
         }
         let mut payload = vec![0u8; length];
         reader.read_exact(&mut payload).await.map_err(|error| {
-            P2PError::Protocol(format!("SKR-1 response payload read failed: {error}"))
+            P2PError::Protocol(format!("bootstrap response payload read failed: {error}"))
         })?;
         Ok(payload)
     })
     .await
     .map_err(|_| P2PError::Timeout {
-        stage: "SKR-1 response frame",
+        stage: "signed bootstrap response frame",
     })?
 }
 
@@ -1760,6 +1791,7 @@ async fn run_tcp_control_connection(
 ) -> Result<(), P2PError> {
     let TcpControlConnectionTaskParams {
         stream,
+        binding,
         peer_addr,
         connection_id,
         role,
@@ -1781,14 +1813,14 @@ async fn run_tcp_control_connection(
     let trust_policy = policy.trust;
     #[cfg(unix)]
     let (stream, route, local_file_address, fresh_keys) = match stream {
-        ControlStream::Network(tcp) => {
+        ControlStream::Network(tcp, keys) => {
             let local = tcp.local_addr()?;
             let peer = tcp.peer_addr()?;
             (
                 Box::new(tcp) as skybridge_desktop_usb::UsbStream,
                 crate::transfer::classic::Carrier::Network(peer),
                 Some((local, peer)),
-                None,
+                keys,
             )
         }
         ControlStream::Usb { stream, link, keys } => (
@@ -1799,9 +1831,7 @@ async fn run_tcp_control_connection(
         ),
     };
     #[cfg(not(unix))]
-    let ControlStream::Network(stream) = stream;
-    #[cfg(not(unix))]
-    let fresh_keys = None;
+    let ControlStream::Network(stream, fresh_keys) = stream;
     #[cfg(unix)]
     let mut file_listener = crate::transfer::classic::Listener::default();
     #[cfg(unix)]
@@ -1865,7 +1895,7 @@ async fn run_tcp_control_connection(
         if let Some(peer_device_id) = peer_device_id_hint
             .as_deref()
             .map(str::trim)
-            .filter(|id| !id.is_empty() && uuid::Uuid::parse_str(id).is_ok())
+            .filter(|id| super::soa::strong_uuid(id).is_some())
         {
             let local_peer_id = super::soa::canonical_peer_id_bytes(&identity.device_id);
             let target_peer_id = super::soa::canonical_peer_id_bytes(peer_device_id);
@@ -2131,6 +2161,28 @@ async fn run_tcp_control_connection(
                             "TCP bootstrap frame is missing its length prefix".to_string(),
                         )
                     })?;
+                    if let Some(service)=binding.as_ref()
+                        && let Ok(message)=serde_json::from_slice::<identity_binding::Envelope>(bootstrap_payload)
+                    {
+                        if let Some(lease)=admission_lease.as_mut(){
+                            lease.transition(if matches!(message,identity_binding::Envelope::Confirm(_)){
+                                InboundAdmissionStage::ProtocolIdentityConfirmation
+                            } else {InboundAdmissionStage::BootstrapCrypto});
+                        }
+                        // Only one message is permitted on each bootstrap socket.
+                        // Losing the confirmation connection cancels its decision.
+                        let mut extra=[0u8;1];
+                        let encoded=tokio::select!{
+                            biased;
+                            result=reader.read(&mut extra)=>{
+                                result?;
+                                return Err(P2PError::Protocol("identity binding connection closed or sent extra data".to_owned()));
+                            }
+                            result=service.process(message,&identity,policy,callback.as_ref())=>result?,
+                        };
+                        send_raw_frame(&mut writer,&encoded,max_frame_size).await?;
+                        break;
+                    }
                     if let Ok(AppMessage::KemRefreshRequest(request)) =
                         serde_json::from_slice::<AppMessage>(bootstrap_payload)
                     {
@@ -2943,12 +2995,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let policy = service.policy_for_new_connection().unwrap();
-            let negotiated = crate::p2p::KemRefreshRequestPayload::negotiated_usb(
+            let negotiated = crate::p2p::KemRefreshRequestPayload::negotiated_request(
                 &requester,
                 service.identity.device_id(),
                 &responder_fingerprint,
                 policy,
-                "5".repeat(64),
+                Some("5".repeat(64)),
             )
             .unwrap();
             assert_eq!(negotiated.version, 3);

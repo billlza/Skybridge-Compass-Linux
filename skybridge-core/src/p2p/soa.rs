@@ -85,8 +85,24 @@ impl SoaExtension {
 ///
 /// `peerId = SHA256(trim(lowercased(deviceIdString)))`
 pub fn canonical_peer_id_bytes(raw: &str) -> [u8; 32] {
-    let normalized = raw.trim().to_lowercase();
-    Sha256::digest(normalized.as_bytes()).into()
+    let value = canonical_id(raw);
+    Sha256::digest(value.as_bytes()).into()
+}
+
+fn canonical_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut id = lower.as_str();
+    while let Some(inner) = id.strip_prefix("recent:") {
+        id = inner;
+    }
+    id = id.strip_prefix("mac:").unwrap_or(id);
+    id.strip_prefix("id:").unwrap_or(id).to_owned()
+}
+
+pub(super) fn strong_uuid(raw: &str) -> Option<uuid::Uuid> {
+    let id = canonical_id(raw);
+    let uuid = uuid::Uuid::parse_str(&id).ok()?;
+    (uuid.to_string() == id).then_some(uuid)
 }
 
 /// Canonical SOA pairKey (sorted concatenation).
@@ -309,6 +325,20 @@ fn is_remote_winner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strong_soa_uses_the_same_bare_uuid_for_windows_and_apple_device_ids() {
+        let bare = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for id in [
+            format!("id:{bare}"),
+            format!("recent:mac:id:{}", bare.to_uppercase()),
+        ] {
+            assert!(strong_uuid(&id).is_some());
+            assert_eq!(canonical_peer_id_bytes(&id), canonical_peer_id_bytes(bare));
+        }
+        assert!(strong_uuid("bonjour:a@local.").is_none());
+        assert!(strong_uuid("id:192.168.1.10").is_none());
+    }
+
     use super::*;
     use rand::RngExt;
     use std::sync::{

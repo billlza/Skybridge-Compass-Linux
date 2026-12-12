@@ -168,15 +168,14 @@ impl KemRefreshRequestPayload {
         Ok(request)
     }
 
-    /// Construct a single negotiated request for a current USB peer. Never retry
+    /// Construct a single negotiated request for a current LAN or USB peer. Never retry
     /// a signed failure as an older version or with a less restrictive policy.
-    #[cfg(unix)]
-    pub(crate) fn negotiated_usb(
+    pub(crate) fn negotiated_request(
         identity: &LocalIdentity,
         target: &str,
         pin: &str,
         policy: super::ConnectionSecurityPolicy,
-        endpoint: String,
+        endpoint: Option<String>,
     ) -> Result<Self, SignedKemRefreshError> {
         let inventory = negotiation::Inventory::capture(
             identity,
@@ -191,7 +190,7 @@ impl KemRefreshRequestPayload {
             target,
             pin,
             inventory.ids == [negotiation::Q],
-            Some(endpoint),
+            endpoint,
         )?;
         request.version = SKR3_VERSION;
         request.platform = Some(inventory.platform);
@@ -1156,7 +1155,7 @@ fn is_endpoint_alias(raw: &str) -> bool {
     unscoped.parse::<IpAddr>().is_ok()
 }
 
-fn canonical_line_encoding(fields: &[(&str, String)]) -> Vec<u8> {
+pub(super) fn canonical_line_encoding(fields: &[(&str, String)]) -> Vec<u8> {
     fields
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
@@ -1165,7 +1164,7 @@ fn canonical_line_encoding(fields: &[(&str, String)]) -> Vec<u8> {
         .into_bytes()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 

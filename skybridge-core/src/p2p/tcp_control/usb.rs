@@ -1,10 +1,11 @@
 //! Outbound USB uses the same authenticated control state machine as LAN.
 //! Inventory identifiers are routing hints only. Peer trust must predate attach.
+use super::identity_binding::strict_policy;
 use super::{ControlStream, PreparedTcpControlHandle, TcpControlService};
 use crate::crypto::{signature::SignatureAlgorithm, suite::CryptoSuiteId};
 use crate::p2p::{
-    AppMessage, ConnectionSecurityPolicy, CryptoTier, KemRefreshRequestPayload, P2PError,
-    PeerIdentity, TrustStore, enforce_outbound_trust_policy,
+    AppMessage, KemRefreshRequestPayload, P2PError, PeerIdentity, TrustStore,
+    enforce_outbound_trust_policy,
 };
 use skybridge_desktop_usb::{UsbLink, UsbPeer};
 use std::{sync::Arc, time::Duration};
@@ -94,18 +95,6 @@ impl UsbSelection {
     }
 }
 
-fn usb_policy(policy: ConnectionSecurityPolicy) -> Result<ConnectionSecurityPolicy, P2PError> {
-    let (mut policy, _) = policy
-        .for_control_path_signing_algorithm(SignatureAlgorithm::MlDsa65)
-        .map_err(|_| invalid("USB MAIN requires an enabled post-quantum authority"))?;
-    policy.handshake.require_pqc = true;
-    policy.handshake.allow_classic_fallback = false;
-    if policy.handshake.minimum_tier == CryptoTier::Classic {
-        policy.handshake.minimum_tier = CryptoTier::NativePqc;
-    }
-    Ok(policy)
-}
-
 pub(super) fn require_authority(
     peer: &PeerIdentity,
     target: Option<&str>,
@@ -134,7 +123,7 @@ impl TcpControlService {
         &self,
         selected: &UsbSelection,
     ) -> Result<PreparedTcpControlHandle, P2PError> {
-        let policy = usb_policy(self.policy_for_new_connection()?)?;
+        let policy = strict_policy(self.policy_for_new_connection()?)?;
         let local = self.identity.device_id();
         selected.require_pin(local)?;
         let target = selected.peer_id.as_str();
@@ -153,12 +142,12 @@ impl TcpControlService {
             selected.require_advertisement(&link.inspect_apple().await?)?;
         }
         selected.require_pin(local)?;
-        let request = KemRefreshRequestPayload::negotiated_usb(
+        let request = KemRefreshRequestPayload::negotiated_request(
             &self.identity,
             target,
             pin,
             policy,
-            link.endpoint_digest(target),
+            Some(link.endpoint_digest(target)),
         )
         .map_err(|e| invalid(&e.to_string()))?;
         let outgoing = serde_json::to_vec(&AppMessage::KemRefreshRequest(request.clone()))
@@ -183,7 +172,8 @@ mod tests {
     use crate::crypto::signature::compute_authoritative_public_key_fingerprint as fingerprint;
     use crate::discovery::Platform;
     use crate::p2p::{
-        ConnectionTrustPolicy, HandshakePolicy, LocalCryptoSuitePolicy, LocalIdentity,
+        ConnectionSecurityPolicy, ConnectionTrustPolicy, HandshakePolicy, LocalCryptoSuitePolicy,
+        LocalIdentity,
     };
     const ML: CryptoSuiteId = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
     const Q: CryptoSuiteId = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
@@ -193,17 +183,17 @@ mod tests {
             HandshakePolicy::default_policy(),
             ConnectionTrustPolicy::default(),
         );
-        let policy = usb_policy(initial).unwrap();
+        let policy = strict_policy(initial).unwrap();
         assert!(policy.handshake.require_pqc && !policy.handshake.allow_classic_fallback);
         assert!(!policy.local_crypto_suite_policy.allows_classic());
         assert!(
-            usb_policy(ConnectionSecurityPolicy {
+            strict_policy(ConnectionSecurityPolicy {
                 local_crypto_suite_policy: LocalCryptoSuitePolicy::ClassicOnly,
                 ..initial
             })
             .is_err()
         );
-        let q = usb_policy(ConnectionSecurityPolicy {
+        let q = strict_policy(ConnectionSecurityPolicy {
             local_crypto_suite_policy: LocalCryptoSuitePolicy::QPeriaptBetaOnly,
             ..initial
         })

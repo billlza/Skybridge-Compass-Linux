@@ -152,7 +152,7 @@ impl std::str::FromStr for CryptoTier {
 }
 
 /// Handshake policy (mirrors macOS/iOS policy gates)
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakePolicy {
     /// Require PQC (no classic-only negotiation)
     pub require_pqc: bool,

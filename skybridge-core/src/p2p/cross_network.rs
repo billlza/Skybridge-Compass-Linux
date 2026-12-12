@@ -149,16 +149,15 @@ fn validate_message_a_length(
 }
 
 fn queue_handshake_response(
-    transport: ApplicationTransport,
     driver: &mut HandshakeDriver,
     response: HandshakeMessage,
     events: &mut Vec<CrossNetworkInbound>,
 ) -> Result<(), P2PError> {
     let is_message_b = matches!(&response, HandshakeMessage::MessageB(_));
     let first = encode_outbound_handshake_message(&response)?;
-    // The receiver waits for both B and this proof before returning its own
-    // Finished. Never publish session keys merely because these frames were queued.
-    let finished = if transport == ApplicationTransport::WebRtc && is_message_b {
+    // Apple and Windows wait for our proof before returning their own on
+    // TCP, USB MAIN and WebRTC. Queuing this pair cannot publish keys.
+    let finished = if is_message_b {
         Some(encode_outbound_handshake_message(
             &driver.take_responder_finished()?,
         )?)
@@ -1232,12 +1231,7 @@ impl CrossNetworkChannel {
                     let driver = self.rekey_driver.as_mut().ok_or_else(|| {
                         P2PError::Protocol("missing active rekey response owner".into())
                     })?;
-                    if let Err(error) = queue_handshake_response(
-                        self.application_transport,
-                        driver,
-                        response,
-                        &mut out,
-                    ) {
+                    if let Err(error) = queue_handshake_response(driver, response, &mut out) {
                         return Err(self.terminalize_active_rekey_error(error));
                     }
                 }
@@ -1345,12 +1339,7 @@ impl CrossNetworkChannel {
             validate_message_a_length(&hm, frame.len())?;
             let response = self.driver.process_message(hm).await?;
             if let Some(response) = response {
-                queue_handshake_response(
-                    self.application_transport,
-                    &mut self.driver,
-                    response,
-                    &mut out,
-                )?;
+                queue_handshake_response(&mut self.driver, response, &mut out)?;
             }
 
             // If handshake just completed, publish keys.
@@ -1946,6 +1935,15 @@ mod tests {
 
     #[tokio::test]
     async fn webrtc_responder_sends_server_finished_after_b_without_admitting_application_data() {
+        verify_responder_finished_order(ApplicationTransport::WebRtc).await;
+    }
+
+    #[tokio::test]
+    async fn tcp_and_usb_main_send_server_finished_after_b_before_waiting_for_client_proof() {
+        verify_responder_finished_order(ApplicationTransport::TcpControl).await;
+    }
+
+    async fn verify_responder_finished_order(transport: ApplicationTransport) {
         let policy = HandshakePolicy::default();
         let mut a = CrossNetworkChannel::new_initiator(
             make_identity("initiator-awaits-server-proof"),
@@ -1957,6 +1955,8 @@ mod tests {
             policy,
         )
         .unwrap();
+        a.application_transport = transport;
+        b.application_transport = transport;
         let request = a.start_handshake().await.unwrap();
         let response = b
             .push_inbound_chunk(&encode_frame(&request).unwrap())
@@ -1967,7 +1967,7 @@ mod tests {
             CrossNetworkInbound::OutboundFrame(server_finished),
         ] = response.as_slice()
         else {
-            panic!("WebRTC responder must deliver MessageB and Finished in order")
+            panic!("responder must deliver MessageB and Finished in order")
         };
         let decode = |bytes: &[u8]| {
             HandshakeMessage::from_bytes(unwrap_handshake_padding_p1_if_needed(bytes).unwrap())

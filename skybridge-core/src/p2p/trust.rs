@@ -227,7 +227,7 @@ pub enum CurrentPathLifecycleState {
 }
 
 /// Local trust policy gates enforced by the connection stack.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConnectionTrustPolicy {
     /// Reject peers that do not already have a verified trust record.
     pub block_unknown: bool,
@@ -254,6 +254,13 @@ pub struct TrustedPeerSummary {
 pub struct TrustStore {
     path: PathBuf,
     data: TrustStoreData,
+}
+
+#[derive(PartialEq, Eq)]
+enum TrustCommit {
+    Control,
+    MutualWebRtc,
+    SigningIdentity,
 }
 
 impl TrustStore {
@@ -330,7 +337,7 @@ impl TrustStore {
         &mut self,
         transaction: ApprovedPeerTrustTransaction,
     ) -> Result<(), TrustError> {
-        self.commit_peer(transaction, false)
+        self.commit_peer(transaction, TrustCommit::Control, || Ok(()))
     }
 
     /// Store bilateral WebRTC evidence atomically with its exact signing authority.
@@ -344,7 +351,7 @@ impl TrustStore {
                 "WebRTC approval transcript changed".into(),
             ));
         }
-        self.commit_peer(transaction, true)
+        self.commit_peer(transaction, TrustCommit::MutualWebRtc, || Ok(()))
     }
 
     /// Existing TCP or legacy local-only approvals do not prove two-party comparison.
@@ -368,10 +375,29 @@ impl TrustStore {
             .is_some_and(|pin| pin.eq_ignore_ascii_case(&peer.public_key_fingerprint)))
     }
 
+    /// Commit a signing pin only, preserving previously authenticated KEM material.
+    pub(super) fn commit_protocol_identity(
+        &mut self,
+        transaction: ApprovedPeerTrustTransaction,
+        require_current: impl FnOnce() -> Result<(), P2PError>,
+    ) -> Result<(), TrustError> {
+        if !transaction.pairing.kem_public_keys.is_empty()
+            || transaction.pairing.peer.signing_algorithm != SignatureAlgorithm::MlDsa65
+        {
+            return Err(TrustError::Conflict(
+                "identity binding may only commit a signing pin".into(),
+            ));
+        }
+        self.commit_peer(transaction, TrustCommit::SigningIdentity, || {
+            require_current().map_err(|error| TrustError::Conflict(error.to_string()))
+        })
+    }
+
     fn commit_peer(
         &mut self,
         transaction: ApprovedPeerTrustTransaction,
-        mutual: bool,
+        source: TrustCommit,
+        require_current: impl FnOnce() -> Result<(), TrustError>,
     ) -> Result<(), TrustError> {
         ensure_approval_is_live(transaction.pairing.expires_at)?;
         let pairing = transaction.pairing;
@@ -397,6 +423,9 @@ impl TrustStore {
                             peer.device_id
                         )));
                     }
+                    if source == TrustCommit::SigningIdentity {
+                        return Ok(());
+                    }
                 }
 
                 let entry =
@@ -418,7 +447,7 @@ impl TrustStore {
                             signed_kem_refresh: None,
                         });
 
-                if mutual {
+                if source == TrustCommit::MutualWebRtc {
                     entry.mutual_webrtc_fingerprint = Some(peer.public_key_fingerprint.clone());
                 }
                 entry.verified = true;
@@ -467,7 +496,10 @@ impl TrustStore {
                 entry.kem_authority_fingerprint = Some(peer.public_key_fingerprint.clone());
                 Ok(())
             },
-            move || ensure_approval_is_live(expires_at),
+            move || {
+                require_current()?;
+                ensure_approval_is_live(expires_at)
+            },
         )
     }
 

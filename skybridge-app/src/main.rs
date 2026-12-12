@@ -8290,6 +8290,33 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 }
             });
         }
+        TcpControlEvent::IdentityBindingApprovalRequired {pairing,mut decision_tx} => {
+            let ui=ui_tx_tcp.clone();
+            let settings=runtime_settings_tcp.clone();
+            runtime_tcp.spawn(async move {
+                let prompt=new_local_prompt_id();
+                let decision=tokio::select!{
+                    biased;
+                    _=decision_tx.closed()=>{
+                        if let Err(error)=ui.try_send(UiEvent::PeerTrustDismissed{prompt_id:prompt.clone()}){
+                            tracing::warn!(%error,"Could not dismiss the expired identity comparison");
+                        }
+                        return;
+                    }
+                    result=request_persistent_peer_trust(ui.clone(),prompt.clone(),"LAN",pairing,None,None,settings)=>match result{
+                        Ok(Some(transaction))=>PairingApprovalDecision::Approved(Box::new(transaction)),
+                        Ok(None)=>PairingApprovalDecision::Denied,
+                        Err(error)=>{
+                            tracing::warn!(%error,"LAN identity comparison could not be completed");
+                            PairingApprovalDecision::Denied
+                        }
+                    }
+                };
+                if decision_tx.send(decision).is_err(){
+                    tracing::info!("LAN identity binding ended before the decision");
+                }
+            });
+        }
         TcpControlEvent::PairingApprovalRequired {
             connection_id,
             pairing,
@@ -11657,35 +11684,16 @@ async fn connect_discovered_device(request: ConnectDiscoveredDeviceRequest) {
         }
         return;
     };
-    let fingerprint_hint = (!device.public_key_fingerprint.is_empty())
-        .then_some(device.public_key_fingerprint.as_str());
-
     let deadline =
         std::time::Duration::from_secs(u64::from(current_settings.network.connection_timeout_secs));
-    let prepared = tokio::time::timeout(
-        deadline,
-        tcp.prepare_connect_with_dial_retries(
+    let prepared = tcp
+        .prepare_discovered_connection(
+            &device,
             addr,
-            Some(&device.device_id),
-            fingerprint_hint,
             current_settings.network.dial_retries,
-        ),
-    )
-    .await;
-    let prepared = match prepared {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            let _ = dashboard_tx.try_send(DashboardUiEvent::ConnectionStatus(ConnectionUpdate {
-                message: "TCP connection to the selected device timed out".into(),
-                phase: ConnectionPhase::Failed,
-                connection_id: None,
-                peer_id: Some(peer_id),
-                peer_name: Some(peer_name),
-                streaming: None,
-            }));
-            return;
-        }
-    };
+            deadline,
+        )
+        .await;
     match prepared {
         Ok(prepared) => {
             let owner = ControlRegistration {

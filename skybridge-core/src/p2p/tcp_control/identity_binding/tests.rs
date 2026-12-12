@@ -1,0 +1,400 @@
+use super::*;
+use crate::crypto::suite::CryptoSuiteId;
+use crate::p2p::{
+    ConnectionTrustPolicy, HandshakePolicy, PairingAdmissionCoordinator, SwiftDateSeconds,
+};
+use uuid::Uuid;
+
+const ML: CryptoSuiteId = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+fn participant() -> LocalIdentity {
+    LocalIdentity::generate(Uuid::new_v4().to_string(), &[ML]).unwrap()
+}
+fn policy() -> ConnectionSecurityPolicy {
+    ConnectionSecurityPolicy::new(
+        HandshakePolicy::default_policy(),
+        ConnectionTrustPolicy::default(),
+    )
+}
+
+#[test]
+fn canonical_bytes_match_apple_and_windows_but_the_golden_never_grants_a_pin() {
+    let now = SwiftDateSeconds(721_692_800.);
+    let later = SwiftDateSeconds(now.0 + 300.);
+    let r = Request {
+        version: 3,
+        transaction_id: Uuid::parse_str("00112233-4455-6677-8899-AABBCCDDEEFF").unwrap(),
+        requester_device_id: "id:ios-golden".into(),
+        target_device_id: "id:mac-golden".into(),
+        requested_protocol_signing_algorithms: vec!["Ed25519".into()],
+        requester_protocol_signing_algorithm: "Ed25519".into(),
+        requester_protocol_identity_public_key: vec![0x22; 32],
+        requester_protocol_identity_fingerprint: "a".repeat(64),
+        requester_signature: vec![0x11; 64],
+        nonce: (0..24).collect(),
+        sent_at: now,
+        policy_require_pqc: true,
+        policy_allow_classic_fallback: false,
+        route_scope: "lan".into(),
+        bonjour_endpoint_digest: Some("c".repeat(64)),
+    };
+    let c = Candidate {
+        version: 2,
+        transaction_id: r.transaction_id,
+        device_id: r.target_device_id.clone(),
+        aliases: vec!["id:mac-golden".into(), "bonjour:mac-golden@local.".into()],
+        protocol_signing_algorithm: "Ed25519".into(),
+        protocol_identity_public_key: vec![0x44; 32],
+        protocol_identity_fingerprint: "b".repeat(64),
+        device_name: Some("Golden Mac".into()),
+        sent_at: now,
+        expires_at: later,
+        request_nonce: r.nonce.clone(),
+        request_hash_hex: r.hash().unwrap(),
+        signature: vec![0x33; 64],
+        policy_require_pqc: true,
+        policy_allow_classic_fallback: false,
+        route_scope: "lan".into(),
+        bonjour_endpoint_digest: r.bonjour_endpoint_digest.clone(),
+    };
+    let mut v = Confirm::unsigned(&r, &c, now, later, vec![0x55; 24]).unwrap();
+    v.requester_signature = vec![0x66; 64];
+    let ack = Ack::unsigned(&v, now, later).unwrap();
+    assert_eq!(
+        r.hash().unwrap(),
+        "0b57a8713f6eba3c41061d38c1b33dcfa11750885976f0d5828916d3ac8f01ad"
+    );
+    assert_eq!(
+        c.hash().unwrap(),
+        "4cbf643a7041361d658f6ba4d7960ec42a962e76275e38098de6a09ebf581e1a"
+    );
+    assert_eq!(
+        hex::encode(c.sas(&r).unwrap()),
+        "724f79895460bfcb6e7136e637998b22285dca087573ed257678293c95ecd950"
+    );
+    assert_eq!(
+        v.hash().unwrap(),
+        "78a1f5b29b7535479de0ea576fb778624b5bab359483e3024bbb61acf223566a"
+    );
+    assert_eq!(
+        crate::p2p::signed_kem_refresh::sha256_hex(&ack.text().unwrap()),
+        "f6edad1347d9b1bd805e326491ca5a4fe52870dbfed233af6fc56ee38a89f760"
+    );
+    assert!(r.shape().is_err());
+}
+
+#[tokio::test]
+async fn all_four_signatures_and_the_whole_transcript_are_required() {
+    let a = participant();
+    let b = participant();
+    let r = Request::create(&a, b.device_id()).await.unwrap();
+    r.verify_request(&b).await.unwrap();
+    let c = Candidate::create(&r, &b).await.unwrap();
+    let pin = &c.protocol_identity_fingerprint;
+    c.verify_candidate(&r, pin).await.unwrap();
+    let v = Confirm::create(&r, &c, &a).await.unwrap();
+    v.verify_confirm(&r, &c).await.unwrap();
+    let ack = Ack::create(&v, &b).await.unwrap();
+    ack.verify_ack(&r, &c, &v).await.unwrap();
+    let mut bad = r.clone();
+    bad.requester_signature[0] ^= 1;
+    assert!(bad.verify_request(&b).await.is_err());
+    assert!(r.verify_request(&participant()).await.is_err());
+    let mut bad = c.clone();
+    bad.signature[0] ^= 1;
+    assert!(bad.verify_candidate(&r, pin).await.is_err());
+    assert!(c.verify_candidate(&r, &"0".repeat(64)).await.is_err());
+    let mut bad = v.clone();
+    bad.requester_signature[0] ^= 1;
+    assert!(bad.verify_confirm(&r, &c).await.is_err());
+    let mut bad = v.clone();
+    bad.confirmation_nonce[0] ^= 1;
+    assert!(ack.verify_ack(&r, &c, &bad).await.is_err());
+    let mut bad = ack.clone();
+    bad.responder_signature[0] ^= 1;
+    assert!(bad.verify_ack(&r, &c, &v).await.is_err());
+    let mut bad = ack.clone();
+    bad.accepted = false;
+    assert!(bad.verify_ack(&r, &c, &v).await.is_err());
+    let mut bad = ack;
+    bad.expires_at = SwiftDateSeconds(v.expires_at.0 + 1.);
+    assert!(bad.verify_ack(&r, &c, &v).await.is_err());
+    let mut bad = r;
+    bad.policy_allow_classic_fallback = true;
+    assert!(bad.shape().is_err());
+}
+
+#[tokio::test]
+async fn responder_requires_live_policy_and_the_exact_local_decision_before_writing() {
+    let b = participant();
+    let policies = ConnectionSecurityPolicyPublisher::new(policy());
+    let responder = Responder::new(policies.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let prompt: TcpControlCallback = std::sync::Arc::new(move |event| tx.send(event).unwrap());
+    for scenario in ["reject", "policy", "unrelated", "restored", "approve"] {
+        let a = participant();
+        let r = Request::create(&a, b.device_id()).await.unwrap();
+        let request =
+            || responder.process(Envelope::Request(r.clone()), &b, policy(), Some(&prompt));
+        let bytes = request().await.unwrap();
+        assert_eq!(bytes, request().await.unwrap());
+        let Envelope::Candidate(c) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("expected candidate")
+        };
+        let TcpControlEvent::IdentityBindingApprovalRequired {
+            pairing,
+            decision_tx,
+        } = rx.recv().await.unwrap()
+        else {
+            panic!("expected prompt")
+        };
+        assert!(rx.try_recv().is_err());
+        let pin = c.protocol_identity_fingerprint.clone();
+        c.verify_candidate(&r, &pin).await.unwrap();
+        assert!(!TrustStore::load().unwrap().is_trusted(a.device_id()));
+        let v = Confirm::create(&r, &c, &a).await.unwrap();
+        let confirm =
+            || responder.process(Envelope::Confirm(v.clone()), &b, policy(), Some(&prompt));
+        let other = c.approval(&r, true).unwrap();
+        assert_eq!(pairing.verification_code(), other.verification_code());
+        let code = pairing.verification_code().to_owned();
+        let decision = match scenario {
+            "reject" => PairingApprovalDecision::Denied,
+            _ => PairingApprovalDecision::Approved(Box::new(
+                PairingAdmissionCoordinator::confirm_persistent_trust(
+                    if scenario == "unrelated" {
+                        other
+                    } else {
+                        pairing
+                    },
+                    &code,
+                )
+                .unwrap(),
+            )),
+        };
+        decision_tx.send(decision).unwrap();
+        if scenario == "policy" {
+            policies.publish_invalid();
+        }
+        if scenario == "restored" {
+            policies.publish_invalid();
+            policies.publish_valid(policy());
+        }
+        // Identical policy reloads should preserve a comparison in progress.
+        if scenario != "policy" {
+            policies.publish_valid(policy());
+        }
+        let outcome = confirm().await;
+        policies.publish_valid(policy());
+        let store = TrustStore::load().unwrap();
+        if scenario == "approve" {
+            let reply = outcome.unwrap();
+            let Envelope::Ack(ack) = serde_json::from_slice(&reply).unwrap() else {
+                panic!("expected final acknowledgement")
+            };
+            ack.verify_ack(&r, &c, &v).await.unwrap();
+            assert!(store.is_trusted(a.device_id()));
+            assert!(store.peer_kem_keys(a.device_id()).is_empty());
+            assert_eq!(reply, confirm().await.unwrap());
+            TrustStore::load()
+                .unwrap()
+                .remove_peer(a.device_id())
+                .unwrap();
+            assert!(confirm().await.is_err());
+        } else {
+            assert!(outcome.is_err());
+            assert!(!store.is_trusted(a.device_id()));
+        }
+    }
+}
+
+// Use two processes so that each side owns an independent trust store, SOA
+// arbiter and transport. The private Unix socket models only the out-of-band
+// human comparison. All four messages, SKR and MAIN travel over TCP.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn independent_desktops_pair_refresh_and_finish_before_installing_file_keys() {
+    use crate::{
+        discovery::{DiscoveredDevice, Platform},
+        p2p::TcpControlService,
+        transfer::TransferKeyStore,
+    };
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+        sync::mpsc,
+        time::timeout,
+    };
+
+    async fn compare(
+        ui: &mut mpsc::UnboundedReceiver<TcpControlEvent>,
+        link: &mut UnixStream,
+        expected: &str,
+    ) {
+        let (pairing, decision_tx) = loop {
+            match ui.recv().await.unwrap() {
+                TcpControlEvent::IdentityBindingApprovalRequired {
+                    pairing,
+                    decision_tx,
+                } => break (pairing, decision_tx),
+                TcpControlEvent::Failed { error, .. } => panic!("binding stopped: {error}"),
+                TcpControlEvent::HandshakeEstablished { .. } => {
+                    panic!("handshake before six-digit approval")
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(pairing.peer().device_id, expected);
+        assert!(!TrustStore::load().unwrap().is_trusted(expected));
+        assert_eq!(pairing.verification_code().len(), 6);
+        link.write_all(pairing.verification_code().as_bytes())
+            .await
+            .unwrap();
+        let mut code = [0u8; 6];
+        link.read_exact(&mut code).await.unwrap();
+        let approval = PairingAdmissionCoordinator::confirm_persistent_trust(
+            pairing,
+            std::str::from_utf8(&code).unwrap(),
+        )
+        .unwrap();
+        decision_tx
+            .send(PairingApprovalDecision::Approved(Box::new(approval)))
+            .unwrap();
+    }
+    async fn finish(
+        ui: &mut mpsc::UnboundedReceiver<TcpControlEvent>,
+        keys: &TransferKeyStore,
+        link: &mut UnixStream,
+        peer: &str,
+    ) {
+        let transcript = loop {
+            match ui.recv().await.unwrap() {
+                TcpControlEvent::Failed { error, .. } => {
+                    panic!("control handshake stopped: {error}")
+                }
+                TcpControlEvent::HandshakeEstablished {
+                    session_keys,
+                    suite,
+                    ..
+                } => {
+                    assert!(suite.is_pqc());
+                    break session_keys.transcript_hash.clone();
+                }
+                TcpControlEvent::IdentityBindingApprovalRequired { .. }
+                | TcpControlEvent::PairingApprovalRequired { .. } => {
+                    panic!("a second approval was requested")
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(transcript.len(), 32);
+        assert!(
+            TrustStore::load()
+                .unwrap()
+                .peer_pinned_fingerprint_for_algorithm(peer, SignatureAlgorithm::MlDsa65)
+                .is_some()
+        );
+        while keys.recv_file_key(peer).is_none() {
+            if let Ok(TcpControlEvent::Failed { error, .. }) = ui.try_recv() {
+                panic!("identity exchange stopped: {error}");
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        link.write_all(&transcript).await.unwrap();
+        let mut received = [0; 32];
+        link.read_exact(&mut received).await.unwrap();
+        assert_eq!(received.as_slice(), transcript);
+    }
+    const LINK: &str = "SKYBRIDGE_TEST_PIB_COMPARISON_SOCKET";
+    timeout(Duration::from_secs(35), async {
+        let local = participant();
+        let my_id = local.device_id().to_owned();
+        let pin = proof::fingerprint(
+            local
+                .signing_public_key(SignatureAlgorithm::MlDsa65)
+                .unwrap(),
+        );
+        let (tx, mut ui) = mpsc::unbounded_channel();
+        let mut service = TcpControlService::new(local, HandshakePolicy::default_policy());
+        let keys = Arc::new(TransferKeyStore::new());
+        service.set_transfer_key_store(keys.clone());
+        service.on_event(move |event| {
+            tx.send(event).unwrap();
+        });
+        if let Some(socket) = std::env::var_os(LINK) {
+            let mut link = UnixStream::connect(socket).await.unwrap();
+            let listener = service
+                .start_listening_ready("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let mut peer = [0; 36];
+            link.read_exact(&mut peer).await.unwrap();
+            let peer = std::str::from_utf8(&peer).unwrap();
+            link.write_u16(listener.local_addr().port()).await.unwrap();
+            link.write_all(my_id.as_bytes()).await.unwrap();
+            link.write_all(pin.as_bytes()).await.unwrap();
+            compare(&mut ui, &mut link, peer).await;
+            finish(&mut ui, &keys, &mut link, peer).await;
+            assert_eq!(link.read_u8().await.unwrap(), 1);
+            listener.shutdown().await.unwrap();
+        } else {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("approval.sock");
+            let comparison = UnixListener::bind(&socket).unwrap();
+            let mut server = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(
+                    concat!(
+                        module_path!(),
+                        "::independent_desktops_pair_refresh_and_finish_before_installing_file_keys"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                )
+                .arg("--nocapture")
+                .env(LINK, &socket)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (mut link, _) = tokio::select! {
+                result=comparison.accept()=>result.unwrap(),
+                ended=server.wait()=>panic!("comparison service exited early: {ended:?}"),
+            };
+            link.write_all(my_id.as_bytes()).await.unwrap();
+            let address =
+                std::net::SocketAddr::from(([127, 0, 0, 1], link.read_u16().await.unwrap()));
+            let mut remote = [0u8; 36];
+            let mut pin = [0u8; 64];
+            link.read_exact(&mut remote).await.unwrap();
+            link.read_exact(&mut pin).await.unwrap();
+            let mut device = DiscoveredDevice::new(
+                String::from_utf8(remote.into()).unwrap(),
+                "Comparison".into(),
+                String::from_utf8(pin.into()).unwrap(),
+                Platform::Windows,
+            );
+            device.protocol_version = "2".into();
+            device.addresses.push(address);
+            let peer = &device.device_id;
+            let (prepared, ()) = tokio::join!(
+                service.prepare_discovered_connection(&device, address, 0, Duration::from_secs(4)),
+                compare(&mut ui, &mut link, peer)
+            );
+            let prepared = prepared.unwrap();
+            assert!(keys.recv_file_key(peer).is_none());
+            let trust = TrustStore::load().unwrap();
+            assert!(trust.signed_kem_refresh_generation(peer).is_some());
+            assert!(trust.peer_kem_keys(peer).contains_key(&ML));
+            let active = prepared.activate().unwrap();
+            finish(&mut ui, &keys, &mut link, peer).await;
+            link.write_u8(1).await.unwrap();
+            assert!(server.wait().await.unwrap().success());
+            active.close().await.unwrap();
+            assert!(keys.recv_file_key(peer).is_none());
+            TrustStore::load().unwrap().remove_peer(peer).unwrap();
+        }
+    })
+    .await
+    .expect("two independent identity owners must finish before timeout");
+}

@@ -169,7 +169,7 @@ impl Default for LocalCryptoSuitePolicy {
 ///
 /// Publishing a replacement affects only handshakes that have not yet
 /// started. Established sessions retain the policy that authenticated them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionSecurityPolicy {
     /// Cryptographic suite and downgrade policy.
     pub handshake: HandshakePolicy,
@@ -250,6 +250,21 @@ enum ConnectionSecurityPolicySnapshot {
     Invalid,
 }
 
+/// A pending human comparison cannot survive a security policy replacement,
+/// even when the previous settings are subsequently restored.
+pub(super) struct PairingPolicyWatch(watch::Receiver<ConnectionSecurityPolicySnapshot>);
+
+impl PairingPolicyWatch {
+    pub(super) fn check(&self) -> Result<(), P2PError> {
+        if !matches!(self.0.has_changed(), Ok(false)) {
+            return Err(P2PError::TrustPolicyViolation(
+                "policy changed during identity comparison".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Shared owner used by the settings boundary and all P2P transports.
 #[derive(Clone)]
 pub struct ConnectionSecurityPolicyPublisher {
@@ -265,14 +280,24 @@ impl ConnectionSecurityPolicyPublisher {
 
     /// Makes a complete policy available to subsequent handshakes.
     pub fn publish_valid(&self, policy: ConnectionSecurityPolicy) {
-        self.state
-            .send_replace(ConnectionSecurityPolicySnapshot::Valid(policy));
+        // Periodic reloads of identical settings are not policy changes.
+        self.state.send_if_modified(|previous| {
+            if matches!(previous,ConnectionSecurityPolicySnapshot::Valid(old) if *old==policy) {
+                return false;
+            }
+            *previous = ConnectionSecurityPolicySnapshot::Valid(policy);
+            true
+        });
     }
 
     /// Disables subsequent handshakes until a valid snapshot is published.
     pub fn publish_invalid(&self) {
         self.state
             .send_replace(ConnectionSecurityPolicySnapshot::Invalid);
+    }
+
+    pub(super) fn pairing_watch(&self) -> PairingPolicyWatch {
+        PairingPolicyWatch(self.state.subscribe())
     }
 
     pub(crate) fn policy_for_new_handshake(&self) -> Result<ConnectionSecurityPolicy, P2PError> {
