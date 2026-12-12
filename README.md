@@ -42,6 +42,10 @@ offline by setting `SKYBRIDGE_AUDIO_SOURCE_DIR` to the source kit's inputs folde
 
 ### Desktop connections
 
+For **LAN desktop**, sign in, pair the host on the Nearby page and verify the same code on both devices. Choose the host’s dedicated desktop address, then request its screen. The host decides whether to allow viewing or control. Clipboard sharing is off unless requested for this session and a controller grant is active. Only newly copied text and images can be shared. If two sessions are eligible, clipboard forwarding pauses. Stop the session with **End LAN session**. An observer never receives keyboard or pointer control.
+
+This viewer uses a separate authenticated connection to the selected desktop service. It accepts H.264 with versioned input grants. A host that acknowledges session termination can distinguish stopping, withdrawing permission and losing its capture device. Peers that omit this optional acknowledgement can still stream video. Desktop audio is available on the separate WebRTC path.
+
 Choose **Remote Desktop → New connection** to enter a target. Device discovery remains available in the same form.
 
 | Protocol | How it connects |
@@ -137,6 +141,8 @@ sudo pacman -S base-devel cmake pkgconf git curl gtk4 libadwaita openssl alsa-li
 ```
 
 ## Building
+
+The GTK clipboard regression runs in its own X server and D-Bus session. Ubuntu test machines also need `xvfb`, `xauth` and `dbus-x11`.
 
 ```bash
 # Clone and build

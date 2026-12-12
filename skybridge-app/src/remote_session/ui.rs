@@ -55,23 +55,25 @@ pub(super) async fn run_clipboard_bridge(
     let serial = Rc::new(Cell::new(0_u64));
     let signal = clipboard.connect_changed({
         let owner = owner.clone();
+        let registry = registry.clone();
         let last_digest = last_digest.clone();
         let serial = serial.clone();
         move |clipboard| {
             let Some((entry, generation)) = owner.borrow().clone() else {
                 return;
             };
-            if !entry.clipboard_owner(generation) {
+            if !registry.owns_clipboard(&entry, generation) {
                 return;
             }
             let next = serial.get().wrapping_add(1);
             serial.set(next);
             let clipboard = clipboard.clone();
+            let registry = registry.clone();
             let serial = serial.clone();
             let last_digest = last_digest.clone();
             glib::MainContext::default().spawn_local(async move {
                 glib::timeout_future(Duration::from_millis(100)).await;
-                if serial.get() != next || !entry.clipboard_owner(generation) {
+                if serial.get() != next || !registry.owns_clipboard(&entry, generation) {
                     return;
                 }
                 let formats = clipboard.formats();
@@ -136,7 +138,7 @@ pub(super) async fn run_clipboard_bridge(
                     }
                 };
                 let result = glib::future_with_timeout(Duration::from_secs(3), read).await;
-                if serial.get() != next || !entry.clipboard_owner(generation) {
+                if serial.get() != next || !registry.owns_clipboard(&entry, generation) {
                     return;
                 }
                 match result {
@@ -145,7 +147,7 @@ pub(super) async fn run_clipboard_bridge(
                         if last_digest.borrow().as_ref() == Some(&hash) {
                             return;
                         }
-                        match entry.send(Command::Clipboard(payload)) {
+                        match entry.send_for(generation, Command::Clipboard(payload)) {
                             Ok(()) => *last_digest.borrow_mut() = Some(hash),
                             Err(reason) => entry.snapshot.lock().status = reason,
                         }
@@ -168,23 +170,7 @@ pub(super) async fn run_clipboard_bridge(
             request = futures::FutureExt::fuse(requests.recv()) => match request { Some(request) => Some(request), None => break },
             _ = tick.next() => None,
         };
-        let active: Vec<_> = registry
-            .entries
-            .lock()
-            .values()
-            .filter_map(|entry| {
-                let snapshot = entry.snapshot.lock().clone();
-                entry
-                    .clipboard_owner(snapshot.generation)
-                    .then(|| (entry.clone(), snapshot.generation))
-            })
-            .collect();
-        // One pasteboard has one owner; never fan its contents out to multiple peers.
-        let next_owner = if active.len() == 1 {
-            active.into_iter().next()
-        } else {
-            None
-        };
+        let next_owner = registry.only_clipboard_owner();
         let changed = owner.borrow().as_ref().map(|(e, g)| (e.token, *g))
             != next_owner.as_ref().map(|(e, g)| (e.token, *g));
         if changed {
@@ -207,16 +193,30 @@ pub(super) async fn run_clipboard_bridge(
             }
             request.payload.validate().map_err(str::to_string)?;
             validate_image(&request.payload)?;
-            let content = gdk::ContentProvider::for_bytes(
-                request.payload.canonical_mime(),
-                &glib::Bytes::from_owned(request.payload.data.clone()),
-            );
-            // Main-context check and application are synchronous. A replacement
-            // stream cannot apply a stale asynchronous clipboard read afterwards.
-            *last_digest.borrow_mut() = Some(digest(&request.payload));
+            // "text/plain" alone lets GDK assume the locale's legacy encoding.
+            // A typed string gives GTK and other X11/Wayland clients an explicit
+            // UTF-8 representation. URI lists remain inert plain text.
+            let content = if request.payload.mime_type.starts_with("text/") {
+                let text = std::str::from_utf8(&request.payload.data)
+                    .map_err(|_| "clipboard text is not UTF-8")?;
+                gdk::ContentProvider::for_value(&text.to_value())
+            } else {
+                gdk::ContentProvider::for_bytes(
+                    &request.payload.mime_type,
+                    &glib::Bytes::from_owned(request.payload.data.clone()),
+                )
+            };
+            let hash = digest(&request.payload);
+            if request.reply.is_closed()
+                || !registry.owns_clipboard(&request.entry, request.generation)
+            {
+                return Err("clipboard owner changed during decoding".into());
+            }
             clipboard
                 .set_content(Some(&content))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            *last_digest.borrow_mut() = Some(hash);
+            Ok(())
         })();
         let _ = request.reply.send(result);
     }
@@ -311,6 +311,9 @@ pub(crate) fn install_ui(
                 .and_then(|id| registry.get(id))
                 .ok_or("所选会话已结束".to_string())
                 .and_then(|entry| {
+                    if entry.paired_lan {
+                        return Err("请在局域网桌面列表中重新选择设备".into());
+                    }
                     entry.send(Command::Start {
                         clipboard: clipboard.is_active(),
                         audio: audio.is_active(),
@@ -374,7 +377,10 @@ pub(crate) fn install_ui(
             disconnect.set_state(&ref_value);
         }
         disconnect.set_enabled(entry.is_some());
-        start.set_sensitive(entry.is_some());
+        let paired = entry.as_ref().is_some_and(|e| e.paired_lan);
+        start.set_sensitive(entry.is_some() && !paired);
+        clipboard.set_visible(!paired);
+        audio.set_visible(!paired);
         stop.set_sensitive(entry.is_some());
         if let Some(entry) = entry {
             let snapshot = entry.snapshot.lock().clone();

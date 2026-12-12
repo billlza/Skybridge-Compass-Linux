@@ -34,6 +34,7 @@ mod signaling_ws;
 #[cfg(feature = "webrtc")]
 mod turn_uri;
 
+pub(crate) use app_secure_envelope::DesktopEnvelope;
 pub use app_secure_envelope::{
     APP_SECURE_EPOCH, APP_SECURE_HEADER_LEN, APP_SECURE_MAGIC, APP_SECURE_NONCE_LEN,
     APP_SECURE_REPLAY_WINDOW, APP_SECURE_TAG_LEN, APP_SECURE_VERSION, AppSecureBinding,
@@ -71,11 +72,11 @@ pub use signaling_rest::{
 pub use stream_config_wire::{
     AudioDecision, FRAME_PRESENTATION_ACK_VERSION, FramePresentationAckWire,
     MAX_ACCOUNT_DISPLAY_NAME_BYTES, MAX_DEVICE_ID_BYTES, MAX_DEVICE_NAME_BYTES,
-    MAX_NEBULA_ID_BYTES, MediaAudioEndpointWire, RemoteControlSecurityIdentityWire,
-    SCREEN_CHANNEL_WIRE_FORMAT_SBC2_CHUNKED_V1, StreamConfigurationAckWire,
-    StreamConfigurationIngressDecision, StreamConfigurationNegotiator, StreamConfigurationOutcome,
-    StreamConfigurationRejection, StreamConfigurationTransactionWire, StreamConfigurationWire,
-    stream_configuration_ingress_decision,
+    MAX_NEBULA_ID_BYTES, MediaAudioEndpointWire, RemoteControlAccessWire,
+    RemoteControlSecurityIdentityWire, SCREEN_CHANNEL_WIRE_FORMAT_SBC2_CHUNKED_V1,
+    StreamConfigurationAckWire, StreamConfigurationIngressDecision, StreamConfigurationNegotiator,
+    StreamConfigurationOutcome, StreamConfigurationRejection, StreamConfigurationTransactionWire,
+    StreamConfigurationWire, stream_configuration_ingress_decision,
 };
 
 #[cfg(feature = "webrtc")]

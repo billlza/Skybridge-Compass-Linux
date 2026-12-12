@@ -295,6 +295,10 @@ impl RuntimeSettings {
     }
 
     fn require_current(&self) -> Result<AppSettings, String> {
+        self.inspect_current(Clone::clone)
+    }
+
+    fn inspect_current<T>(&self, inspect: impl FnOnce(&AppSettings) -> T) -> Result<T, String> {
         let state = self
             .state
             .read()
@@ -302,7 +306,7 @@ impl RuntimeSettings {
         if let Some(error) = &state.validation_error {
             return Err(format!("application settings are invalid: {error}"));
         }
-        Ok(state.last_valid.clone())
+        Ok(inspect(&state.last_valid))
     }
 
     #[cfg(feature = "webrtc")]
@@ -2221,6 +2225,8 @@ fn teardown_tcp_connection_runtime_owners(
 enum RemoteFrameOwner {
     Tcp(std::sync::Weak<TcpConnectionLifecycle>),
     #[cfg(feature = "webrtc")]
+    Paired(std::sync::Weak<remote_session::Entry>),
+    #[cfg(feature = "webrtc")]
     WebRtc {
         closed: std::sync::Weak<AtomicBool>,
         stream_closed: std::sync::Weak<AtomicBool>,
@@ -2239,6 +2245,13 @@ impl RemoteFrameOwner {
             return Ok(false);
         }
         match self {
+            #[cfg(feature = "webrtc")]
+            Self::Paired(owner) => Ok(owner.upgrade().is_some_and(|entry| {
+                let state = entry.snapshot.lock();
+                !entry.closed.load(std::sync::atomic::Ordering::Acquire)
+                    && state.viewing
+                    && state.revision == skybridge_core::p2p::TrustStore::revision()
+            })),
             Self::Tcp(owner) => {
                 let Some(owner) = owner.upgrade() else {
                     return Ok(false);
@@ -5865,7 +5878,10 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         }
                     }
                     if remote_registration.is_none() {
-                        remote_registration = Some(remote.register());
+                        remote_registration = match remote.register() {
+                            Ok(registration) => Some(registration),
+                            Err(reason) => break 'router Some(reason),
+                        };
                     }
                     if files_allowed {
                         outbound_registration = Some(outbound_registry.register(
@@ -8700,6 +8716,27 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             },
         },
     );
+    #[cfg(feature = "webrtc")]
+    let paired_desktop = remote_session::lan::install(
+        &window,
+        &settings_page,
+        &remote_page,
+        remote_session::lan::Backend {
+            runtime: runtime.clone(),
+            service: tcp_control.clone(),
+            registry: remote_registry.clone(),
+            settings: runtime_settings.clone(),
+            dashboard: dashboard_tx.clone(),
+            frames: remote_frame_tx.clone(),
+            devices: devices_snapshot_rx.clone(),
+            local_id: identity.device_id().to_owned(),
+        },
+    );
+    #[cfg(feature = "webrtc")]
+    {
+        let close_desktop = paired_desktop.clone();
+        app.connect_shutdown(move |_| close_desktop.stop());
+    }
     let account_usb = usb_controller.clone();
     let account_remote = advanced.clone();
     let current_owner = RefCell::new(None);
@@ -8739,7 +8776,10 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         audio_session(session.as_ref());
         let subject = session.as_ref().map(|s| s.user.user_id.clone());
-        if *current_owner.borrow() != subject {
+        let changed = *current_owner.borrow() != subject;
+        #[cfg(feature = "webrtc")]
+        paired_desktop.account(session.as_ref(), changed);
+        if changed {
             account_usb.stop();
             account_remote.stop();
             current_owner.replace(subject);

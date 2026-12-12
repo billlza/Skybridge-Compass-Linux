@@ -295,6 +295,8 @@ impl From<&crate::p2p::ValidatedPairingIdentity> for PendingPairingAuthority {
 
 #[cfg(all(test, target_os = "linux", feature = "audio", feature = "webrtc"))]
 mod audio_tests;
+mod desktop;
+pub use desktop::{DesktopNotification, DesktopPacket, PairedDesktop};
 mod identity_binding;
 mod lan_direct;
 pub use lan_direct::{LanDirectError, LanDirectOption, LanDirectPublication};

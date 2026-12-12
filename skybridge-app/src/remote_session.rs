@@ -49,17 +49,50 @@ pub(super) enum Command {
 pub(super) struct Entry {
     pub session: String,
     pub token: uuid::Uuid,
-    pub commands: mpsc::Sender<Command>,
+    pub commands: mpsc::Sender<(u64, Command)>,
+    pub paired_lan: bool,
     pub local_departure: tokio::sync::watch::Sender<bool>,
     pub snapshot: Mutex<Snapshot>,
     pub closed: Arc<AtomicBool>,
 }
+type CommandReceiver = mpsc::Receiver<(u64, Command)>;
 impl Entry {
+    fn new(
+        session: &str,
+        closed: Arc<AtomicBool>,
+        paired_lan: bool,
+        status: &str,
+    ) -> (Arc<Self>, CommandReceiver) {
+        let (commands, receiver) = mpsc::channel(64);
+        let entry = Arc::new(Entry {
+            session: session.into(),
+            token: uuid::Uuid::new_v4(),
+            commands,
+            paired_lan,
+            local_departure: tokio::sync::watch::channel(false).0,
+            snapshot: Mutex::new(Snapshot {
+                status: status.into(),
+                ..Default::default()
+            }),
+            closed,
+        });
+        (entry, receiver)
+    }
+
     fn send(&self, command: Command) -> Result<(), String> {
+        let generation = self.snapshot.lock().generation;
+        self.send_for(generation, command)
+    }
+
+    fn send_for(&self, generation: u64, command: Command) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("会话已结束".into());
         }
-        self.commands.try_send(command).map_err(|_| {
+        if self.paired_lan && matches!(command, Command::Stop) {
+            self.local_departure.send_replace(true);
+            return Ok(());
+        }
+        self.commands.try_send((generation, command)).map_err(|_| {
             // A lost release could leave a remote key held. Close the exact
             // session instead of dropping an input transition and continuing.
             self.closed.store(true, Ordering::Release);
@@ -103,6 +136,56 @@ impl Registry {
             .filter(|entry| !entry.closed.load(Ordering::Acquire))
             .cloned()
     }
+    // A clipboard belongs to one generation of one live session. Re-evaluate
+    // exclusivity at the effect, not just on the UI's periodic refresh.
+    fn only_clipboard_owner(&self) -> Option<(Arc<Entry>, u64)> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let entries = self.entries.lock();
+        let mut active = entries.values().filter_map(|entry| {
+            let generation = entry.snapshot.lock().generation;
+            entry
+                .clipboard_owner(generation)
+                .then_some((entry, generation))
+        });
+        let (entry, generation) = active.next()?;
+        if active.next().is_some() {
+            return None;
+        }
+        Some((entry.clone(), generation))
+    }
+
+    fn owns_clipboard(&self, entry: &Entry, generation: u64) -> bool {
+        self.only_clipboard_owner()
+            .is_some_and(|(active, current)| active.token == entry.token && current == generation)
+    }
+
+    async fn apply_clipboard(
+        &self,
+        entry: &Arc<Entry>,
+        payload: RemoteClipboardWire,
+    ) -> Result<(), String> {
+        payload.validate().map_err(str::to_string)?;
+        let generation = entry.snapshot.lock().generation;
+        if !self.owns_clipboard(entry, generation) {
+            return Err("clipboard update has no committed owner".into());
+        }
+        let (reply, response) = oneshot::channel();
+        self.clipboard
+            .try_send(ClipboardWrite {
+                entry: entry.clone(),
+                generation,
+                payload,
+                reply,
+            })
+            .map_err(|_| "clipboard UI queue is unavailable or full")?;
+        tokio::time::timeout(Duration::from_secs(3), response)
+            .await
+            .map_err(|_| "clipboard application timed out")?
+            .map_err(|_| "clipboard UI closed before acknowledgement")?
+    }
+
     fn request_departure(&self, owner: uuid::Uuid) -> bool {
         let entries = self.entries.lock();
         let Some(entry) = entries
@@ -123,14 +206,22 @@ impl Registry {
             .map(|(id, _)| id.clone())
             .collect()
     }
-    pub fn register(self: &Arc<Self>, entry: Arc<Entry>) -> Registration {
-        self.entries
-            .lock()
-            .insert(entry.session.clone(), entry.clone());
-        Registration {
+    pub fn register(self: &Arc<Self>, entry: Arc<Entry>) -> Result<Registration, String> {
+        let mut entries = self.entries.lock();
+        if self.stopped.load(Ordering::Acquire) || entry.closed.load(Ordering::Acquire) {
+            return Err("desktop workspace closed".into());
+        }
+        if entries
+            .get(&entry.session)
+            .is_some_and(|old| !old.closed.load(Ordering::Acquire))
+        {
+            return Err("an active desktop already owns this session".into());
+        }
+        entries.insert(entry.session.clone(), entry.clone());
+        Ok(Registration {
             registry: self.clone(),
             entry,
-        }
+        })
     }
 }
 pub(super) struct Registration {
@@ -174,19 +265,8 @@ impl SessionRemote {
         closed: Arc<AtomicBool>,
         registry: Arc<Registry>,
         #[cfg(feature = "audio")] media_access: MediaAccess,
-    ) -> (Self, mpsc::Receiver<Command>) {
-        let (commands, receiver) = mpsc::channel(64);
-        let entry = Arc::new(Entry {
-            session: session.into(),
-            token: uuid::Uuid::new_v4(),
-            commands,
-            local_departure: tokio::sync::watch::channel(false).0,
-            snapshot: Mutex::new(Snapshot {
-                status: "已连接，可请求远程屏幕".into(),
-                ..Default::default()
-            }),
-            closed,
-        });
+    ) -> (Self, CommandReceiver) {
+        let (entry, receiver) = Entry::new(session, closed, false, "已连接，可请求远程屏幕");
         (
             Self {
                 entry,
@@ -211,7 +291,7 @@ impl SessionRemote {
             receiver,
         )
     }
-    pub fn register(&self) -> Registration {
+    pub fn register(&self) -> Result<Registration, String> {
         self.registry.register(self.entry.clone())
     }
     pub fn presentation_owner(&self) -> std::sync::Weak<AtomicBool> {
@@ -222,12 +302,16 @@ impl SessionRemote {
     }
     pub async fn command(
         &mut self,
-        command: Command,
+        (generation, command): (u64, Command),
         handle: &Arc<WebRtcCrossNetworkHandle>,
         state: &super::WebRtcSessionState,
     ) -> Result<(), String> {
         super::exact_trusted_webrtc_peer(handle, state).await?;
         let settings = state.runtime_settings.require_current()?;
+        if generation != self.entry.snapshot.lock().generation && !matches!(command, Command::Stop)
+        {
+            return Ok(()); // The queued input belonged to a retired stream.
+        }
         match command {
             Command::Start { clipboard, audio } => {
                 if self.host.is_some() {
@@ -253,23 +337,7 @@ impl SessionRemote {
                 if self.preparing.is_some() {
                     return Err("audio preparation is already in progress".into());
                 }
-                let mut config = StreamConfigurationWire::viewer(
-                    settings.remote_desktop.framerate,
-                    clipboard,
-                    now()?,
-                );
-                if let Some((width, height)) = settings.remote_desktop.resolution.size() {
-                    config.width = Some(width as i32);
-                    config.height = Some(height as i32);
-                }
-                config.video_compression_level = settings
-                    .remote_desktop
-                    .display_compression_percent
-                    .map(i32::from);
-                config.enable_apple_silicon_optimization =
-                    settings.remote_desktop.prefer_apple_encoder;
-                config.enable_hardware_acceleration = settings.remote_desktop.hardware_encoder
-                    != skybridge_core::remote::HardwareEncoder::Software;
+                let config = viewer_configuration(&settings, clipboard)?;
                 // This command originates from an explicit local viewer action.
                 *state.remote_view_approval.lock().await =
                     super::SessionPermissionApproval::Approved;
@@ -380,7 +448,10 @@ impl SessionRemote {
                 }
             }
             Command::Clipboard(payload) => {
-                if !self.entry.snapshot.lock().clipboard || !clipboard_allowed(&settings) {
+                let generation = self.entry.snapshot.lock().generation;
+                if !self.registry.owns_clipboard(&self.entry, generation)
+                    || !clipboard_allowed(&settings)
+                {
                     return Err("clipboard owner is not active".into());
                 }
                 payload.validate().map_err(str::to_string)?;
@@ -415,7 +486,11 @@ impl SessionRemote {
             None => return Err("unsolicited stream acknowledgement".into()),
         };
         let keyboard = ack.validate_request(config).map_err(str::to_string)?;
-        let clipboard = config.clipboard_sync_enabled;
+        let clipboard = config.clipboard_sync_enabled
+            && ack
+                .control_access
+                .as_ref()
+                .is_none_or(|access| access.role == "controller");
         let (config, _) = self
             .pending
             .take()
@@ -451,25 +526,7 @@ impl SessionRemote {
         if !clipboard_allowed(&settings) {
             return Err("clipboard synchronization is disabled".into());
         }
-        payload.validate().map_err(str::to_string)?;
-        let generation = self.entry.snapshot.lock().generation;
-        if !self.entry.clipboard_owner(generation) {
-            return Err("clipboard update has no committed owner".into());
-        }
-        let (reply, response) = oneshot::channel();
-        self.registry
-            .clipboard
-            .try_send(ClipboardWrite {
-                entry: self.entry.clone(),
-                generation,
-                payload,
-                reply,
-            })
-            .map_err(|_| "clipboard UI queue is unavailable or full")?;
-        tokio::time::timeout(Duration::from_secs(3), response)
-            .await
-            .map_err(|_| "clipboard application timed out")?
-            .map_err(|_| "clipboard UI closed before acknowledgement")?
+        self.registry.apply_clipboard(&self.entry, payload).await
     }
     pub async fn tick(
         &mut self,
@@ -587,6 +644,26 @@ fn clipboard_allowed(settings: &super::AppSettings) -> bool {
             || settings.deployment.clipboard_policy
                 == skybridge_ui::settings::ClipboardPolicy::Enabled)
 }
+fn viewer_configuration(
+    settings: &super::AppSettings,
+    clipboard: bool,
+) -> Result<StreamConfigurationWire, String> {
+    let mut config =
+        StreamConfigurationWire::viewer(settings.remote_desktop.framerate, clipboard, now()?);
+    if let Some((width, height)) = settings.remote_desktop.resolution.size() {
+        config.width = Some(width as i32);
+        config.height = Some(height as i32);
+    }
+    config.video_compression_level = settings
+        .remote_desktop
+        .display_compression_percent
+        .map(i32::from);
+    config.enable_apple_silicon_optimization = settings.remote_desktop.prefer_apple_encoder;
+    config.enable_hardware_acceleration = settings.remote_desktop.hardware_encoder
+        != skybridge_core::remote::HardwareEncoder::Software;
+    Ok(config)
+}
+
 fn adjusted_pointer(
     previous: Option<(f64, f64)>,
     point: (f64, f64),
@@ -641,6 +718,7 @@ async fn send_counted<T: serde::Serialize>(
         .map_err(|e| e.to_string())
 }
 
+pub(super) mod lan;
 mod ui;
 use ui::run_clipboard_bridge;
 pub(super) use ui::{install_input, install_ui};

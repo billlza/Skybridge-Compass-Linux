@@ -403,6 +403,22 @@ pub struct RemoteControlAccessWire {
     pub lease: Option<Uuid>,
 }
 
+impl RemoteControlAccessWire {
+    /// A valid grant has one exact owner. Observers cannot carry a lease.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1
+            || self.revision == 0
+            || self.revision > i64::MAX as u64
+            || !matches!(self.role.as_str(), "controller" | "observer")
+            || (self.role == "controller") != self.lease.is_some()
+            || self.lease.is_some_and(|id| id.is_nil())
+        {
+            return Err("invalid input grant in stream acknowledgement");
+        }
+        Ok(())
+    }
+}
+
 /// Acknowledgement returned for an accepted stream configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -448,14 +464,7 @@ impl StreamConfigurationAckWire {
             return Err("stream acknowledgement does not match the pending request");
         }
         let controller = if let Some(access) = &self.control_access {
-            if access.version != 1
-                || access.revision == 0
-                || access.revision > i64::MAX as u64
-                || !matches!(access.role.as_str(), "controller" | "observer")
-                || (access.role == "controller") != access.lease.is_some()
-            {
-                return Err("invalid input grant in stream acknowledgement");
-            }
+            access.validate()?;
             access.role == "controller"
         } else {
             true

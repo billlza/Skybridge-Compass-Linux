@@ -22,6 +22,8 @@ pub struct RemotePage {
     pub header: gtk::Box,
     pub open_preview: gtk::Button,
     pub new_connection: gtk::Button,
+    /// Visible only when a nearby desktop service has been resolved.
+    pub paired_desktop: gtk::Button,
     pub manual_controls: gtk::Box,
     peer_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
     manual_sessions: std::cell::RefCell<Vec<RemoteSessionSummary>>,
@@ -186,6 +188,15 @@ impl RemotePage {
         crate::desktop::landmark(&connect, "remote-new");
         connect.set_halign(gtk::Align::Start);
         crate::desktop::landmark(&rail, "remote-rail");
+        let paired_desktop = gtk::Button::with_label(utils::localized_text(
+            "局域网桌面",
+            "LAN desktop",
+            "LAN デスクトップ",
+        ));
+        paired_desktop.add_css_class("settings-small-button");
+        paired_desktop.set_halign(gtk::Align::Start);
+        paired_desktop.set_visible(false);
+        rail.append(&paired_desktop);
         rail.append(&connect);
 
         let manual_controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -295,6 +306,7 @@ impl RemotePage {
             header: header.header,
             open_preview,
             new_connection: connect,
+            paired_desktop,
             manual_controls,
             peer_sessions: Default::default(),
             manual_sessions: Default::default(),

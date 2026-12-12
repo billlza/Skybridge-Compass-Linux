@@ -401,6 +401,120 @@ fn truncate(digest: &[u8]) -> u64 {
     )
 }
 
+// The authenticated transport picks a domain once. The magic number on the
+// wire never selects a parser or grants access to another transport's lanes.
+#[derive(Clone, Copy)]
+enum Domain {
+    WebRtc,
+    Desktop,
+}
+
+impl Domain {
+    fn magic(self) -> u32 {
+        match self {
+            Self::WebRtc => APP_SECURE_MAGIC,
+            Self::Desktop => 0x5342_5243,
+        }
+    }
+
+    fn encode(self, kind: AppSecurePacketType) -> Result<u8, AppSecureEnvelopeError> {
+        match (self, kind) {
+            (Self::WebRtc, kind) => Ok(kind.wire_value()),
+            (Self::Desktop, AppSecurePacketType::RemoteControl) => Ok(1),
+            (Self::Desktop, AppSecurePacketType::RemoteDesktop) => Ok(2),
+            (Self::Desktop, _) => Err(AppSecureEnvelopeError::UnsupportedPacketType(
+                kind.wire_value(),
+            )),
+        }
+    }
+
+    fn decode(self, wire: u8) -> Result<AppSecurePacketType, AppSecureEnvelopeError> {
+        match (self, wire) {
+            (Self::WebRtc, wire) => AppSecurePacketType::from_wire_value(wire),
+            (Self::Desktop, 1) => Some(AppSecurePacketType::RemoteControl),
+            (Self::Desktop, 2) => Some(AppSecurePacketType::RemoteDesktop),
+            (Self::Desktop, _) => None,
+        }
+        .ok_or(AppSecureEnvelopeError::UnsupportedPacketType(wire))
+    }
+}
+
+pub(crate) struct DesktopEnvelope {
+    binding: AppSecureBinding,
+    counter: AppSecureCounter,
+    replay: AppSecureReplayWindow,
+}
+
+impl DesktopEnvelope {
+    pub(crate) fn new(keys: &crate::p2p::SessionKeys) -> Self {
+        Self {
+            binding: desktop_binding(
+                &keys.session_id(),
+                keys.transcript_hash(),
+                keys.app_secure_binding().send_direction,
+            ),
+            counter: AppSecureCounter::new(),
+            replay: AppSecureReplayWindow::new(),
+        }
+    }
+
+    pub(crate) fn seal_control(
+        &mut self,
+        bytes: &[u8],
+        keys: &crate::p2p::SessionKeys,
+    ) -> Result<Vec<u8>, AppSecureEnvelopeError> {
+        let mut nonce = [0; APP_SECURE_NONCE_LEN];
+        rand::rng().fill(&mut nonce);
+        seal_in(
+            Domain::Desktop,
+            bytes,
+            keys.app_secure_send_key(),
+            &self.binding,
+            AppSecurePacketType::RemoteControl,
+            self.counter.next_counter()?,
+            &nonce,
+        )
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        packet: &[u8],
+        keys: &crate::p2p::SessionKeys,
+    ) -> Result<OpenedAppPayload, AppSecureEnvelopeError> {
+        let opened = open_in(
+            Domain::Desktop,
+            packet,
+            keys.app_secure_receive_key(),
+            &self.binding,
+            &[
+                AppSecurePacketType::RemoteControl,
+                AppSecurePacketType::RemoteDesktop,
+            ],
+        )?;
+        self.replay.validate_and_record(&opened)?;
+        Ok(opened)
+    }
+}
+
+fn desktop_binding(
+    session: &str,
+    transcript: &[u8],
+    send_direction: AppSecureDirection,
+) -> AppSecureBinding {
+    let digest = |domain: &[u8], data: &[u8]| {
+        let value = Sha256::new()
+            .chain_update(domain)
+            .chain_update(data)
+            .finalize();
+        truncate(&value)
+    };
+    AppSecureBinding {
+        session_hash: digest(b"SkyBridge-RemoteControl-Session-v1|", session.as_bytes()),
+        transcript_prefix: digest(b"SkyBridge-RemoteControl-Transcript-v1|", transcript),
+        send_direction,
+    }
+}
+
 /// Seals one payload into a complete SBWC envelope.
 ///
 /// `counter` must be strictly positive and must never repeat for a given
@@ -429,6 +543,26 @@ pub fn seal_with_nonce(
     counter: u64,
     nonce: &[u8; APP_SECURE_NONCE_LEN],
 ) -> Result<Vec<u8>, AppSecureEnvelopeError> {
+    seal_in(
+        Domain::WebRtc,
+        plaintext,
+        send_key,
+        binding,
+        packet_type,
+        counter,
+        nonce,
+    )
+}
+
+fn seal_in(
+    domain: Domain,
+    plaintext: &[u8],
+    send_key: &[u8],
+    binding: &AppSecureBinding,
+    packet_type: AppSecurePacketType,
+    counter: u64,
+    nonce: &[u8; APP_SECURE_NONCE_LEN],
+) -> Result<Vec<u8>, AppSecureEnvelopeError> {
     if counter == 0 {
         return Err(AppSecureEnvelopeError::InvalidCounter(counter));
     }
@@ -436,10 +570,10 @@ pub fn seal_with_nonce(
         u32::try_from(plaintext.len()).map_err(|_| AppSecureEnvelopeError::Malformed)?;
 
     let mut header = [0u8; APP_SECURE_HEADER_LEN];
-    header[0..4].copy_from_slice(&APP_SECURE_MAGIC.to_be_bytes());
+    header[0..4].copy_from_slice(&domain.magic().to_be_bytes());
     header[4] = APP_SECURE_VERSION;
     header[5] = APP_SECURE_HEADER_LEN as u8;
-    header[6] = packet_type.wire_value();
+    header[6] = domain.encode(packet_type)?;
     header[7] = binding.send_direction.wire_value();
     header[8..16].copy_from_slice(&binding.session_hash.to_be_bytes());
     header[16..24].copy_from_slice(&binding.transcript_prefix.to_be_bytes());
@@ -475,12 +609,12 @@ pub fn looks_like_app_secure_envelope(packet: &[u8]) -> bool {
 }
 
 /// Parses and validates the header without authenticating the payload.
-fn parse_header(packet: &[u8]) -> Result<ParsedHeader, AppSecureEnvelopeError> {
+fn parse_header(domain: Domain, packet: &[u8]) -> Result<ParsedHeader, AppSecureEnvelopeError> {
     if packet.len() < APP_SECURE_HEADER_LEN + APP_SECURE_TAG_LEN {
         return Err(AppSecureEnvelopeError::Malformed);
     }
     let magic = read_u32(packet, 0);
-    if magic != APP_SECURE_MAGIC {
+    if magic != domain.magic() {
         return Err(AppSecureEnvelopeError::UnsupportedMagic(magic));
     }
     if packet[4] != APP_SECURE_VERSION {
@@ -489,8 +623,7 @@ fn parse_header(packet: &[u8]) -> Result<ParsedHeader, AppSecureEnvelopeError> {
     if usize::from(packet[5]) != APP_SECURE_HEADER_LEN {
         return Err(AppSecureEnvelopeError::Malformed);
     }
-    let packet_type = AppSecurePacketType::from_wire_value(packet[6])
-        .ok_or(AppSecureEnvelopeError::UnsupportedPacketType(packet[6]))?;
+    let packet_type = domain.decode(packet[6])?;
     let direction = AppSecureDirection::from_wire_value(packet[7]).ok_or(
         AppSecureEnvelopeError::DirectionMismatch {
             expected: 0,
@@ -523,7 +656,17 @@ pub fn open(
     binding: &AppSecureBinding,
     allowed: &[AppSecurePacketType],
 ) -> Result<OpenedAppPayload, AppSecureEnvelopeError> {
-    let header = parse_header(packet)?;
+    open_in(Domain::WebRtc, packet, receive_key, binding, allowed)
+}
+
+fn open_in(
+    domain: Domain,
+    packet: &[u8],
+    receive_key: &[u8],
+    binding: &AppSecureBinding,
+    allowed: &[AppSecurePacketType],
+) -> Result<OpenedAppPayload, AppSecureEnvelopeError> {
+    let header = parse_header(domain, packet)?;
     if !allowed.contains(&header.packet_type) {
         return Err(AppSecureEnvelopeError::PacketTypeMismatch {
             actual: header.packet_type,
