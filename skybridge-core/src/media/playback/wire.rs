@@ -184,6 +184,7 @@ impl Format {
 pub(super) enum Body {
     File(Uuid, u64, [u8; 32]),
     UsbFileRoute(u16),
+    FileOutputProgress(u64),
     Offer(Mode, Format),
     Accept(u32),
     Data(u64, Zeroizing<Vec<u8>>),
@@ -239,6 +240,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(Uuid, Body)> {
             }
             Body::UsbFileRoute(port)
         }
+        (19, 8) => Body::FileOutputProgress(counter(rest)?),
         (20, 16) => Body::Offer(Mode::System, Format::parse(rest)?),
         (3, 4) => {
             let n = u32::from_be_bytes(array(rest)?);
@@ -321,6 +323,10 @@ pub(super) fn encode(stream: Uuid, body: &Body) -> Result<Vec<u8>> {
             format.write(&mut bytes);
             if *mode == Mode::Direct { 8 } else { 21 }
         }
+        Body::FileOutputProgress(frames) => {
+            bytes.extend(frames.to_be_bytes());
+            19
+        }
         Body::Complete(frames, padding) => {
             bytes.extend(frames.to_be_bytes());
             bytes.extend(padding.to_be_bytes());
@@ -345,6 +351,32 @@ pub(super) fn encode(stream: Uuid, body: &Body) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_output_progress_uses_opcode_19_and_the_signed_frame_domain() {
+        let mut bytes =
+            hex::decode("534241550113000000112233445566778899aabbccddeeff000000080102030405060708")
+                .unwrap();
+        let (stream, body) = decode(&bytes).unwrap();
+        assert!(matches!(body, Body::FileOutputProgress(0x0102030405060708)));
+        for n in [0, MAX_COUNTER] {
+            let value = Body::FileOutputProgress(n);
+            assert!(decode(&encode(stream, &value).unwrap()).unwrap().1 == value);
+        }
+        assert!(encode(stream, &Body::FileOutputProgress(MAX_COUNTER + 1)).is_err());
+        assert_eq!(encode(stream, &body).unwrap(), bytes);
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n]).is_err());
+        }
+        for n in [7, 9] {
+            let mut malformed = bytes.clone();
+            malformed[27] = n;
+            malformed.resize(28 + n as usize, 0);
+            assert!(decode(&malformed).is_err());
+        }
+        bytes[28] = 0x80;
+        assert!(decode(&bytes).is_err());
+    }
+
     #[test]
     fn usb_file_route_uses_exact_big_endian_port_and_reserved_bits() {
         let bytes = hex::decode("534241550111000000112233445566778899aabbccddeeff00000004abcd0000")

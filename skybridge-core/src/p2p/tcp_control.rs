@@ -2272,9 +2272,7 @@ async fn drive_tcp_control_connection(
                 if let Some(write)=audio.take()? {
                     let sealed=channel.encrypt_app_payload(&write.frame)?;
                     send_raw_frame(&mut writer,&sealed,max_frame_size).await?;
-                    if let Some(ack)=write.done && ack.send(()).is_err(){
-                        tracing::warn!("Audio delivery owner ended during the committed write");
-                    }
+                    audio.delivered(write);
                 }
             }
             frame = inbound_frame_reader.read_frame(

@@ -350,6 +350,12 @@ impl Native {
                     self.host.phase(&self.owner, Status::Playing)?;
                     playing = true;
                 }
+                if playing && flow.retired > previous {
+                    self.owner.file_output.observe(
+                        flow.retired / wave.format.frame_bytes() as u64,
+                        wave.frames(),
+                    )?;
+                }
                 if drained {
                     let frames = flow.complete_frames()?;
                     if frames != wave.frames() {
@@ -359,6 +365,7 @@ impl Native {
                 }
             }
         })();
+        self.owner.file_output.finish();
         if output.close().is_err() {
             tracing::error!(primary=?result.err(),"Original audio output release was not confirmed");
             *uncertain = true;

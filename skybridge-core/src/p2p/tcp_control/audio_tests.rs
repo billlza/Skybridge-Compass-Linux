@@ -160,6 +160,17 @@ impl Pair {
                 if let Some(caps) = payload.capabilities {
                     if file && caps.iter().any(|v| v == "audio_capture_receive_v1") {
                         assert!(caps.iter().any(|v| v == "audio_file_receive_v1"));
+                        assert_eq!(
+                            caps.iter()
+                                .filter(|v| *v == "audio_file_output_progress_report_v1")
+                                .count(),
+                            1
+                        );
+                        assert!(
+                            !caps
+                                .iter()
+                                .any(|v| v == "audio_file_output_progress_receive_v1")
+                        );
                         assert!(caps.iter().any(|v| v == "classic_approval_v1"));
                         assert!(!caps.iter().any(|v| matches!(
                             v.as_str(),
@@ -179,7 +190,9 @@ impl Pair {
                         assert!(!file);
                         assert!(!caps.iter().any(|v| matches!(
                             v.as_str(),
-                            "audio_capture_receive_v1" | "audio_file_receive_v1"
+                            "audio_capture_receive_v1"
+                                | "audio_file_receive_v1"
+                                | "audio_file_output_progress_report_v1"
                         )));
                         return pair;
                     }

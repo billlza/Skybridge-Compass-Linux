@@ -4,6 +4,7 @@ use super::{
     Mode, PlaybackHost,
     host::{Owner, Source},
     membership::{Pair, Registry},
+    progress::Reporter,
     wire::{self, Body, Stop},
     worker,
 };
@@ -17,6 +18,7 @@ use crate::{
 };
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 fn invalid() -> P2PError {
@@ -35,6 +37,7 @@ struct Active {
     peer_stopped: bool,
     file_accepted: bool,
     usb_routed: bool,
+    reporter: Option<Reporter>,
 }
 impl Active {
     fn input(&mut self, body: Body) -> Result<(), Stop> {
@@ -171,11 +174,13 @@ pub(super) struct Delivery {
 
 pub(crate) struct Write {
     pub frame: Vec<u8>,
-    pub done: Option<oneshot::Sender<()>>,
+    done: Option<oneshot::Sender<()>>,
+    progress: Option<u64>,
 }
 
 enum Pending {
     Refresh,
+    Progress,
     Send(Delivery),
     Reject(Uuid, Stop),
 }
@@ -313,6 +318,14 @@ impl Channel {
         {
             active.owner.cancel(Stop::Replaced);
         }
+        if !endpoint
+            .as_ref()
+            .is_some_and(|route| route.receives_progress)
+            && let Some(active) = &mut self.active
+        {
+            // Withdrawal is immediate. A later role applies only to a new offer.
+            active.reporter = None;
+        }
         self.files = endpoint;
     }
     pub(crate) fn needs_listener(&self) -> bool {
@@ -352,6 +365,7 @@ impl Channel {
                 && let Some(path) = self.advertised_file
             {
                 caps.push("audio_file_receive_v1".into());
+                caps.push("audio_file_output_progress_report_v1".into());
                 if !caps.iter().any(|cap| cap == "classic_approval_v1") {
                     caps.push("classic_approval_v1".into());
                 }
@@ -429,7 +443,13 @@ impl Channel {
                 let (input, rx) = mpsc::channel(capacity);
                 let host = self.host.as_ref().ok_or_else(invalid)?.clone();
                 worker::start(host, owner.clone(), rx, self.tx.clone());
+                let negotiated = matches!(owner.source, Source::Original(_))
+                    && self
+                        .files
+                        .as_ref()
+                        .is_some_and(|route| route.receives_progress);
                 self.active = Some(Active {
+                    reporter: negotiated.then(Reporter::new),
                     owner,
                     input,
                     window: 0,
@@ -453,6 +473,17 @@ impl Channel {
         if self.pending.is_some() {
             return;
         }
+        let next = self
+            .active
+            .as_ref()
+            .filter(|a| a.ready && !a.peer_stopped && !a.owner.file_output.finished())
+            .and_then(|a| a.reporter.as_ref().map(Reporter::due));
+        let due = async {
+            match next {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let change = async {
             if let Some(updates) = &mut self.updates {
                 updates.changed().await.ok()
@@ -461,11 +492,13 @@ impl Channel {
             }
         };
         tokio::select! {
+            biased;
             result=change=>{
                 if result.is_none(){self.updates=None;}
                 self.pending=Some(Pending::Refresh);
             }
             Some(delivery)=self.rx.recv()=>self.pending=Some(Pending::Send(delivery)),
+            ()=due=>self.pending=Some(Pending::Progress),
         }
     }
     pub(crate) fn take(&mut self) -> Result<Option<Write>, P2PError> {
@@ -480,6 +513,36 @@ impl Channel {
                     self.active = None;
                 }
                 return Ok(None);
+            }
+            Pending::Progress => {
+                // Required replies always win. No pressure on the bounded
+                // control queue or writer tasks from a busy native endpoint.
+                let Some(active) = self.active.as_mut().filter(|a| {
+                    self.rx.is_empty()
+                        && a.ready
+                        && !a.peer_stopped
+                        && matches!(a.owner.source, Source::Original(_))
+                }) else {
+                    return Ok(None);
+                };
+                let Some(reporter) = active.reporter.as_mut() else {
+                    return Ok(None);
+                };
+                let (_, total) = active.owner.verified_file.get().ok_or_else(invalid)?;
+                let observed = active.owner.effect().and_then(|()| {
+                    reporter.sample(&active.owner.file_output, *total, Instant::now())
+                });
+                match observed {
+                    Ok(Some(frames)) => {
+                        (active.owner.stream, Body::FileOutputProgress(frames), None)
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(reason) => {
+                        active.reporter = None;
+                        active.owner.cancel(reason);
+                        return Ok(None);
+                    }
+                }
             }
             Pending::Reject(stream, reason) => (stream, Body::Stop(reason), None),
             Pending::Send(delivery) => {
@@ -515,6 +578,28 @@ impl Channel {
             payload,
         }
         .encode();
-        Ok(Some(Write { frame, done }))
+        let progress = match body {
+            Body::FileOutputProgress(frames) => Some(frames),
+            _ => None,
+        };
+        Ok(Some(Write {
+            frame,
+            done,
+            progress,
+        }))
+    }
+
+    // The same TCP owner settles the write before polling another audio event.
+    pub(crate) fn delivered(&mut self, write: Write) {
+        if let Some(frames) = write.progress
+            && let Some(reporter) = self.active.as_mut().and_then(|a| a.reporter.as_mut())
+        {
+            reporter.delivered(frames, Instant::now());
+        }
+        if let Some(ack) = write.done
+            && ack.send(()).is_err()
+        {
+            tracing::warn!("Audio delivery owner ended during the committed write");
+        }
     }
 }

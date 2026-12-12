@@ -67,6 +67,7 @@ pub(crate) struct Endpoint {
     store: Arc<TransferKeyStore>,
     connection: String,
     usb: bool,
+    pub(crate) receives_progress: bool,
 }
 impl Endpoint {
     pub(crate) fn new(
@@ -91,6 +92,9 @@ impl Endpoint {
             store: store.clone(),
             connection: connection.to_owned(),
             usb,
+            receives_progress: caps
+                .iter()
+                .any(|v| v == "audio_file_output_progress_receive_v1"),
         })
     }
     pub(crate) fn usb(&self) -> bool {

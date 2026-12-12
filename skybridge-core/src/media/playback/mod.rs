@@ -3,6 +3,7 @@
 mod channel;
 mod host;
 mod membership;
+mod progress;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
