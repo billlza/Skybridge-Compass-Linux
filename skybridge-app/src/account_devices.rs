@@ -14,11 +14,24 @@ use std::{
 };
 
 pub(crate) struct Request {
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub playback: Option<skybridge_core::media::playback::Observation>,
     pub client: SignalingControlClient,
     pub binding: ProtocolIdentityBinding,
     pub subject: String,
     pub metadata: serde_json::Value,
 }
+impl Request {
+    async fn list(&self) -> Result<AccountDeviceList, SignalingControlError> {
+        let result = self.client.list_account_devices(&self.binding).await;
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        if let Some(observer) = &self.playback {
+            observer.listed(&result);
+        }
+        result
+    }
+}
+
 type Prepare = Box<dyn Fn(&AuthSession) -> Result<Request, String>>;
 
 pub(crate) struct Controller {
@@ -301,10 +314,17 @@ impl Controller {
         self.busy.set(true);
         self.render();
         let task = self.runtime.spawn(async move {
-            request
+            let result = request
                 .client
                 .remove_account_device(&request.binding, &target)
-                .await
+                .await;
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            if result.is_ok()
+                && let Some(observer) = &request.playback
+            {
+                observer.removed(&target);
+            }
+            result
         });
         *self.task.borrow_mut() = Some(task.abort_handle());
         let weak = Rc::downgrade(self);
@@ -402,7 +422,7 @@ async fn refresh_request(request: Request, allow_register: bool) -> RefreshOutco
             .client
             .publish_account_presence(&request.binding, request.metadata.clone())
             .await;
-        let first = request.client.list_account_devices(&request.binding).await;
+        let first = request.list().await;
         let needs_register = match &first {
             Ok(snapshot) => {
                 !snapshot.truncated
@@ -451,9 +471,9 @@ async fn refresh_request(request: Request, allow_register: bool) -> RefreshOutco
             outcome.confirmed = true;
             request
                 .client
-                .publish_account_presence(&request.binding, request.metadata)
+                .publish_account_presence(&request.binding, request.metadata.clone())
                 .await?;
-            request.client.list_account_devices(&request.binding).await
+            request.list().await
         } else {
             // Strict presence admission may reject a missing caller before registration.
             // A readable roster alone must not hide any remaining heartbeat failure.

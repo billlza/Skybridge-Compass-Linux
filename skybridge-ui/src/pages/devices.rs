@@ -27,6 +27,8 @@ pub struct DevicesPage {
     tabs: gtk::Box,
     pub qr: Rc<super::discovery_qr::QrPage>,
     lan_actions: [gtk::Button; 2],
+    /// Installed only when an authenticated native receiver is available.
+    pub audio_action: gtk::Button,
     pub cloud: gtk::Box,
     /// Device list
     device_list: gtk::ListBox,
@@ -344,7 +346,15 @@ impl DevicesPage {
         local_title.set_hexpand(true);
         identity.append(&lan_actions[0]);
         qr.widget.append(&lan_actions[1]);
+        let audio_action = gtk::Button::with_label(utils::localized_text(
+            "音频接收",
+            "Audio reception",
+            "オーディオ受信",
+        ));
+        crate::desktop::landmark(&audio_action, "audio-reception");
+        audio_action.set_visible(false);
         local_card.append(&heading);
+        identity.append(&audio_action);
         local_card.append(&identity);
         content.append(&local_card);
         let recent_connections = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -375,6 +385,7 @@ impl DevicesPage {
             tabs,
             qr,
             lan_actions,
+            audio_action,
             cloud,
             device_list,
             devices,

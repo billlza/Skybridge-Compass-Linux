@@ -42,6 +42,17 @@ For a **USB** session, first pair the phone or tablet and open its SkyBridge app
 
 These manual protocols are independent of the SkyBridge control session. VNC is never chosen automatically. Physical peer interoperability and complete cross-platform directory, clipboard and input coverage require separate qualification.
 
+## Receive audio from a phone
+
+Sign in, register both devices on the same account, and open **Devices → Nearby → Audio reception**. Choose a local output and enable reception. Connect the phone, compare the pairing code when prompted and approve the particular playback request. Verify the device ID, signer, format and output. Closing the output chooser leaves reception enabled. Use **Stop reception** to stop playback and withdraw the capability.
+
+- **System PCM** uses the chosen PipeWire sink. It accepts interleaved Float32 mono or stereo at the offered sample rate and channel order. Other audio can be mixed by the system. One second is buffered before playback. A shorter recording plays only after its end and digest are verified.
+- **Exclusive PCM** requires a matching ALSA hardware output. Busy devices, unverified layouts and unsupported formats stop the request. Changing the device or mode requires stopping reception and making a new request.
+
+Reception uses the existing authenticated MAIN connection on LAN or a verified USB carrier. Pairing alone never authorizes playback. Account checks last up to one hour and are renewed for the same live stream with up to three bounded attempts. Reconnecting does not extend an existing grant. Signing out, removing the peer, losing the output or replacing the key epoch retires that playback.
+
+A completion receipt requires the exact verified extent, native drain and output shutdown. These checks cover the renderer boundary. Physical sound quality, real mobile devices and USB driver combinations require separate tests. This PCM receiver has no original-file or Bluetooth role.
+
 ## Architecture
 
 ```
@@ -52,7 +63,7 @@ SkyBridge Compass Ubuntu/
 │   ├── discovery/       # mDNS device discovery
 │   ├── p2p/             # P2P connection & handshake protocol
 │   ├── transfer/        # File transfer engine
-│   ├── media/           # Opus audio: SBMA v2 packets, key schedule, jitter, devices
+│   ├── media/           # SBMA v2 remote audio and MAIN capture playback
 │   └── remote/          # Session-owned capture, media, input, and compatibility servers
 ├── skybridge-ui/        # GTK4/Adwaita UI components
 └── skybridge-app/       # Main application

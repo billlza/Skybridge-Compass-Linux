@@ -423,6 +423,13 @@ impl fmt::Debug for SignalingControlClient {
 }
 
 impl SignalingControlClient {
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub(crate) fn same_control_configuration(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.client_api_key == other.client_api_key
+            && self.version_info == other.version_info
+    }
+
     /// Build a client with strict URL validation, bounded redirects, and default deadlines.
     pub fn new(
         base_url: impl Into<String>,

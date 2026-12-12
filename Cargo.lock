@@ -4865,6 +4865,7 @@ name = "skybridge-core"
 version = "1.0.0"
 dependencies = [
  "aes-gcm",
+ "alsa",
  "anyhow",
  "apple-native-keyring-store",
  "async-trait",

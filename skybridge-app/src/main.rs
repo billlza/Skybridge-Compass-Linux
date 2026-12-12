@@ -992,6 +992,8 @@ async fn dynamic_ice_config(
 #[cfg(feature = "webrtc")]
 mod account_devices;
 mod advanced_remote;
+#[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+mod audio_reception;
 mod autostart_linux;
 mod desktop_data;
 mod desktop_palette;
@@ -7445,8 +7447,16 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         runtime.clone(),
         (&sidebar.avatar_picture, &sidebar.avatar_monogram),
     );
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    let playback = audio_reception::install(
+        window.upcast_ref(),
+        &devices_page.audio_action,
+        runtime.clone(),
+    );
     #[cfg(feature = "webrtc")]
     let device_controller = {
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        let audio_observer = playback.clone();
         let account_settings = runtime_settings.clone();
         let account_identity = identity.clone();
         let version = signaling_version_info.clone();
@@ -7483,6 +7493,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     "osVersion":local_ubuntu_version_id().unwrap_or_else(||std::env::consts::OS.to_string()),
                     "lanAddresses":[],"capabilities":["file_transfer"] });
                 Ok(account_devices::Request {
+                    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                    playback: audio_observer.observe_request(binding.account_target()),
                     client,
                     binding,
                     subject: session.user.user_id.clone(),
@@ -7825,6 +7837,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     );
     tcp_control.set_inbound_admission_controller(inbound_admission);
     tcp_control.set_transfer_key_store(Arc::clone(&transfer_keys));
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    tcp_control.set_playback_host(playback.clone());
     let tcp_decoder_workers: Arc<std::sync::Mutex<HashMap<String, TcpDecoderWorker>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let active_tcp_connections: Arc<std::sync::Mutex<HashMap<String, TcpControlTaskHandle>>> =
@@ -8689,7 +8703,41 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let account_usb = usb_controller.clone();
     let account_remote = advanced.clone();
     let current_owner = RefCell::new(None);
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    let audio_session = {
+        let playback = playback.clone();
+        let auth = Arc::clone(&auth);
+        let settings = runtime_settings.clone();
+        let version = signaling_version_info.clone();
+        move |session: Option<&AuthSession>| {
+            let Some(session) = session else {
+                playback.sign_out();
+                return;
+            };
+            let origin = settings.require_current().and_then(|settings| {
+                Ok((
+                    signaling_server_base_url(&settings)?,
+                    settings.network.webrtc_client_api_key,
+                ))
+            });
+            match origin {
+                Ok((origin, key)) => {
+                    if let Err(error) =
+                        playback.sign_in(auth.clone(), session, origin, key, version.clone())
+                    {
+                        tracing::info!(%error,"Audio requires a verified account context");
+                    }
+                }
+                Err(_) => {
+                    playback.sign_out();
+                    tracing::warn!("Audio unavailable until account service settings are valid");
+                }
+            }
+        }
+    };
     settings_page.connect_account_changed(move |session| {
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        audio_session(session.as_ref());
         let subject = session.as_ref().map(|s| s.user.user_id.clone());
         if *current_owner.borrow() != subject {
             account_usb.stop();
@@ -8702,6 +8750,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     });
     let close_usb = usb_controller.clone();
     app.connect_shutdown(move |_| close_usb.stop());
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    {
+        let playback = playback.clone();
+        app.connect_shutdown(move |_| playback.close());
+    }
     let tcp_control_listen = Arc::clone(&tcp_control);
     let bind = std::net::SocketAddr::from(([0, 0, 0, 0], quic_port));
     let (listener_ready_tx, listener_ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -10764,6 +10817,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let runtime = runtime.clone();
         let auth = auth.clone();
         let ui_tx = ui_tx.clone();
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        let stop_playback = playback.clone();
         let sign_out = gio::SimpleAction::new("sign-out", None);
         sign_out.connect_activate(move |_, _| {
             if !settings_page.has_account_session() {
@@ -10773,6 +10828,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             settings_page.set_sync_busy(true);
             advanced.stop();
             usb_controller.stop();
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            stop_playback.sign_out();
             settings_page.set_sync_status("Signing out…");
             let auth = auth.clone();
             let ui_tx = ui_tx.clone();

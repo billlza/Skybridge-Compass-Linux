@@ -1,6 +1,9 @@
 //! Native signals for the shipping manual form and cable row selection.
 #[path = "../src/advanced_remote/mod.rs"]
 mod advanced_remote;
+#[cfg(all(target_os = "linux", feature = "webrtc", feature = "audio"))]
+#[path = "../src/audio_reception/mod.rs"]
+mod audio_reception;
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use skybridge_ui::{desktop::DesktopWindow, pages::UsbDeviceSummary};
@@ -248,6 +251,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(find(page, "usb-verify-selected").is_none());
 
     ui.view_stack.set_visible_child_name("devices");
+    #[cfg(all(target_os = "linux", feature = "webrtc", feature = "audio"))]
+    {
+        let host = audio_reception::install(
+            window.upcast_ref(),
+            &ui.devices_page.audio_action,
+            Arc::new(tokio::runtime::Runtime::new()?),
+        );
+        drain();
+        let action = field::<gtk::Button>(window.upcast_ref(), "sb-ui-audio-reception");
+        assert!(action.is_mapped() && action.is_sensitive());
+        action.emit_clicked();
+        drain();
+        let panel = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|d| {
+                d.is_visible() && find(d.upcast_ref(), "sb-ui-audio-reception-toggle").is_some()
+            })
+            .ok_or("missing audio chooser")?;
+        let toggle = field::<gtk::Button>(&panel, "sb-ui-audio-reception-toggle");
+        let refresh = field::<gtk::Button>(&panel, "sb-ui-audio-refresh");
+        let status = field::<gtk::Label>(&panel, "sb-ui-audio-reception-status");
+        for index in 0..2 {
+            if index == 1 {
+                refresh.emit_clicked();
+                drain();
+            }
+            let started = Instant::now();
+            while !refresh.is_sensitive() && started.elapsed() < Duration::from_secs(6) {
+                drain();
+            }
+            assert!(refresh.is_sensitive() && !toggle.is_sensitive() && !status.text().is_empty());
+            assert!(toggle.is_mapped() && refresh.is_mapped() && status.is_mapped());
+            assert!(host.snapshot().1.is_none() && !host.snapshot().3);
+        }
+        panel.close();
+        host.close();
+        drain();
+        println!("GTK audio chooser refresh cannot enable reception without a verified account");
+    }
     ui.devices_page
         .bind_lan_share(window.upcast_ref(), None, || {
             panic!("a stopped listener should not prepare device information")

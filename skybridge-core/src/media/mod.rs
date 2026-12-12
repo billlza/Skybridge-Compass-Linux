@@ -28,6 +28,8 @@ mod apple_vectors;
 pub mod jitter;
 pub mod keys;
 pub mod packet;
+#[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+pub mod playback;
 pub mod profile;
 pub mod replay;
 

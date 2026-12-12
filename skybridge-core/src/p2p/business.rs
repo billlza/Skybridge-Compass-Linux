@@ -632,12 +632,14 @@ pub struct PongPayload {
 #[repr(u8)]
 pub(crate) enum BusinessEnvelopeKind {
     RemoteDesktopFrame = 1,
+    AudioStream = 2,
 }
 
 impl BusinessEnvelopeKind {
     fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::RemoteDesktopFrame),
+            2 => Some(Self::AudioStream),
             _ => None,
         }
     }

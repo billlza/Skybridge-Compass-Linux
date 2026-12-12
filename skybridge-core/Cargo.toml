@@ -111,7 +111,7 @@ vaapi-real = ["ffmpeg"]
 # Opus realtime audio capture, encode, transport, and playback. The SBMA v2 wire
 # format, key schedule, replay window, and jitter buffer stay available without
 # this feature so wire-compatibility tests run in every configuration.
-audio = ["dep:opus", "dep:cpal", "dep:pipewire", "dep:crossbeam-queue"]
+audio = ["dep:alsa", "dep:opus", "dep:cpal", "dep:pipewire", "dep:crossbeam-queue"]
 webrtc = ["dep:tokio-tungstenite", "dep:url", "dep:webrtc"]
 
 # Linux native libraries for remote desktop
@@ -122,10 +122,12 @@ zbus = { version = "6.2.1", default-features = false, features = ["tokio", "prox
 # PipeWire capture via portal-provided file descriptors
 lamco-pipewire = { version = "0.8.6" }
 pipewire = { version = "0.10.1", features = ["v0_3_65"], optional = true }
+# Direct audio playback uses ALSA hardware parameters and drain state.
+alsa = { version = "0.11.0", optional = true }
 # X11 support
 x11rb = { version = "0.14.0", features = ["shm", "xtest", "xkb", "randr", "xfixes", "render", "allow-unsafe-code"] }
 # Unix system calls
-nix = { version = "0.31.3", features = ["fs", "mman", "ioctl"] }
+nix = { version = "0.31.3", features = ["fs", "mman", "ioctl", "time"] }
 # Video encoding
 openh264 = "0.9.10"
 # HEVC decoding (optional)

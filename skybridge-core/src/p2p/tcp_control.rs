@@ -21,6 +21,8 @@ use tracing::warn;
 
 use crate::crypto::signature::SignatureAlgorithm;
 use crate::crypto::suite::{CryptoSuite, CryptoSuiteId};
+#[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+use crate::media::playback::{Channel as AudioChannel, PlaybackHost};
 use crate::p2p::admission::{InboundAdmissionError, InboundFramePhase, InboundRetainedBytesLease};
 use crate::p2p::signed_kem_refresh::{
     diagnostic_failure, make_signed_kem_refresh_response, verify_signed_kem_refresh_response,
@@ -291,6 +293,8 @@ impl From<&crate::p2p::ValidatedPairingIdentity> for PendingPairingAuthority {
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "audio", feature = "webrtc"))]
+mod audio_tests;
 mod identity_binding;
 mod lan_direct;
 pub use lan_direct::{LanDirectError, LanDirectOption, LanDirectPublication};
@@ -694,6 +698,8 @@ fn should_poll_tcp_app_queue(authorized: bool, pending_items: usize) -> bool {
 
 /// TCP control service (listener + outgoing connector).
 pub struct TcpControlService {
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    playback: Option<PlaybackHost>,
     identity: LocalIdentity,
     security_policy: ConnectionSecurityPolicyPublisher,
     max_frame_size: usize,
@@ -724,6 +730,8 @@ impl TcpControlService {
             identity,
             security_policy,
             max_frame_size: DEFAULT_MAX_CONTROL_FRAME_SIZE,
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            playback: None,
             transfer_keys: None,
             inbound_admission: Arc::new(InboundWorkAdmissionController::new()),
             callback: None,
@@ -744,6 +752,12 @@ impl TcpControlService {
     /// Install the shared transfer-key store used after exact peer authorization.
     pub fn set_transfer_key_store(&mut self, store: Arc<TransferKeyStore>) {
         self.transfer_keys = Some(store);
+    }
+
+    /// Install one explicitly enabled PCM receiver for subsequently created MAIN tasks.
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    pub fn set_playback_host(&mut self, playback: PlaybackHost) {
+        self.playback = Some(playback);
     }
 
     /// Share one inbound work limiter with every listener transport.
@@ -794,6 +808,8 @@ impl TcpControlService {
         let identity = self.identity.clone();
         let security_policy = self.security_policy.clone();
         let max_frame_size = self.max_frame_size;
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        let playback = self.playback.clone();
         let transfer_keys = self.transfer_keys.clone();
         let inbound_admission = Arc::clone(&self.inbound_admission);
         let cb = self.callback.clone();
@@ -872,6 +888,8 @@ impl TcpControlService {
 
                 let identity = identity.clone();
                 let cb = cb.clone();
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                let playback = playback.clone();
                 let transfer_keys = transfer_keys.clone();
                 let connection_admission = Arc::clone(&inbound_admission);
                 let binding = Arc::clone(&binding);
@@ -885,6 +903,8 @@ impl TcpControlService {
                         identity,
                         policy: connection_policy,
                         max_frame_size,
+                        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                        playback,
                         transfer_keys,
                         callback: cb.clone(),
                         app_rx: None,
@@ -1110,6 +1130,8 @@ impl TcpControlService {
 
         let identity = self.identity.clone();
         let max_frame_size = self.max_frame_size;
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        let playback = self.playback.clone();
         let transfer_keys = self.transfer_keys.clone();
         let inbound_admission = Arc::clone(&self.inbound_admission);
         let cb = self.callback.clone();
@@ -1155,6 +1177,8 @@ impl TcpControlService {
                 identity,
                 policy: connection_policy,
                 max_frame_size,
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                playback,
                 transfer_keys,
                 callback: cb.clone(),
                 app_rx: Some(app_rx),
@@ -1332,6 +1356,8 @@ mod usb;
 pub use usb::UsbSelection;
 
 struct TcpControlConnectionTaskParams {
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    playback: Option<PlaybackHost>,
     stream: ControlStream,
     binding: Option<Arc<identity_binding::Responder>>,
     peer_addr: Option<SocketAddr>,
@@ -1823,6 +1849,8 @@ async fn drive_tcp_control_connection(
     files: &mut ControlFiles,
 ) -> Result<(), P2PError> {
     let TcpControlConnectionTaskParams {
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        playback,
         stream,
         binding,
         peer_addr,
@@ -1841,6 +1869,8 @@ async fn drive_tcp_control_connection(
         inbound_admission,
         mut shutdown,
     } = parameters;
+    #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+    let mut audio = AudioChannel::new(playback);
     let handshake_policy = policy.handshake;
     let local_crypto_suite_policy = policy.local_crypto_suite_policy;
     let trust_policy = policy.trust;
@@ -2022,28 +2052,52 @@ async fn drive_tcp_control_connection(
     };
 
     loop {
-        #[cfg(unix)]
-        if authorized
-            && !channel.rekey_in_progress()
-            && let Some(store) = transfer_keys.as_ref()
-        {
-            if let (Some(lease), Some(route)) = (files.lease.as_mut(), pending_file_route.take()) {
-                lease.bind_classic(route)?;
-            }
-            if let Some((local, peer)) = local_file_address
-                && files
-                    .listener
-                    .refresh(store, local, peer, &connection_id)
-                    .await?
-            {
-                file_port = files.listener.port();
+        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+        if channel.rekey_in_progress() {
+            audio.invalidate();
+        }
+        if authorized && !channel.rekey_in_progress() {
+            #[cfg(unix)]
+            let file_changed = if let Some(store) = transfer_keys.as_ref() {
+                if let (Some(lease), Some(route)) =
+                    (files.lease.as_mut(), pending_file_route.take())
+                {
+                    lease.bind_classic(route)?;
+                }
+                if let Some((local, peer)) = local_file_address
+                    && files
+                        .listener
+                        .refresh(store, local, peer, &connection_id)
+                        .await?
+                {
+                    file_port = files.listener.port();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let file_changed = false;
+            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+            let changed = file_changed || audio.changed();
+            #[cfg(not(all(target_os = "linux", feature = "audio", feature = "webrtc")))]
+            let changed = file_changed;
+            if changed {
                 let update = build_pairing_identity_exchange(
                     &identity,
                     channel.advertised_pqc_kem_public_keys(),
                     file_port,
                 );
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                let update = {
+                    let mut publication = update;
+                    audio.decorate(&mut publication);
+                    publication
+                };
                 let bytes = serde_json::to_vec(&update).map_err(|error| {
-                    P2PError::Protocol(format!("encode file capabilities: {error}"))
+                    P2PError::Protocol(format!("encode receiver capabilities: {error}"))
                 })?;
                 let sealed = channel.encrypt_app_payload(&bytes)?;
                 send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
@@ -2183,6 +2237,21 @@ async fn drive_tcp_control_connection(
                     lease.transition(InboundAdmissionStage::AuthenticatedSession);
                 }
                 notify_trusted(peer, keys);
+            }
+            () = async {
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                audio.wait().await;
+                #[cfg(not(all(target_os = "linux", feature = "audio", feature = "webrtc")))]
+                std::future::pending::<()>().await;
+            }, if authorized && !channel.rekey_in_progress() => {
+                #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                if let Some(write)=audio.take()? {
+                    let sealed=channel.encrypt_app_payload(&write.frame)?;
+                    send_raw_frame(&mut writer,&sealed,max_frame_size).await?;
+                    if let Some(ack)=write.done && ack.send(()).is_err(){
+                        tracing::warn!("Audio delivery owner ended during the committed write");
+                    }
+                }
             }
             frame = inbound_frame_reader.read_frame(
                 &mut reader,
@@ -2416,6 +2485,8 @@ async fn drive_tcp_control_connection(
 
                             #[cfg(unix)]
                             { pending_file_route=None; }
+                            #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                            audio.rekey();
                             established_session_keys = Some(keys.clone());
                             last_authenticated_rx = tokio::time::Instant::now();
                             if let Some(peer_id) = peer_device_id.as_ref() {
@@ -2484,13 +2555,24 @@ async fn drive_tcp_control_connection(
                         CrossNetworkInbound::TcpAppPayload(plaintext) => {
                             last_authenticated_rx = tokio::time::Instant::now();
                             // Business envelope first (binary).
-                            if let Some(env) = BusinessEnvelope::decode(&plaintext)
-                                && env.kind == BusinessEnvelopeKind::RemoteDesktopFrame {
+                            if let Some(env) = BusinessEnvelope::decode(&plaintext) {
                                     if !authorized {
                                         return Err(P2PError::TrustPolicyViolation(
                                             "TCP business payload arrived before persistent peer authorization"
                                                 .to_string(),
                                         ));
+                                    }
+                                    if env.kind == BusinessEnvelopeKind::AudioStream {
+                                        if channel.rekey_in_progress(){
+                                            return Err(P2PError::Protocol("audio during MAIN rekey".into()));
+                                        }
+                                        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                                        {
+                                            audio.receive(env)?;
+                                            continue;
+                                        }
+                                        #[cfg(not(all(target_os = "linux", feature = "audio", feature = "webrtc")))]
+                                        return Err(P2PError::Protocol("audio receiver is unavailable in this build".into()));
                                     }
                                     if let Some(cb) = &callback {
                                         cb(TcpControlEvent::RemoteDesktopFrame {
@@ -2533,6 +2615,17 @@ async fn drive_tcp_control_connection(
                                         peer_device_id = Some(device_id.clone());
                                         channel.set_peer_device_id(Some(device_id.clone()));
 
+                                        #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
+                                        {
+                                            let local=super::soa::canonical_peer_id_bytes(identity.device_id());
+                                            let remote=super::soa::canonical_peer_id_bytes(&device_id);
+                                            let exact=local!=remote && channel.soa_pair_key()==Some(super::soa::pair_key(local,remote));
+                                            let keys=established_session_keys.as_ref().ok_or(P2PError::SessionNotEstablished)?;
+                                            if audio.bind(&identity,keys,&pairing,exact).is_err(){
+                                                audio.invalidate();
+                                                tracing::warn!("Audio capability withheld for an ineligible pairing identity");
+                                            }
+                                        }
                                         let mut trust_store = TrustStore::load()?;
                                         match trust_store.refresh_trusted_peer_kem_keys(&pairing) {
                                             Ok(()) => {
