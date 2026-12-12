@@ -73,7 +73,7 @@ The desktop needs a working display and desktop services. Camera, audio, capture
 
 In **Settings → Security → Secure handshake**, a single algorithm applies to LAN, verified USB and WebRTC. Automatic PQC requires a mutually supported post-quantum suite. Compatibility mode permits classic handshakes only under both peers’ policy. Changing the desktop mode explicitly replaces a WebRTC-only selection. Restart the app to refresh discovery, identity and provider state. No connection can substitute a different wire suite for a strictly selected algorithm.
 
-A saved Q-only preference on an older Ubuntu version keeps Settings accessible. It blocks new handshakes until the owner chooses a supported option and restarts. An explicit Q launch request still requires admission at startup. Identity, policy, and library validation failures remain errors.
+If Ubuntu is too old for Q or the optional library is absent, a saved Q-only preference keeps Settings accessible and blocks new handshakes. The owner can explicitly choose a supported option and restart. A profile already in ordinary mode can retain a previously enrolled Q key without publishing or using it. Restoring the provider requires full native validation of the original key. An explicit Q launch request still requires admission at startup. Identity, policy and library validation failures remain errors.
 
 ## Source build requirements
 

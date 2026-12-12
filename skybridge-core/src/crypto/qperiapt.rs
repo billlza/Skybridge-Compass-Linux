@@ -63,7 +63,22 @@ const QPERIAPT_RUNTIME_PROBE_CONTEXT: &[u8] = b"skybridge/qperiapt/abi2/runtime-
 static NATIVE_OPERATION_LOCK: Mutex<()> = Mutex::new(());
 static RUNTIME_SESSION_REGISTRY: OnceLock<RwLock<Option<Arc<QPeriaptRuntimeSession>>>> =
     OnceLock::new();
-static NATIVE_API: OnceLock<Result<Arc<QPeriaptNativeApi>, String>> = OnceLock::new();
+static NATIVE_API: OnceLock<Result<Arc<QPeriaptNativeApi>, LibraryFailure>> = OnceLock::new();
+
+enum LibraryFailure {
+    #[cfg(target_os = "linux")]
+    Missing(String),
+    Rejected(String),
+}
+
+// Consult the original loader result. A later file deletion must not turn
+// a rejected signature, unsafe path or ABI error into an optional absence.
+pub(crate) fn optional_library_was_missing() -> bool {
+    #[cfg(target_os = "linux")]
+    return matches!(NATIVE_API.get(), Some(Err(LibraryFailure::Missing(_))));
+    #[cfg(not(target_os = "linux"))]
+    false
+}
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type VersionFn = unsafe extern "C" fn() -> *const c_char;
@@ -149,21 +164,48 @@ struct QPeriaptNativeApi {
 
 fn native_api() -> Result<Arc<QPeriaptNativeApi>, QPeriaptRuntimeError> {
     let loaded = NATIVE_API.get_or_init(|| load_native_api().map(Arc::new));
-    loaded
-        .as_ref()
-        .map(Arc::clone)
-        .map_err(|reason| QPeriaptRuntimeError::NativeLibraryUnavailable(reason.clone()))
+    loaded.as_ref().map(Arc::clone).map_err(|failure| {
+        let reason = match failure {
+            #[cfg(target_os = "linux")]
+            LibraryFailure::Missing(message) => message,
+            LibraryFailure::Rejected(message) => message,
+        };
+        QPeriaptRuntimeError::NativeLibraryUnavailable(reason.clone())
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn load_native_api() -> Result<QPeriaptNativeApi, String> {
-    Err("Q-Periapt ABI2 is available only in the Ubuntu/Linux product runtime".to_string())
+fn load_native_api() -> Result<QPeriaptNativeApi, LibraryFailure> {
+    Err(LibraryFailure::Rejected(
+        "Q-Periapt ABI2 is available only in the Ubuntu/Linux product runtime".to_string(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
-fn load_native_api() -> Result<QPeriaptNativeApi, String> {
-    let path = qperiapt_library_path()?;
-    let (mut file, metadata) = open_validated_library(&path)?;
+fn load_native_api() -> Result<QPeriaptNativeApi, LibraryFailure> {
+    let path = qperiapt_library_path().map_err(LibraryFailure::Rejected)?;
+    let metadata = inspect_optional_library(&path)?;
+    load_inspected_api(&path, metadata).map_err(LibraryFailure::Rejected)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_optional_library(path: &Path) -> Result<std::fs::Metadata, LibraryFailure> {
+    std::fs::symlink_metadata(path).map_err(|error| {
+        let message = format!("failed to inspect {}: {error}", path.display());
+        if error.kind() == std::io::ErrorKind::NotFound {
+            LibraryFailure::Missing(message)
+        } else {
+            LibraryFailure::Rejected(message)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn load_inspected_api(
+    path: &Path,
+    metadata: std::fs::Metadata,
+) -> Result<QPeriaptNativeApi, String> {
+    let (mut file, metadata) = open_validated_library(path, metadata)?;
     let expected_digest = expected_library_sha256()?;
     let actual_digest = sha256_open_file(&mut file)?;
     if actual_digest != expected_digest {
@@ -249,9 +291,10 @@ fn qperiapt_library_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_validated_library(path: &Path) -> Result<(File, std::fs::Metadata), String> {
-    let path_metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+fn open_validated_library(
+    path: &Path,
+    path_metadata: std::fs::Metadata,
+) -> Result<(File, std::fs::Metadata), String> {
     if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
         return Err(format!(
             "Q-Periapt library must be a regular non-symlink file: {}",
@@ -664,6 +707,40 @@ pub struct QPeriaptAbi2Provider {
     unavailable_reason: Option<String>,
 }
 
+/// Validate the two stored components without using or activating the Q KEM.
+/// This check is only for keeping a dormant key out of a live identity.
+/// Activation always requires the native, policy-bound round trip.
+pub(crate) fn validate_inactive_components(
+    private_key: &[u8],
+    public_key: &[u8],
+) -> Result<bool, KemError> {
+    use super::kem::MlKem768Provider;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    if private_key.len() != QPERIAPT_PRIVATE_KEY_SIZE
+        || public_key.len() != QPERIAPT_PUBLIC_KEY_SIZE
+    {
+        return Ok(false);
+    }
+    let (secret, copy) = private_key.split_at(Q_PERIAPT_MLKEM768_SK_LEN + Q_PERIAPT_X25519_LEN);
+    if copy != public_key {
+        return Ok(false);
+    }
+    let (pq_secret, x_secret) = secret.split_at(Q_PERIAPT_MLKEM768_SK_LEN);
+    let (pq_public, x_public) = public_key.split_at(Q_PERIAPT_MLKEM768_PK_LEN);
+    let Ok(scalar) = <[u8; Q_PERIAPT_X25519_LEN]>::try_from(x_secret) else {
+        return Ok(false);
+    };
+    if PublicKey::from(&StaticSecret::from(scalar)).as_bytes() != x_public {
+        return Ok(false);
+    }
+    let kem = MlKem768Provider::new();
+    let mut challenge = kem.encapsulate(pq_public)?;
+    let expected = Zeroizing::new(std::mem::take(&mut challenge.shared_secret));
+    let actual = Zeroizing::new(kem.decapsulate(&challenge.ciphertext, pq_secret)?);
+    Ok(bool::from(expected.as_slice().ct_eq(actual.as_slice())))
+}
+
 impl QPeriaptAbi2Provider {
     /// Capture the current runtime session. A missing/poisoned registry remains
     /// fail-closed and operations return a typed provider error.
@@ -1038,6 +1115,30 @@ fn map_kem_error(error: QPeriaptRuntimeError) -> KemError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_library_absence_excludes_broken_links_and_invalid_paths() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("absent");
+        assert!(matches!(
+            inspect_optional_library(&missing),
+            Err(LibraryFailure::Missing(_))
+        ));
+        let link = temp.path().join("link");
+        symlink(&missing, &link).unwrap();
+        let metadata = inspect_optional_library(&link)
+            .ok()
+            .expect("link entry exists");
+        assert!(open_validated_library(&link, metadata).is_err());
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"not a library").unwrap();
+        assert!(matches!(
+            inspect_optional_library(&file.join("lib")),
+            Err(LibraryFailure::Rejected(_))
+        ));
+    }
 
     #[test]
     fn runtime_version_accepts_the_published_release() {

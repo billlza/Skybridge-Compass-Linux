@@ -57,7 +57,67 @@ pub(crate) struct PersistedLocalIdentity {
     supported_suites: Vec<CryptoSuiteId>,
 }
 
+// Accessible only to the identity serializer. A dormant key must not be
+// included in handshake inventories, signing offers or KEM lookups.
+struct InactiveQKey {
+    private: zeroize::Zeroizing<Vec<u8>>,
+    public: Vec<u8>,
+}
+
+const ABI2_SUITE: CryptoSuiteId = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65;
+
 impl PersistedLocalIdentity {
+    fn detach_inactive_q(&mut self) -> Result<Option<Arc<InactiveQKey>>, P2PError> {
+        let has_suite = self.supported_suites.contains(&ABI2_SUITE);
+        let private = self
+            .kem_private_keys
+            .iter()
+            .position(|(id, _)| *id == ABI2_SUITE);
+        let public = self
+            .kem_public_keys
+            .iter()
+            .position(|(id, _)| *id == ABI2_SUITE);
+        if !has_suite && private.is_none() && public.is_none() {
+            return Ok(None);
+        }
+        let invalid = || P2PError::Protocol("invalid stored inactive Q-Periapt keypair".into());
+        let (Some(sk), Some(pk)) = (private, public) else {
+            return Err(invalid());
+        };
+        if !has_suite
+            || !self.signing_keys.contains_key(&SignatureAlgorithm::MlDsa65)
+            || self
+                .supported_suites
+                .iter()
+                .filter(|id| **id == ABI2_SUITE)
+                .count()
+                != 1
+            || self
+                .kem_private_keys
+                .iter()
+                .filter(|(id, _)| *id == ABI2_SUITE)
+                .count()
+                != 1
+            || self
+                .kem_public_keys
+                .iter()
+                .filter(|(id, _)| *id == ABI2_SUITE)
+                .count()
+                != 1
+        {
+            return Err(invalid());
+        }
+        let private = zeroize::Zeroizing::new(self.kem_private_keys.remove(sk).1);
+        let public = self.kem_public_keys.remove(pk).1;
+        if !crate::crypto::qperiapt::validate_inactive_components(&private, &public)
+            .map_err(crate::crypto::provider::CryptoError::from)?
+        {
+            return Err(invalid());
+        }
+        self.supported_suites.retain(|id| *id != ABI2_SUITE);
+        Ok(Some(Arc::new(InactiveQKey { private, public })))
+    }
+
     /// Normalize the one legacy X-Wing public-key ordering recognized by the identity store.
     ///
     /// The legacy form is accepted only when its X25519 component is derived from the persisted
@@ -106,6 +166,7 @@ pub struct LocalIdentity {
     pub(crate) kem_public_keys: Vec<(CryptoSuiteId, Vec<u8>)>,
     /// Supported suites
     pub(crate) supported_suites: Vec<CryptoSuiteId>,
+    inactive_q: Option<Arc<InactiveQKey>>,
 }
 
 fn normalize_xwing_public_key_material(
@@ -164,7 +225,7 @@ impl std::fmt::Debug for LocalIdentity {
 
 impl From<&LocalIdentity> for PersistedLocalIdentity {
     fn from(identity: &LocalIdentity) -> Self {
-        Self {
+        let mut record = Self {
             device_id: identity.device_id.clone(),
             signing_keys: identity
                 .signing_keys
@@ -182,7 +243,17 @@ impl From<&LocalIdentity> for PersistedLocalIdentity {
             kem_private_keys: identity.kem_private_keys.clone(),
             kem_public_keys: identity.kem_public_keys.clone(),
             supported_suites: identity.supported_suites.clone(),
+        };
+        if let Some(key) = identity.inactive_q.as_deref() {
+            record
+                .kem_private_keys
+                .push((ABI2_SUITE, key.private.to_vec()));
+            record
+                .kem_public_keys
+                .push((ABI2_SUITE, key.public.clone()));
+            record.supported_suites.push(ABI2_SUITE);
         }
+        record
     }
 }
 
@@ -190,6 +261,23 @@ impl TryFrom<PersistedLocalIdentity> for LocalIdentity {
     type Error = P2PError;
 
     fn try_from(persisted: PersistedLocalIdentity) -> Result<Self, Self::Error> {
+        Self::from_persisted(persisted, super::qperiapt::retain_q_key_inactive())
+    }
+}
+
+impl LocalIdentity {
+    fn from_persisted(
+        mut persisted: PersistedLocalIdentity,
+        retain_inactive_q: bool,
+    ) -> Result<Self, P2PError> {
+        // Isolate only deliberately inactive, structurally and cryptographically
+        // checked components. An admitted provider is always validated below,
+        // with no retry after a failed native key check.
+        let inactive_q = if retain_inactive_q {
+            persisted.detach_inactive_q()?
+        } else {
+            None
+        };
         validate_local_device_id(&persisted.device_id).map_err(|error| {
             P2PError::Protocol(format!("persisted identity device ID is invalid: {error}"))
         })?;
@@ -326,6 +414,7 @@ impl TryFrom<PersistedLocalIdentity> for LocalIdentity {
             kem_private_keys: persisted.kem_private_keys,
             kem_public_keys: persisted.kem_public_keys,
             supported_suites: persisted.supported_suites,
+            inactive_q,
         })
     }
 }
@@ -415,6 +504,7 @@ impl LocalIdentity {
             kem_private_keys,
             kem_public_keys,
             supported_suites: suites.to_vec(),
+            inactive_q: None,
         };
         identity.ensure_interop_suite_aliases();
         Ok(identity)
@@ -426,6 +516,11 @@ impl LocalIdentity {
         &mut self,
         suites: &[CryptoSuiteId],
     ) -> Result<bool, P2PError> {
+        if self.inactive_q.is_some() && suites.contains(&ABI2_SUITE) {
+            return Err(P2PError::TrustPolicyViolation(
+                "reopen the original Q-Periapt identity with an admitted runtime".into(),
+            ));
+        }
         let mut requested = HashSet::with_capacity(suites.len());
         if suites.is_empty()
             || suites
@@ -3188,6 +3283,7 @@ mod tests {
             kem_private_keys: vec![(CryptoSuiteId::X25519Aes256GcmEd25519, vec![190, 239])],
             kem_public_keys: vec![(CryptoSuiteId::X25519Aes256GcmEd25519, vec![3, 4])],
             supported_suites: vec![CryptoSuiteId::X25519Aes256GcmEd25519],
+            inactive_q: None,
         };
         let identity_debug = format!("{identity:?}");
         assert!(identity_debug.contains("[REDACTED]"));
@@ -3218,6 +3314,93 @@ mod tests {
             "201, 202", "203, 204", "205, 206", "207, 208", "209, 210", "211, 212", "213, 214",
         ] {
             assert!(!session_debug.contains(secret));
+        }
+    }
+
+    fn mixed_identity_record() -> PersistedLocalIdentity {
+        let live =
+            LocalIdentity::generate("inactive-key-check".into(), CryptoSuiteId::all()).unwrap();
+        let mut row = PersistedLocalIdentity::from(&live);
+        let (mut private, mut public) =
+            CryptoProvider::new(CryptoSuiteId::MlKem768Aes256GcmMlDsa65)
+                .generate_kem_keypair()
+                .unwrap();
+        let (x_private, x_public) = CryptoProvider::new(CryptoSuiteId::X25519Aes256GcmEd25519)
+            .generate_kem_keypair()
+            .unwrap();
+        private.extend(x_private);
+        public.extend(x_public);
+        private.extend_from_slice(&public);
+        row.kem_private_keys.push((ABI2_SUITE, private));
+        row.kem_public_keys.push((ABI2_SUITE, public));
+        row.supported_suites.push(ABI2_SUITE);
+        row
+    }
+
+    #[test]
+    fn inactive_q_is_preserved_for_storage_but_never_part_of_the_live_identity() {
+        let row = mixed_identity_record();
+        let expected = serde_json::to_value(&row).unwrap();
+        let mut identity = LocalIdentity::from_persisted(row, true).unwrap();
+        assert!(!identity.supports_suite(ABI2_SUITE));
+        assert!(identity.kem_private_key(ABI2_SUITE).is_none());
+        assert!(!identity.kem_public_key_map().contains_key(&ABI2_SUITE));
+        assert!(
+            identity
+                .kem_public_keys()
+                .iter()
+                .all(|(s, _)| !s.requires_runtime_admission())
+        );
+        assert!(
+            !identity
+                .ensure_requested_suites(CryptoSuiteId::all())
+                .unwrap()
+        );
+        assert!(
+            identity
+                .ensure_requested_suites(CryptoSuiteId::qperiapt_beta())
+                .is_err()
+        );
+        assert!(
+            serde_json::to_value(PersistedLocalIdentity::from(&identity.clone())).unwrap()
+                == expected
+        );
+        assert!(identity.supports_suite(CryptoSuiteId::MlKem768Aes256GcmMlDsa65));
+        assert!(identity.supports_suite(CryptoSuiteId::X25519Aes256GcmEd25519));
+    }
+
+    #[test]
+    fn inactive_q_rejects_broken_components_duplicates_and_corrupt_ordinary_authority() {
+        let other = mixed_identity_record();
+        let unrelated = &other.kem_private_keys.last().unwrap().1;
+        for case in 0..10 {
+            let mut row = mixed_identity_record();
+            let secret = &mut row.kem_private_keys.last_mut().unwrap().1;
+            match case {
+                0 => {
+                    secret.pop();
+                }
+                1 => secret[..2400].copy_from_slice(&unrelated[..2400]),
+                2 => secret[2400..2432].copy_from_slice(&unrelated[2400..2432]),
+                3 => *secret.last_mut().unwrap() ^= 1,
+                4 => row.kem_public_keys.last_mut().unwrap().1[0] ^= 1,
+                5 => row.supported_suites.push(ABI2_SUITE),
+                6 => row
+                    .kem_private_keys
+                    .push(row.kem_private_keys.last().unwrap().clone()),
+                7 => row
+                    .kem_public_keys
+                    .push(row.kem_public_keys.last().unwrap().clone()),
+                8 => {
+                    row.kem_public_keys.pop();
+                }
+                9 => row.kem_private_keys[0].1.clear(),
+                _ => unreachable!(),
+            }
+            assert!(
+                LocalIdentity::from_persisted(row, true).is_err(),
+                "case {case}"
+            );
         }
     }
 

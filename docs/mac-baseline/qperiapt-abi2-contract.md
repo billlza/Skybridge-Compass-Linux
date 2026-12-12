@@ -86,6 +86,19 @@ failed signature, policy transition, library check, ABI check, native probe, or
 identity-key reconciliation is never represented as an empty capability or a
 successful downgrade.
 
+A saved Q-only policy on an ineligible Ubuntu host or a host missing the
+optional library keeps the settings window available. New Q operations still
+fail until admission succeeds. Another handshake requires a deliberate change
+of policy. No environment request can be bypassed this way.
+
+For an ordinary profile with a prior enrollment, the identity store can keep
+the unavailable Q material outside all live suite and key inventories. It
+checks the stored public copy, ML-KEM keypair and X25519 public derivation.
+It preserves the original record, rejects incomplete or duplicated material
+and does not regenerate a replacement. The original native ABI2 policy and KEM
+checks run before that record can become active again. A present but corrupt,
+unsafe or rejected library does not qualify as an absent library.
+
 Run the native admission and KEM probe on the target Ubuntu host:
 
 ```sh

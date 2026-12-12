@@ -6879,8 +6879,10 @@ fn main() -> glib::ExitCode {
             policy_version = session.policy_version(),
             "Q-Periapt ABI2 production policy session activated"
         ),
-        Err(skybridge_core::p2p::QPeriaptProductError::UnsupportedPlatform)
-            if qperiapt_requested && !qperiapt_is_environment_requested() =>
+        Err(error)
+            if qperiapt_requested
+                && !qperiapt_is_environment_requested()
+                && error.permits_settings_recovery() =>
         {
             // Preserve the exact saved requirement. No Q session is installed,
             // so the driver refuses attempts. Keep Settings available to let

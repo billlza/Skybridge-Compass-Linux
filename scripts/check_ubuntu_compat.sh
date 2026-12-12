@@ -57,8 +57,30 @@ esac
 echo "Starting Ubuntu $VERSION_ID private display and session bus"
 # xvfb-run opens the error path itself. A desktop user cannot reopen the
 # root-owned pipe that Docker supplied as stderr to the container entrypoint.
-status=0
-xvfb-run -a -e "$XDG_RUNTIME_DIR/xvfb.log" -s '-screen 0 1280x800x24 -nolisten tcp' \
-    dbus-run-session -- bash scripts/native-runtime-check.sh "$phase" || status=$?
-if [[ -s "$XDG_RUNTIME_DIR/xvfb.log" ]]; then cat "$XDG_RUNTIME_DIR/xvfb.log" >&2; fi
-exit "$status"
+exercise_profile() {
+    local status=0
+    xvfb-run -a -e "$XDG_RUNTIME_DIR/xvfb.log" -s '-screen 0 1280x800x24 -nolisten tcp' \
+        dbus-run-session -- bash scripts/native-runtime-check.sh "$1" || status=$?
+    if [[ -s "$XDG_RUNTIME_DIR/xvfb.log" ]]; then cat "$XDG_RUNTIME_DIR/xvfb.log" >&2; fi
+    return "$status"
+}
+exercise_profile "$phase"
+if [[ "$VERSION_ID" = 22.04 ]]; then
+    # Use the same enrolled profile in three independent app launches.
+    # Only the extracted test copy in this container is changed.
+    identity="$XDG_DATA_HOME/compass/p2p_identity.json"
+    sha256sum "$identity" > "$XDG_DATA_HOME/enrolled.sha256"
+    mv "$SKYBRIDGE_QPERIAPT_LIBRARY" "$XDG_DATA_HOME/unused-abi2.so"
+    export XDG_RUNTIME_DIR=/tmp/xdg-no-provider
+    mkdir -m 700 "$XDG_RUNTIME_DIR"
+    run_test test_handshake_v2_fs_pqc
+    exercise_profile --cold-session
+    sha256sum --check --status "$XDG_DATA_HOME/enrolled.sha256"
+    mv "$XDG_DATA_HOME/unused-abi2.so" "$SKYBRIDGE_QPERIAPT_LIBRARY"
+    (cd "$product" && sha256sum -c --quiet SHA256SUMS)
+    export XDG_RUNTIME_DIR=/tmp/xdg-restored
+    mkdir -m 700 "$XDG_RUNTIME_DIR"
+    exercise_profile --policy-session
+    sha256sum --check --status "$XDG_DATA_HOME/enrolled.sha256"
+    echo 'QPERIAPT_INACTIVE_REOPEN_VERIFIED: provider absent, ordinary reopen, original identity revalidated'
+fi

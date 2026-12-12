@@ -192,6 +192,29 @@ pub fn qperiapt_runtime_admitted() -> bool {
         && RUNTIME_ADMITTED.load(Ordering::Acquire)
 }
 
+/// Only a known ineligible Ubuntu version or the loader's actual file-not-found
+/// result permits a retained Q key to stay inactive. No policy error qualifies.
+pub(super) fn retain_q_key_inactive() -> bool {
+    !qperiapt_is_environment_requested()
+        && matches!(crate::crypto::qperiapt::runtime_session(), Ok(None))
+        && local_ubuntu_version().is_some_and(|platform| {
+            !ubuntu_version_is_eligible(&platform.version_id)
+                || crate::crypto::qperiapt::optional_library_was_missing()
+        })
+}
+
+impl QPeriaptProductError {
+    /// The owner may open Settings to change a saved requirement. Explicit
+    /// launch requests and admission rejections remain fatal for Q mode.
+    pub fn permits_settings_recovery(&self) -> bool {
+        matches!(self, Self::UnsupportedPlatform)
+            || (matches!(
+                self,
+                Self::Runtime(QPeriaptRuntimeError::NativeLibraryUnavailable(_))
+            ) && crate::crypto::qperiapt::optional_library_was_missing())
+    }
+}
+
 /// Verify the shared production policy, advance the append-only trusted-state
 /// chain, run a native KEM probe, and install the immutable process session.
 pub fn prepare_qperiapt_production_runtime()
