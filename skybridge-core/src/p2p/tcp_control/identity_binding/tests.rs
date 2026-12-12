@@ -266,44 +266,123 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
         keys: &TransferKeyStore,
         link: &mut UnixStream,
         peer: &str,
+        require_new_consent: bool,
     ) {
-        let transcript = loop {
+        let (transcript, id, outbound, code) = loop {
             match ui.recv().await.unwrap() {
                 TcpControlEvent::Failed { error, .. } => {
                     panic!("control handshake stopped: {error}")
                 }
                 TcpControlEvent::HandshakeEstablished {
                     session_keys,
+                    connection_id,
                     suite,
+                    initiated_locally,
+                    persistently_trusted,
+                    peer_device_id,
                     ..
                 } => {
                     assert!(suite.is_pqc());
-                    break session_keys.transcript_hash.clone();
+                    // The inbound listener has no trusted discovery hint and
+                    // can determine the ID only from encrypted identity exchange.
+                    assert_eq!(initiated_locally, persistently_trusted);
+                    assert_eq!(peer_device_id.as_deref(), initiated_locally.then_some(peer));
+                    break (
+                        session_keys.transcript_hash.clone(),
+                        connection_id,
+                        initiated_locally,
+                        session_keys.pairing_verification_code(),
+                    );
                 }
                 TcpControlEvent::IdentityBindingApprovalRequired { .. }
-                | TcpControlEvent::PairingApprovalRequired { .. } => {
-                    panic!("a second approval was requested")
+                | TcpControlEvent::PairingApprovalRequired { .. }
+                | TcpControlEvent::PersistentTrustApproved { .. } => {
+                    panic!("unexpected approval before Finished")
                 }
                 _ => {}
             }
         };
         assert_eq!(transcript.len(), 32);
-        assert!(
-            TrustStore::load()
+        if require_new_consent {
+            if outbound {
+                link.write_all(code.as_bytes()).await.unwrap();
+            } else {
+                let Some(TcpControlEvent::PairingApprovalRequired {
+                    pairing,
+                    decision_tx,
+                    connection_id,
+                    ..
+                }) = ui.recv().await
+                else {
+                    panic!("the removed binding must require a new explicit approval");
+                };
+                assert_eq!(connection_id, id);
+                assert_eq!(pairing.peer().device_id, peer);
+                assert_eq!(pairing.transcript_hash(), transcript);
+                assert!(!TrustStore::load().unwrap().is_trusted(peer));
+                assert!(keys.recv_file_key(peer).is_none());
+                let mut entered = [0u8; 6];
+                link.read_exact(&mut entered).await.unwrap();
+                let approved = PairingAdmissionCoordinator::confirm_persistent_trust(
+                    pairing,
+                    std::str::from_utf8(&entered).unwrap(),
+                )
+                .unwrap();
+                decision_tx
+                    .send(PairingApprovalDecision::Approved(Box::new(approved)))
+                    .unwrap();
+            }
+        }
+        if !outbound {
+            let event = timeout(Duration::from_secs(4), ui.recv())
+                .await
+                .expect("inbound dashboard stayed pending after encrypted identity verification")
+                .expect("missing inbound session owner");
+            let TcpControlEvent::PersistentTrustApproved {
+                peer_identity: Some(identity),
+                peer_device_id: Some(device),
+                session_keys,
+                suite,
+                connection_id,
+                initiated_locally: false,
+                persistently_trusted: true,
+                ..
+            } = event
+            else {
+                panic!("expected a verified inbound connection, got {event:?}");
+            };
+            let expected = TrustStore::load()
                 .unwrap()
                 .peer_pinned_fingerprint_for_algorithm(peer, SignatureAlgorithm::MlDsa65)
-                .is_some()
-        );
-        while keys.recv_file_key(peer).is_none() {
-            if let Ok(TcpControlEvent::Failed { error, .. }) = ui.try_recv() {
-                panic!("identity exchange stopped: {error}");
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+                .expect("the comparison must have committed the exact signer");
+            assert_eq!(connection_id, id);
+            assert_eq!(device, peer);
+            assert_eq!(identity.device_id, peer);
+            assert_eq!(identity.signing_algorithm, SignatureAlgorithm::MlDsa65);
+            assert_eq!(identity.public_key_fingerprint, expected);
+            assert_eq!(session_keys.transcript_hash, transcript);
+            assert!(suite.is_pqc());
         }
+        assert!(keys.recv_file_key(peer).is_some());
         link.write_all(&transcript).await.unwrap();
         let mut received = [0; 32];
         link.read_exact(&mut received).await.unwrap();
         assert_eq!(received.as_slice(), transcript);
+    }
+    fn verify_retired(
+        ui: &mut mpsc::UnboundedReceiver<TcpControlEvent>,
+        keys: &TransferKeyStore,
+        peer: &str,
+    ) {
+        assert!(keys.recv_file_key(peer).is_none());
+        // The owners have been joined. An idempotent pairing reply must not
+        // re-issue a prompt or cause another authorization event.
+        while let Ok(event) = ui.try_recv() {
+            assert!(
+                matches!(event, TcpControlEvent::Disconnected { .. }),
+                "unexpected late event: {event:?}"
+            );
+        }
     }
     const LINK: &str = "SKYBRIDGE_TEST_PIB_COMPARISON_SOCKET";
     timeout(Duration::from_secs(35), async {
@@ -334,9 +413,35 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
             link.write_all(my_id.as_bytes()).await.unwrap();
             link.write_all(pin.as_bytes()).await.unwrap();
             compare(&mut ui, &mut link, peer).await;
-            finish(&mut ui, &keys, &mut link, peer).await;
+            finish(&mut ui, &keys, &mut link, peer, false).await;
             assert_eq!(link.read_u8().await.unwrap(), 1);
             listener.shutdown().await.unwrap();
+            verify_retired(&mut ui, &keys, peer);
+            TrustStore::load().unwrap().remove_peer(peer).unwrap();
+            // Reconnect without a discovery hint on this side. Check the
+            // alternate path where the encrypted ID needs fresh local consent.
+            let next = service
+                .start_listening_ready("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            link.write_u16(next.local_addr().port()).await.unwrap();
+            finish(&mut ui, &keys, &mut link, peer, true).await;
+            assert_eq!(link.read_u8().await.unwrap(), 2);
+            // A capabilities update under the old session must not revive
+            // a pairing that the operator has just removed.
+            TrustStore::load().unwrap().remove_peer(peer).unwrap();
+            link.write_u8(3).await.unwrap();
+            let event = timeout(Duration::from_secs(4), ui.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let TcpControlEvent::Failed { error, .. } = event else {
+                panic!("expected session retirement after revocation, got {event:?}");
+            };
+            assert!(error.contains("pairing was removed"), "{error}");
+            next.shutdown().await.unwrap();
+            verify_retired(&mut ui, &keys, peer);
+            assert!(!TrustStore::load().unwrap().is_trusted(peer));
         } else {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("approval.sock");
@@ -387,11 +492,36 @@ async fn independent_desktops_pair_refresh_and_finish_before_installing_file_key
             assert!(trust.signed_kem_refresh_generation(peer).is_some());
             assert!(trust.peer_kem_keys(peer).contains_key(&ML));
             let active = prepared.activate().unwrap();
-            finish(&mut ui, &keys, &mut link, peer).await;
+            finish(&mut ui, &keys, &mut link, peer, false).await;
             link.write_u8(1).await.unwrap();
-            assert!(server.wait().await.unwrap().success());
+            let next = std::net::SocketAddr::from(([127, 0, 0, 1], link.read_u16().await.unwrap()));
             active.close().await.unwrap();
-            assert!(keys.recv_file_key(peer).is_none());
+            verify_retired(&mut ui, &keys, peer);
+            let fresh = service
+                .prepare_connect_with_peer_authority_hint(
+                    next,
+                    Some(peer),
+                    SignatureAlgorithm::MlDsa65,
+                    &device.public_key_fingerprint,
+                )
+                .await
+                .unwrap()
+                .activate()
+                .unwrap();
+            finish(&mut ui, &keys, &mut link, peer, true).await;
+            link.write_u8(2).await.unwrap();
+            assert_eq!(link.read_u8().await.unwrap(), 3);
+            let update = super::super::build_pairing_identity_exchange(
+                &service.identity,
+                service.identity.kem_public_keys().to_vec(),
+                None,
+            );
+            fresh
+                .send_app_payload(serde_json::to_vec(&update).unwrap())
+                .unwrap();
+            assert!(server.wait().await.unwrap().success());
+            fresh.close().await.unwrap();
+            verify_retired(&mut ui, &keys, peer);
             TrustStore::load().unwrap().remove_peer(peer).unwrap();
         }
     })

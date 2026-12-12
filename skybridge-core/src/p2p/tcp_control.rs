@@ -136,7 +136,8 @@ pub enum TcpControlEvent {
         /// Exact one-shot decision channel owned by this connection.
         decision_tx: tokio::sync::oneshot::Sender<PairingApprovalDecision>,
     },
-    /// Local approval was committed to persistent trust for this session.
+    /// The session became authorized after Finished, either by confirmation
+    /// or by binding the encrypted identity to an existing signer pin.
     PersistentTrustApproved {
         /// Remote TCP endpoint.
         peer_addr: Option<SocketAddr>,
@@ -1986,6 +1987,23 @@ async fn drive_tcp_control_connection(
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // An inbound handshake authenticates a signer before its encrypted device ID
+    // is known. Notify the UI of the authorization transition on this same owner.
+    let notify_trusted = |peer: crate::p2p::PeerIdentity, keys: &SessionKeys| {
+        if let Some(cb) = &callback {
+            cb(TcpControlEvent::PersistentTrustApproved {
+                peer_addr,
+                connection_id: connection_id.clone(),
+                peer_device_id: Some(peer.device_id.clone()),
+                peer_identity: Some(peer),
+                suite: keys.suite_id,
+                session_keys: Box::new(keys.clone()),
+                initiated_locally: role == ConnectionRole::Initiator,
+                persistently_trusted: true,
+            });
+        }
+    };
+
     loop {
         #[cfg(unix)]
         if authorized
@@ -2096,12 +2114,20 @@ async fn drive_tcp_control_connection(
                     }
                 };
                 ensure_pairing_commit_is_live(&shutdown, approval_deadline)?;
-                let peer = channel.peer_identity().cloned().ok_or_else(|| {
-                    P2PError::HandshakeFailed {
-                        reason: "approved TCP session lost its authenticated peer identity"
-                            .to_string(),
-                    }
-                })?;
+                let keys = established_session_keys.as_ref().ok_or(P2PError::SessionNotEstablished)?;
+                let peer = transaction.pairing.peer().clone();
+                if transaction.pairing.transcript_hash() != keys.transcript_hash.as_slice()
+                    || pending_pairing_authority.as_ref() != Some(&PendingPairingAuthority::from(&transaction.pairing))
+                    || peer_device_id.as_deref() != Some(peer.device_id.as_str())
+                    || !channel.peer_identity().is_some_and(|signer|
+                        signer.signing_algorithm == peer.signing_algorithm
+                            && signer.signing_public_key == peer.signing_public_key
+                            && signer.public_key_fingerprint == peer.public_key_fingerprint)
+                {
+                    return Err(P2PError::TrustPolicyViolation(
+                        "approval differs from the active TCP pairing or transcript".to_string(),
+                    ));
+                }
                 let mut trust_store = TrustStore::load()?;
                 ensure_pairing_commit_is_live(&shutdown, approval_deadline)?;
                 trust_store.commit_approved_peer(transaction)?;
@@ -2119,22 +2145,20 @@ async fn drive_tcp_control_connection(
                     ));
                 }
                 authorized = true;
-                if let Some(keys) = established_session_keys.as_ref() {
-                    activate_tcp_transfer_keys(
-                        &mut files.lease,
-                        &transfer_keys,
-                        &peer.device_id,
-                        &connection_id,
-                        keys,
-                    );
-                    flush_queued_tcp_app_payloads(
-                        &mut channel,
-                        &mut writer,
-                        &mut queued_app_plaintexts,
-                        max_frame_size,
-                    )
-                    .await?;
-                }
+                activate_tcp_transfer_keys(
+                    &mut files.lease,
+                    &transfer_keys,
+                    &peer.device_id,
+                    &connection_id,
+                    keys,
+                );
+                flush_queued_tcp_app_payloads(
+                    &mut channel,
+                    &mut writer,
+                    &mut queued_app_plaintexts,
+                    max_frame_size,
+                )
+                .await?;
                 awaiting_local_approval = false;
                 approval_deadline = None;
                 pending_pairing_authority = None;
@@ -2142,20 +2166,7 @@ async fn drive_tcp_control_connection(
                 if let Some(lease) = admission_lease.as_mut() {
                     lease.transition(InboundAdmissionStage::AuthenticatedSession);
                 }
-                if let (Some(callback), Some(keys)) =
-                    (callback.as_ref(), established_session_keys.as_ref())
-                {
-                    callback(TcpControlEvent::PersistentTrustApproved {
-                        peer_addr,
-                        connection_id: connection_id.clone(),
-                        peer_device_id: Some(peer.device_id.clone()),
-                        peer_identity: Some(peer),
-                        suite: keys.suite_id,
-                        session_keys: Box::new(keys.clone()),
-                        initiated_locally: role == ConnectionRole::Initiator,
-                        persistently_trusted: true,
-                    });
-                }
+                notify_trusted(peer, keys);
             }
             frame = inbound_frame_reader.read_frame(
                 &mut reader,
@@ -2485,6 +2496,11 @@ async fn drive_tcp_control_connection(
                             match msg {
                                     AppMessage::PairingIdentityExchange(payload) => {
                                         let pairing = channel.validate_pairing_identity(&payload)?;
+                                        if peer_device_id.as_deref().is_some_and(|id| id != pairing.peer().device_id) {
+                                            return Err(P2PError::TrustPolicyViolation(
+                                                "the authenticated TCP peer changed its device ID".to_string(),
+                                            ));
+                                        }
                                         #[cfg(unix)]
                                         if transfer_keys.is_some() {
                                             pending_file_route=Some(crate::transfer::classic::Route::from_pairing(
@@ -2506,6 +2522,7 @@ async fn drive_tcp_control_connection(
                                         let mut trust_store = TrustStore::load()?;
                                         match trust_store.refresh_trusted_peer_kem_keys(&pairing) {
                                             Ok(()) => {
+                                                let newly_authorized = !authorized;
                                                 authorized = true;
                                                 if let Some(lease) = admission_lease.as_mut() {
                                                     lease.transition(InboundAdmissionStage::AuthenticatedSession);
@@ -2514,24 +2531,32 @@ async fn drive_tcp_control_connection(
                                                 approval_deadline = None;
                                                 pending_pairing_authority = None;
                                                 pending_pairing_decision = None;
-                                                if let Some(session_keys) =
-                                                    established_session_keys.as_ref()
-                                                {
-                                                    activate_tcp_transfer_keys(
-                                                        &mut files.lease,
-                                                        &transfer_keys,
-                                                        &device_id,
-                                                        &connection_id,
-                                                        session_keys,
-                                                    );
-                                                    flush_queued_tcp_app_payloads(
-                                                        &mut channel,
-                                                        &mut writer,
-                                                        &mut queued_app_plaintexts,
-                                                        max_frame_size,
-                                                    )
-                                                    .await?;
+                                                let session_keys = established_session_keys.as_ref()
+                                                    .ok_or(P2PError::SessionNotEstablished)?;
+                                                activate_tcp_transfer_keys(
+                                                    &mut files.lease,
+                                                    &transfer_keys,
+                                                    &device_id,
+                                                    &connection_id,
+                                                    session_keys,
+                                                );
+                                                flush_queued_tcp_app_payloads(
+                                                    &mut channel,
+                                                    &mut writer,
+                                                    &mut queued_app_plaintexts,
+                                                    max_frame_size,
+                                                )
+                                                .await?;
+                                                if newly_authorized {
+                                                    notify_trusted(pairing.peer().clone(), session_keys);
                                                 }
+                                            }
+                                            Err(crate::p2p::TrustError::ApprovalRequired) if authorized => {
+                                                // A live owner lost its pin. Retire its routes instead of
+                                                // preserving business access behind a new approval prompt.
+                                                return Err(P2PError::TrustPolicyViolation(
+                                                    "the active TCP pairing was removed".to_string(),
+                                                ));
                                             }
                                             Err(crate::p2p::TrustError::ApprovalRequired) => {
                                                 tracing::info!(
