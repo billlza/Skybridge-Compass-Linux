@@ -3579,42 +3579,111 @@ async fn cleanup_webrtc_session_state_until(
     failures.into_result("WebRTC session cleanup failed")
 }
 
-fn sanitize_filename(name: &str) -> String {
-    let base = std::path::Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("SkyBridgeFile");
-    let trimmed = base.trim();
-    if trimmed.is_empty() {
-        "SkyBridgeFile".to_string()
-    } else {
-        trimmed.to_string()
+/// Pick a displayable, re-sendable sibling. Publication still uses the
+/// atomic no-clobber transaction, since another receiver may race this lookup.
+fn unique_destination(base: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    use skybridge_core::transfer::{InboundTransferLimits, validate_transfer_file_name};
+    use std::io::{Error, ErrorKind};
+
+    let limit = InboundTransferLimits::default().max_file_name_bytes;
+    validate_transfer_file_name(name, limit)?;
+    let first = name
+        .chars()
+        .next()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing file name"))?;
+    for index in 0..1000 {
+        let candidate = if index == 0 {
+            base.join(name)
+        } else {
+            let suffix = format!(" ({index})");
+            let room = limit - suffix.len();
+            // Treat a dotfile or an extension that leaves no room for a
+            // stem as one name, so a partial extension never becomes a type.
+            let (stem, extension) = name
+                .rfind('.')
+                .filter(|&pos| pos != 0 && name.len() - pos + first.len_utf8() <= room)
+                .map_or((name, ""), |pos| name.split_at(pos));
+            let end = stem.floor_char_boundary(room - extension.len());
+            let copy = format!("{}{suffix}{extension}", &stem[..end]);
+            validate_transfer_file_name(&copy, limit)?;
+            base.join(copy)
+        };
+        // A dangling link also occupies a name. Do not follow it, and do
+        // not assume a file is absent when the directory is unreadable.
+        match candidate.symlink_metadata() {
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "too many copies with this file name",
+    ))
+}
+
+#[test]
+fn collision_names_stay_within_the_receipt_and_forwarding_budget() {
+    use skybridge_core::transfer::validate_transfer_file_name;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    for original in [
+        format!("{}.bin", "a".repeat(251)),
+        format!("{}.png", "图".repeat(83)),
+        format!("{}.zip", "🎵".repeat(62)),
+        format!("s.{}", "f".repeat(253)),
+        "notes .final.txt".into(),
+        ".profile".into(),
+    ] {
+        validate_transfer_file_name(&original, 255).unwrap();
+        let first = root.join(&original);
+        std::fs::write(&first, b"keep").unwrap();
+        for index in 1..=12 {
+            let chosen = unique_destination(root, &original).unwrap();
+            let name = chosen.file_name().and_then(|value| value.to_str()).unwrap();
+            validate_transfer_file_name(name, 255).expect("the saved copy must remain sendable");
+            assert!(name.contains(&format!(" ({index})")));
+            assert_eq!(chosen.parent(), Some(root));
+            if original.ends_with(".bin")
+                || original.ends_with(".zip")
+                || original.ends_with(".png")
+            {
+                assert_eq!(chosen.extension(), first.extension());
+            }
+            if original == "notes .final.txt" {
+                assert_eq!(name, format!("notes .final ({index}).txt"));
+            }
+            std::fs::File::create_new(&chosen).unwrap();
+        }
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep");
     }
 }
 
-fn unique_destination(base_dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
-    let safe = sanitize_filename(file_name);
-    let mut candidate = base_dir.join(&safe);
-    let stem = std::path::Path::new(&safe)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("SkyBridgeFile")
-        .to_string();
-    let ext = std::path::Path::new(&safe)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string());
-    let mut idx = 1;
-    while candidate.exists() {
-        let alt = if let Some(ext) = ext.as_ref() {
-            format!("{} ({}) .{}", stem, idx, ext).replace(" .", ".")
-        } else {
-            format!("{} ({})", stem, idx)
-        };
-        candidate = base_dir.join(alt);
-        idx += 1;
+#[test]
+fn collision_lookup_rejects_unsafe_paths_and_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for invalid in ["", "../other", r"folder\file", ".", "nul\0file", " file "] {
+        assert!(unique_destination(root, invalid).is_err());
     }
-    candidate
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("absent"), root.join("link")).unwrap();
+        assert_eq!(
+            unique_destination(root, "link").unwrap(),
+            root.join("link (1)")
+        );
+    }
+    let file = root.join("full.txt");
+    std::fs::write(&file, b"keep").unwrap();
+    for copy in 1..1000 {
+        std::fs::hard_link(&file, root.join(format!("full ({copy}).txt"))).unwrap();
+    }
+    assert_eq!(
+        unique_destination(root, "full.txt").unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -4683,11 +4752,8 @@ async fn handle_webrtc_file_transfer_message(
                 let mutually_remembered = matches!(*task_state.pairing_trust.lock().await, PairingTrustStatus::Trusted(_, true));
                 let decision = if current_settings.transfer.auto_accept_trusted && is_trusted && mutually_remembered {
                     let base_dir = current_settings.transfer.save_location;
-                    let mut save_path = base_dir.join(&request.file_name);
+                    let save_path = base_dir.join(&request.file_name);
                     let overwrite = !current_settings.transfer.confirm_overwrite;
-                    if current_settings.transfer.confirm_overwrite && save_path.exists() {
-                        save_path = unique_destination(&base_dir, &request.file_name);
-                    }
                     IncomingTransferDecision {
                         accept: true,
                         save_path: Some(save_path),
@@ -4780,9 +4846,23 @@ async fn handle_webrtc_file_transfer_message(
                     remove_pending_webrtc_metadata(&task_state, &task_binding).await;
                     return;
                 };
-                if !decision.overwrite && final_path.exists() {
-                    let base = final_path.parent().unwrap_or(request.target_dir.as_path());
-                    final_path = unique_destination(base, &request.file_name);
+                if !decision.overwrite {
+                    let destination = final_path.parent().zip(final_path.file_name().and_then(|s| s.to_str()))
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid destination"))
+                        .and_then(|(base, name)| unique_destination(base, name));
+                    final_path = match destination {
+                        Ok(path) => path,
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to select a free receive path");
+                            if let Err(send_error) = send_webrtc_file_response(
+                                task_handle.as_ref(), &webrtc_file_error(&task_transfer_id, "Receive destination unavailable")
+                            ) {
+                                tracing::error!(%send_error, "failed to send WebRTC destination refusal");
+                            }
+                            remove_pending_webrtc_metadata(&task_state, &task_binding).await;
+                            return;
+                        }
+                    };
                 }
                 let policy = match task_state.runtime_settings.require_webrtc_files() {
                     Ok(settings)=>settings.transfer.local_policy(),
@@ -12567,11 +12647,26 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 };
                 if settings.transfer.auto_accept_trusted && is_trusted {
                     let base_dir = settings.transfer.save_location;
-                    let mut save_path = base_dir.join(&request.file_name);
                     let overwrite = !settings.transfer.confirm_overwrite;
-                    if settings.transfer.confirm_overwrite && save_path.exists() {
-                        save_path = unique_destination(&base_dir, &request.file_name);
-                    }
+                    let save_path = if overwrite {
+                        base_dir.join(&request.file_name)
+                    } else {
+                        match unique_destination(&base_dir, &request.file_name) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                tracing::warn!(%error, "failed to select a free receive path");
+                                if decision_tx
+                                    .send(IncomingTransferDecision::decline())
+                                    .is_err()
+                                {
+                                    tracing::debug!(
+                                        "receive request expired before destination refusal"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    };
                     let _ = decision_tx.send(IncomingTransferDecision {
                         accept: true,
                         save_path: Some(save_path),
