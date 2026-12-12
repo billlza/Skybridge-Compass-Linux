@@ -21,6 +21,8 @@ mod cloud_devices;
 mod decoder_worker;
 #[cfg(feature = "webrtc")]
 mod outbound_transfer;
+#[cfg(all(test, feature = "webrtc"))]
+mod private_gtk;
 #[cfg(feature = "webrtc")]
 mod remote_json_video;
 #[cfg(feature = "webrtc")]
@@ -5814,7 +5816,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     let mut directory = None;
     let outbound = Arc::new(outbound_transfer::SessionFiles::default());
     let (file_commands, mut file_requests) =
-        tokio::sync::mpsc::channel::<outbound_transfer::Request>(4);
+        tokio::sync::mpsc::channel::<outbound_transfer::QueuedRequest>(4);
     let mut outbound_registration = None;
     let (mut remote, mut remote_commands) = remote_session::SessionRemote::new(
         session_id,
@@ -5905,6 +5907,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         outbound_registration = Some(outbound_registry.register(
                             session_id,
                             peer.device_id,
+                            &peer.public_key_fingerprint,
                             file_commands.clone(),
                             &state.closed,
                         ));
@@ -6873,6 +6876,10 @@ fn post_system_notification(
 }
 
 fn main() -> glib::ExitCode {
+    #[cfg(all(target_os = "linux", feature = "webrtc"))]
+    if let Some(status) = outbound_transfer::run_command() {
+        return status;
+    }
     if let Some(exit_code) = maybe_run_portal_command() {
         return exit_code;
     }

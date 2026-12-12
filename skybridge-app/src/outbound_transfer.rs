@@ -24,13 +24,31 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
+mod operator;
+#[cfg(target_os = "linux")]
+pub(super) use operator::run_command;
 const MAX_RETIRED: usize = 128;
 
-pub(super) struct Request {
-    pub path: PathBuf,
-    pub cancelled: watch::Receiver<bool>,
-    pub completion_attempted: Arc<AtomicBool>,
-    pub completion: oneshot::Sender<Result<(), String>>,
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct VerifiedDelivery {
+    transfer_id: String,
+    bytes: u64,
+    sha256: String,
+}
+
+type BatchResult = Result<Vec<VerifiedDelivery>, (usize, String, bool)>;
+
+pub(super) struct QueuedRequest {
+    target: Target,
+    request: Request,
+}
+
+struct Request {
+    path: PathBuf,
+    cancelled: watch::Receiver<bool>,
+    completion_attempted: Arc<AtomicBool>,
+    completion: oneshot::Sender<Result<VerifiedDelivery, String>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -38,6 +56,7 @@ struct Target {
     session: String,
     token: uuid::Uuid,
     classic: Option<ClassicTarget>,
+    reference: Option<String>,
 }
 impl Target {
     // A new registration is never selected automatically. The user may explicitly
@@ -61,7 +80,8 @@ struct ClassicWorkspace {
 struct Entry {
     token: uuid::Uuid,
     label: String,
-    sender: mpsc::Sender<Request>,
+    reference: Option<String>,
+    sender: mpsc::Sender<QueuedRequest>,
     closed: Weak<std::sync::atomic::AtomicBool>,
 }
 
@@ -122,6 +142,7 @@ impl Registry {
                         session: id.clone(),
                         classic: None,
                         token: entry.token,
+                        reference: entry.reference.clone(),
                     },
                     entry.label.clone(),
                 )
@@ -143,6 +164,17 @@ impl Registry {
                     Target {
                         session: format!("local:{}", peer.generation),
                         token: peer.generation,
+                        // The CLI supports receiver-side approval only. Retain the
+                        // interactive picker for earlier peers without that extension.
+                        reference: if peer.approval {
+                            operator::session_reference(
+                                peer.generation,
+                                &peer.device_id,
+                                &peer.signer,
+                            )
+                        } else {
+                            None
+                        },
                         classic: Some(peer),
                     },
                     label,
@@ -228,6 +260,7 @@ impl Registry {
                         "sha256":receipt.sha256, "recipient":peer.device_id, "receipt_verified":true,
                         "transport":"classic","accepted_offset":receipt.accepted_offset
                     }));
+                    VerifiedDelivery {transfer_id:receipt.transfer_id,bytes:receipt.bytes,sha256:receipt.sha256}
                 });
                 if request.completion.send(result).is_err(){tracing::debug!("classic send completed after the UI owner ended");}
             });
@@ -247,7 +280,10 @@ impl Registry {
         }
         entry
             .sender
-            .try_send(request)
+            .try_send(QueuedRequest {
+                target: target.clone(),
+                request,
+            })
             .map_err(|_| "session send queue is unavailable or full".into())
     }
 
@@ -255,7 +291,8 @@ impl Registry {
         self: &Arc<Self>,
         session: &str,
         label: String,
-        sender: mpsc::Sender<Request>,
+        signer: &str,
+        sender: mpsc::Sender<QueuedRequest>,
         closed: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Registration {
         let token = uuid::Uuid::new_v4();
@@ -263,6 +300,7 @@ impl Registry {
             session.into(),
             Entry {
                 token,
+                reference: operator::session_reference(token, &label, signer),
                 label,
                 sender,
                 closed: Arc::downgrade(closed),
@@ -329,12 +367,19 @@ impl SessionFiles {
 
     pub async fn execute(
         self: Arc<Self>,
-        request: Request,
+        queued: QueuedRequest,
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::WebRtcSessionState,
         registry: Arc<Registry>,
         local_device: String,
     ) {
+        let QueuedRequest { target, request } = queued;
+        let route = ApprovedRoute {
+            registry: &registry,
+            target: &target,
+            state: &state,
+            handle: &handle,
+        };
         let Request {
             path,
             mut cancelled,
@@ -361,7 +406,7 @@ impl SessionFiles {
         let mut registered = false;
         let mut metadata_attempted = false;
         let transfer = async {
-            let peer = validate_owner(&handle, &state).await?;
+            let peer = route.require_current().await?;
             // Capture the size once; subsequent settings changes belong to later files.
             let options = engine.config();
             let _sleep =
@@ -377,7 +422,7 @@ impl SessionFiles {
             let mut source = PreparedOutgoingFile::open(&path)
                 .await
                 .map_err(|error| format!("cannot prepare selected file: {error}"))?;
-            validate_owner(&handle, &state).await?;
+            route.require_current().await?;
             let metadata = source.metadata().clone();
             engine
                 .register_prepared_send(id.clone(), path, metadata.clone(), peer.clone())
@@ -395,8 +440,7 @@ impl SessionFiles {
             message.mime_type = metadata.mime_type;
             metadata_attempted = true;
             exchange(
-                &handle,
-                &state,
+                &route,
                 &mut responses,
                 message,
                 FileResponseExpectation::Metadata,
@@ -406,7 +450,7 @@ impl SessionFiles {
             let data_started = Instant::now();
             let mut received = 0_i64;
             for index in 0..total_chunks {
-                validate_owner(&handle, &state).await?;
+                route.require_current().await?;
                 let bytes = source
                     .read_chunk(chunk_bytes)
                     .await
@@ -418,7 +462,7 @@ impl SessionFiles {
                         u32::try_from(bytes.len()).map_err(|_| "chunk size exceeds wire range")?,
                     )
                     .await;
-                validate_owner(&handle, &state).await?;
+                route.require_current().await?;
                 let mut chunk = Message::new(Op::Chunk, id.clone());
                 chunk.chunk_index = Some(index);
                 chunk.chunk_sha256 = Some(Sha256::digest(&bytes).to_vec());
@@ -426,8 +470,7 @@ impl SessionFiles {
                     Some(i32::try_from(bytes.len()).map_err(|_| "chunk size exceeds wire range")?);
                 chunk.chunk_data = Some(bytes);
                 exchange(
-                    &handle,
-                    &state,
+                    &route,
                     &mut responses,
                     chunk,
                     FileResponseExpectation::Chunk {
@@ -449,8 +492,7 @@ impl SessionFiles {
             complete.received_bytes = Some(size);
             complete.file_sha256 = Some(digest.to_vec());
             exchange(
-                &handle,
-                &state,
+                &route,
                 &mut responses,
                 complete,
                 FileResponseExpectation::Complete {
@@ -460,7 +502,7 @@ impl SessionFiles {
                 Some(&completion_attempted),
             )
             .await?;
-            validate_owner(&handle, &state).await?;
+            route.require_current().await?;
             engine
                 .record_outbound_receipt(&id, metadata.size, true)
                 .await?;
@@ -474,7 +516,11 @@ impl SessionFiles {
                 "chunk_bytes": chunk_bytes, "chunks_acknowledged": total_chunks,
                 "data_phase_ms": data_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
             }));
-            Ok::<(), String>(())
+            Ok::<_, String>(VerifiedDelivery {
+                transfer_id: id.clone(),
+                bytes: metadata.size,
+                sha256: hex::encode(digest),
+            })
         };
         let result = {
             tokio::pin!(transfer);
@@ -492,38 +538,27 @@ impl SessionFiles {
             }
         };
         let mut result = result;
-        if let Err(error) = &result {
-            if registered
-                && let Err(projection_error) = engine.fail_transfer(&id, error.clone()).await
-            {
-                result = Err(format!(
-                    "{error}; transfer status update failed: {projection_error}"
-                ));
+        if let Err(reason) = &mut result {
+            if registered && let Err(error) = engine.fail_transfer(&id, reason.clone()).await {
+                reason.push_str(&format!("; transfer status update failed: {error}"));
             }
             if metadata_attempted && !handle.is_closed() {
-                let mut cancel = Message::new(Op::Cancel, id.clone());
-                cancel.message = Some("sender stopped the transfer".into());
-                match serde_json::to_vec(&cancel) {
-                    Ok(bytes) => {
-                        if let Err(error) = handle
-                            .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
-                            .await
-                        {
-                            result = Err(format!(
-                                "{}; cancellation delivery failed: {error}",
-                                result
-                                    .as_ref()
-                                    .err()
-                                    .map(String::as_str)
-                                    .unwrap_or("file transfer failed")
-                            ));
-                        }
+                let stop = async {
+                    route.require_current().await?;
+                    let mut cancel = Message::new(Op::Cancel, id.clone());
+                    cancel.message = Some("sender stopped the transfer".into());
+                    let bytes = serde_json::to_vec(&cancel).map_err(|e| e.to_string())?;
+                    handle
+                        .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                match tokio::time::timeout(Duration::from_secs(5), stop).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        reason.push_str(&format!("; cancellation could not be delivered: {error}"))
                     }
-                    Err(error) => {
-                        result = Err(format!(
-                            "file transfer failed; cancellation encoding failed: {error}"
-                        ))
-                    }
+                    Err(_) => reason.push_str("; cancellation delivery timed out"),
                 }
             }
         }
@@ -534,17 +569,52 @@ impl SessionFiles {
     }
 }
 
-async fn validate_owner(
-    handle: &Arc<WebRtcCrossNetworkHandle>,
-    state: &super::WebRtcSessionState,
-) -> Result<String, String> {
-    if handle.is_closed() || state.closed.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("file transfer session has ended".into());
+struct ApprovedRoute<'a> {
+    registry: &'a Registry,
+    target: &'a Target,
+    handle: &'a Arc<WebRtcCrossNetworkHandle>,
+    state: &'a super::WebRtcSessionState,
+}
+
+impl Registry {
+    // A request can have waited in a channel while file sharing was
+    // disabled and enabled, or the authenticated peer was replaced.
+    fn require_registration(
+        &self,
+        target: &Target,
+        device: &str,
+        signer: &str,
+    ) -> Result<(), String> {
+        let reference = operator::session_reference(target.token, device, signer)
+            .ok_or("the file session does not have a verified signer")?;
+        let entries = self.entries.lock();
+        let registered = entries.get(&target.session).is_some_and(|entry| {
+            entry.token == target.token
+                && entry.reference.as_deref() == Some(&reference)
+                && entry.reference == target.reference
+                && entry
+                    .closed
+                    .upgrade()
+                    .is_some_and(|closed| !closed.load(Ordering::Acquire))
+        });
+        if !registered {
+            return Err("selected file registration is no longer current".into());
+        }
+        Ok(())
     }
-    state.runtime_settings.require_webrtc_files()?;
-    Ok(super::exact_trusted_webrtc_peer(handle, state)
-        .await?
-        .device_id)
+}
+
+impl ApprovedRoute<'_> {
+    async fn require_current(&self) -> Result<String, String> {
+        let peer = super::exact_trusted_webrtc_peer(self.handle, self.state).await?;
+        self.state.runtime_settings.require_webrtc_files()?;
+        self.registry.require_registration(
+            self.target,
+            &peer.device_id,
+            &peer.public_key_fingerprint,
+        )?;
+        Ok(peer.device_id)
+    }
 }
 
 fn response_deadline(expected: &FileResponseExpectation) -> Duration {
@@ -558,21 +628,21 @@ fn response_deadline(expected: &FileResponseExpectation) -> Duration {
 }
 
 async fn exchange(
-    handle: &Arc<WebRtcCrossNetworkHandle>,
-    state: &super::WebRtcSessionState,
+    route: &ApprovedRoute<'_>,
     responses: &mut mpsc::Receiver<Message>,
     message: Message,
     expected: FileResponseExpectation,
     completion_attempted: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    validate_owner(handle, state).await?;
+    route.require_current().await?;
     let id = message.transfer_id.clone();
     let bytes = serde_json::to_vec(&message)
         .map_err(|error| format!("file message encoding failed: {error}"))?;
     if let Some(flag) = completion_attempted {
         flag.store(true, Ordering::Release);
     }
-    handle
+    route
+        .handle
         .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
         .await
         .map_err(|error| error.to_string())?;
@@ -580,7 +650,7 @@ async fn exchange(
         .await
         .map_err(|_| "peer file receipt timed out")?
         .ok_or("file response owner ended")?;
-    validate_owner(handle, state).await?;
+    route.require_current().await?;
     match expected.classify(&id, &response).map_err(str::to_string)? {
         FileReceiptStatus::Accepted => Ok(()),
         FileReceiptStatus::Rejected => {
@@ -628,7 +698,8 @@ async fn send_batch(
     target: &Target,
     files: &[PathBuf],
     cancelled: watch::Receiver<bool>,
-) -> Result<(), (usize, String, bool)> {
+) -> BatchResult {
+    let mut receipts = Vec::with_capacity(files.len());
     for (verified, path) in files.iter().enumerate() {
         if *cancelled.borrow() {
             return Err((verified, text("Cancelled").into(), false));
@@ -653,15 +724,15 @@ async fn send_batch(
                 completion_attempted.load(Ordering::Acquire),
             )
         })?;
-        result.map_err(|reason| {
+        receipts.push(result.map_err(|reason| {
             (
                 verified,
                 reason,
                 completion_attempted.load(Ordering::Acquire),
             )
-        })?;
+        })?);
     }
-    Ok(())
+    Ok(receipts)
 }
 const MAX_SELECTED_FILES: usize = 256;
 // Validate the whole addition before modifying an existing or interrupted batch.
@@ -964,7 +1035,7 @@ impl SendControls {
         let files = self.draft.borrow().clone();
         if !files.is_empty() && !self.busy.get() {
             *self.pinned.borrow_mut() = Some(target.clone());
-            self.start(target, files, true);
+            self.start(target, files, true, None);
         }
     }
 
@@ -1034,11 +1105,24 @@ impl SendControls {
         Ok(())
     }
 
-    fn start(self: &Rc<Self>, target: Target, files: Vec<PathBuf>, from_draft: bool) {
+    fn start(
+        self: &Rc<Self>,
+        target: Target,
+        files: Vec<PathBuf>,
+        from_draft: bool,
+        operator: Option<operator::Call>,
+    ) {
         if self.stopped.get() || self.busy.replace(true) {
+            if let Some(request) = operator {
+                request.finish(Err((0, "file transfer unavailable or busy".into(), false)));
+            }
             return;
         }
-        let (cancel, mut cancelled) = watch::channel(false);
+        let cancel = operator
+            .as_ref()
+            .map(|r| r.cancel.clone())
+            .unwrap_or_else(|| watch::Sender::new(false));
+        let mut cancelled = cancel.subscribe();
         *self.cancellation.borrow_mut() = Some(cancel);
         self.buttons();
         self.cancel.set_sensitive(true);
@@ -1056,6 +1140,9 @@ impl SendControls {
                 Ok(()) => send_batch(&owner.registry, &target, &files, cancelled).await,
                 Err(reason) => Err((0, reason, false)),
             };
+            if let Some(request) = operator {
+                request.finish(result.clone());
+            }
             owner.cancellation.borrow_mut().take();
             owner.busy.set(false);
             owner.cancel.set_sensitive(false);
@@ -1064,10 +1151,10 @@ impl SendControls {
                 return;
             }
             let verified = match result {
-                Ok(()) => {
+                Ok(receipts) => {
                     owner.status.set_text(text("File verified by receiver"));
                     owner.observed_status.set_state(&"completed".to_variant());
-                    files.len()
+                    receipts.len()
                 }
                 Err((verified, reason, uncertain)) => {
                     let reason = if uncertain {
@@ -1243,6 +1330,7 @@ pub(super) fn install_ui(
         owner.refresh();
         let live: Vec<_> = observed_registry.targets().into_iter().map(|(target,name)| {
             serde_json::json!({"recipient":name,"reference":format!("peer:{}", target.token),
+                "device_ref":target.reference, "transport":target.transport(),
                 "session_ref":format!("sha256:{}",hex::encode(&Sha256::digest(target.session.as_bytes())[..8]))})
         }).collect();
         for (action, projection) in [
@@ -1270,14 +1358,9 @@ pub(super) fn install_ui(
             && let Some((session, path)) =
                 parameter.and_then(|value| value.get::<(String, String)>())
         {
-            // An action submits immediately. A file chooser keeps the exact
-            // registration it displayed even if the signaling ID gets reused.
-            if let Some((target, _)) = owner.registry.targets().into_iter().find(|(target, _)| {
-                match session.strip_prefix("peer:") {
-                    Some(reference) => uuid::Uuid::parse_str(reference).ok() == Some(target.token),
-                    None => target.session == session,
-                }
-            }) {
+            // Existing peer: references retain their per-registration scope.
+            // Never reinterpret an unbound room name as a live route.
+            if let Ok(target) = operator::resolve_action(&owner.registry, &session) {
                 if owner
                     .registry
                     .classic
@@ -1291,7 +1374,7 @@ pub(super) fn install_ui(
                     ));
                     return;
                 }
-                owner.start(target, vec![PathBuf::from(path)], false);
+                owner.start(target, vec![PathBuf::from(path)], false, None);
             } else {
                 owner.status.set_text(text("Selected connection has ended"));
                 owner.observed_status.set_state(&"failed".to_variant());
@@ -1299,6 +1382,8 @@ pub(super) fn install_ui(
         }
     });
     app.add_action(&action);
+    #[cfg(target_os = "linux")]
+    operator::install(app, &owner);
     owner.refresh();
     app.connect_shutdown(move |_| owner.stop());
 }
@@ -1341,15 +1426,60 @@ mod tests {
     }
 
     #[test]
+    fn queued_file_cannot_cross_reapproval_of_the_same_room() {
+        let registry = Registry::new(Arc::new(FileTransferEngine::new()));
+        let open = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(1);
+        let pin = "ab".repeat(32);
+        let first = registry.register("room", "device".into(), &pin, tx.clone(), &open);
+        let target = registry.targets().remove(0).0;
+        registry.submit(&target, request()).unwrap();
+        let queued = rx.try_recv().unwrap();
+        registry
+            .require_registration(&queued.target, "device", &pin)
+            .unwrap();
+        assert!(
+            registry
+                .require_registration(&queued.target, "device", &"cd".repeat(32))
+                .is_err()
+        );
+        assert!(
+            registry
+                .require_registration(&queued.target, "other", &pin)
+                .is_err()
+        );
+        drop(first);
+        let _second = registry.register("room", "device".into(), &pin, tx, &open);
+        assert!(
+            registry
+                .require_registration(&queued.target, "device", &pin)
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn file_picker_cannot_deliver_to_a_replacement_session() {
         let registry = Registry::new(Arc::new(FileTransferEngine::new()));
         let old_owner = Arc::new(AtomicBool::new(false));
         let (old_tx, _old_rx) = mpsc::channel(1);
-        let old = registry.register("reused-session", "first".into(), old_tx, &old_owner);
+        let old = registry.register(
+            "reused-session",
+            "first".into(),
+            &"01".repeat(32),
+            old_tx,
+            &old_owner,
+        );
         let selected = registry.targets()[0].0.clone();
         let new_owner = Arc::new(AtomicBool::new(false));
         let (new_tx, mut new_rx) = mpsc::channel(1);
-        let _replacement = registry.register("reused-session", "second".into(), new_tx, &new_owner);
+        let _replacement = registry.register(
+            "reused-session",
+            "second".into(),
+            &"01".repeat(32),
+            new_tx,
+            &new_owner,
+        );
         assert!(registry.submit(&selected, request()).is_err());
         assert!(matches!(
             new_rx.try_recv(),
@@ -1369,17 +1499,36 @@ mod tests {
         let old_owner = Arc::new(AtomicBool::new(false));
         let new_owner = Arc::new(AtomicBool::new(false));
         let (old_tx, mut old_rx) = mpsc::channel(2);
-        let _old = registry.register("room", "original".into(), old_tx, &old_owner);
+        let _old = registry.register(
+            "room",
+            "original".into(),
+            &"01".repeat(32),
+            old_tx,
+            &old_owner,
+        );
         let selected = registry.targets()[0].0.clone();
         let (_control, cancelled) = watch::channel(false);
         let files = [PathBuf::from("first"), PathBuf::from("remaining")];
         let (new_tx, mut new_rx) = mpsc::channel(2);
         let receiver = async {
-            let first = old_rx.recv().await.unwrap();
+            let first = old_rx.recv().await.unwrap().request;
             assert_eq!(first.path, files[0]);
             assert!(old_rx.try_recv().is_err());
-            let replacement = registry.register("room", "replacement".into(), new_tx, &new_owner);
-            first.completion.send(Ok(())).unwrap();
+            let replacement = registry.register(
+                "room",
+                "replacement".into(),
+                &"01".repeat(32),
+                new_tx,
+                &new_owner,
+            );
+            first
+                .completion
+                .send(Ok(VerifiedDelivery {
+                    transfer_id: uuid::Uuid::new_v4().to_string(),
+                    bytes: 5,
+                    sha256: hex::encode(Sha256::digest(b"first")),
+                }))
+                .unwrap();
             replacement
         };
         let (result, _replacement) = tokio::join!(
@@ -1402,13 +1551,13 @@ mod tests {
         let registry = Registry::new(Arc::new(FileTransferEngine::new()));
         let owner = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = mpsc::channel(2);
-        let _active = registry.register("room", "peer".into(), tx, &owner);
+        let _active = registry.register("room", "peer".into(), &"01".repeat(32), tx, &owner);
         let selected = registry.targets()[0].0.clone();
         let (_control, cancelled) = watch::channel(false);
         let files = [PathBuf::from("a"), PathBuf::from("b")];
         let (result, ()) =
             tokio::join!(send_batch(&registry, &selected, &files, cancelled), async {
-                let request = rx.recv().await.unwrap();
+                let request = rx.recv().await.unwrap().request;
                 request.completion_attempted.store(true, Ordering::Release);
                 drop(request.completion);
             });

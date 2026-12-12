@@ -309,57 +309,12 @@ fn a_live_owner_cannot_be_replaced_and_ambiguous_clipboards_are_paused() {
 // asynchronous re-publication. Always start a private X server first.
 #[test]
 fn clipboard_round_trips_native_utf8_and_png_on_a_private_display() {
-    const MARKER: &str = "SKYBRIDGE_CLIPBOARD_CHILD";
-    if std::env::var_os(MARKER).is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path();
-        let test = std::thread::current().name().unwrap().to_owned();
-        let result = std::process::Command::new("timeout")
-            .args([
-                "25s",
-                "xvfb-run",
-                "-a",
-                "-s",
-                "-screen 0 1024x768x24 -nolisten tcp",
-                "dbus-run-session",
-                "--",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", &test, "--nocapture"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("LANG", "C.UTF-8")
-            .env("HOME", home)
-            .env("TMPDIR", home)
-            .env("XDG_RUNTIME_DIR", home)
-            .env("GDK_BACKEND", "x11")
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
-            .env("GSK_RENDERER", "cairo")
-            .env("GTK_A11Y", "none")
-            .env(MARKER, home)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        assert!(
-            result.status.success() && stdout.lines().any(|s| s == "Private clipboard verified"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+    if crate::private_gtk::session("SKYBRIDGE_CLIPBOARD_CHILD", "Private clipboard verified")
+        .is_none()
+    {
         return;
     }
-
     use gtk4::{gdk, glib, prelude::*};
-    let root = std::path::PathBuf::from(std::env::var_os(MARKER).unwrap());
-    for name in ["TMPDIR", "HOME", "XDG_RUNTIME_DIR"] {
-        assert_eq!(
-            std::path::PathBuf::from(std::env::var_os(name).unwrap()),
-            root
-        );
-    }
-    let auth = std::path::PathBuf::from(std::env::var_os("XAUTHORITY").unwrap());
-    assert!(auth.is_file() && auth.starts_with(&root) && auth.file_name().unwrap() == "Xauthority");
-    assert_eq!(std::env::var("GDK_BACKEND").unwrap(), "x11");
-    libadwaita::init().unwrap();
     #[cfg(target_os = "linux")]
     chooser::check_consent_dialog();
     let ctx = glib::MainContext::default();

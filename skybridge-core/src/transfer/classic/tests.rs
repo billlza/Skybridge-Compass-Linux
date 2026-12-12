@@ -97,6 +97,7 @@ fn outbound_requires_its_own_post_identity_pong_and_rekey_does_not_inherit_it() 
     assert!(old.confirm_classic_pong(first));
     assert!(!old.confirm_classic_pong(first));
     let offered = store.classic_targets().remove(0);
+    assert!(offered.approval);
     let (current, second) = register(&store, true, endpoint, 31);
     let second = second.unwrap();
     assert!(store.classic_targets().is_empty());

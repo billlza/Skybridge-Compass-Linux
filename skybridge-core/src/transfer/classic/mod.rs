@@ -30,6 +30,8 @@ pub struct ClassicTarget {
     pub signer: String,
     /// Local, unique key generation. Invalidated by disconnect or rekey.
     pub generation: uuid::Uuid,
+    /// Whether the receiver advertises authenticated approval before content.
+    pub approval: bool,
     /// Verified file-resume advertisement.
     pub resume: bool,
     /// True only for a cable-bound MAIN session.
@@ -135,6 +137,7 @@ impl Route {
             device_id: self.peer.device_id.clone(),
             signer: self.peer.public_key_fingerprint.clone(),
             generation,
+            approval: self.approval,
             resume: self.resume,
             usb: matches!(self.carrier, Carrier::Usb(_)),
         }

@@ -46,6 +46,8 @@ For **LAN desktop**, sign in, pair the host on the Nearby page and verify the sa
 
 This viewer uses a separate authenticated connection to the selected desktop service. It accepts H.264 with versioned input grants. A host that acknowledges session termination can distinguish stopping, withdrawing permission and losing its capture device. Peers that omit this optional acknowledgement can still stream video. Desktop audio is available on the separate WebRTC path.
 
+On the sharing device, **Manage viewers** lets you invite a second paired LAN viewer. Each invitation requires separate approval. A second viewer starts with view-only access. To transfer control, select a viewer approved for control. The previous device releases held keys and mouse buttons before the next one receives a fresh grant. Reclaim control, stop one selected viewer, or stop all sharing from the host. Closing the controller never promotes another viewer automatically.
+
 Choose **Remote Desktop → New connection** to enter a target. Device discovery remains available in the same form.
 
 | Protocol | How it connects |
@@ -66,6 +68,28 @@ For a **USB** session, first pair the phone or tablet and open its SkyBridge app
 **Classic transfer resume** requires the authenticated recipient’s resume capability, a retained matching checkpoint and the original source. Re-select that signed peer after a disconnect. The receiver confirms the exact accepted offset before data resumes. Enable classic reception explicitly in transfer settings. WebRTC keeps its separate approval and delivery-receipt protocol. A failed or missing final receipt remains unconfirmed.
 
 These manual protocols are independent of the SkyBridge control session. VNC is never chosen automatically. Physical peer interoperability and complete cross-platform directory, clipboard and input coverage require separate qualification.
+
+## Send to an authenticated file recipient
+
+Run these commands from the same desktop session as the open GTK app.
+Choose the `device_ref` for the connection you intend to use.
+
+```sh
+skybridge-compass crossnet file recipients --json
+skybridge-compass crossnet file send ./report.pdf --to '<device_ref>' --approval device --timeout-seconds 600 --json
+```
+
+The client addresses the running window through the session bus. It checks the
+application owner and binds the file request to that exact owner, connection,
+device and signing identity. Only the receiver can approve the file. Network
+and USB recipients must support authenticated file approval. A WebRTC recipient
+must have a current approved pairing. Refresh the list after a reconnect.
+
+The command shares transfer capacity with the window and leaves its draft
+untouched. Select one regular local file. A successful result includes the
+verified transfer ID, size and SHA-256. The client compares the receipt with
+the source it selected. If delivery is unconfirmed, check the receiver before
+resending. The deadline accepts 1 through 3600 seconds.
 
 ## Receive audio from a phone
 
