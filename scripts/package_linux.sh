@@ -27,6 +27,8 @@ name="skybridge-linux-$arch"
 bundle="$stage/$name"
 install -D -m 0755 -- "$binary" "$bundle/bin/skybridge-compass"
 install -m 0755 -- "$project/packaging/linux/launch.sh" "$bundle/launch.sh"
+install -D -m 0644 -- "$project/packaging/linux/DesktopConnections.txt" \
+  "$bundle/share/licenses/skybridge-compass/DesktopConnections.txt"
 runtime_args=(--prefix "$bundle")
 if (($# == 3)); then runtime_args+=(--archive "$3"); fi
 "$project/scripts/install_qperiapt_runtime.sh" "${runtime_args[@]}"

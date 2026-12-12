@@ -30,6 +30,8 @@ Choose **Remote Desktop → New connection** to enter a target. Device discovery
 | VNC | Uses a separate RFB viewer with keyboard, pointer and scroll input. Classic VNC is unencrypted. Only connect over a trusted network after confirming the notice. |
 | Camera | One read-only H.264 stream over interleaved TCP. Enter a private IPv4 or unique-local IPv6 address in the RTSP or RTSPS URI. Keep credentials in the separate fields. Plain RTSP requires fresh consent. Basic authentication requires RTSPS. |
 
+First-time **desktop pairing** with a PIB v3 peer requires the comparison code displayed on both devices to match. Confirm it on both devices. A new signed KEM refresh on the control channel binds the current suite to that identity before the file channel becomes available.
+
 For a **USB** session, first pair the phone or tablet and open its SkyBridge app. Choose the physical device in USB Management and select its saved signing identity. Apple USB requires a working local usbmuxd service. Android requires USB accessory access and explicit permission to switch modes. No driver or USB access policy is changed by this client. The verified state requires an admitted post-quantum suite. Only peers advertising an authenticated file channel can receive files over that cable.
 
 **Classic transfer resume** requires the authenticated recipient’s resume capability, a retained matching checkpoint and the original source. Re-select that signed peer after a disconnect. The receiver confirms the exact accepted offset before data resumes. Enable classic reception explicitly in transfer settings. WebRTC keeps its separate approval and delivery-receipt protocol. A failed or missing final receipt remains unconfirmed.
@@ -53,6 +55,8 @@ SkyBridge Compass Ubuntu/
 ```
 
 ## Download and run
+
+The compact and compatibility packages both include the [desktop USB and remote adapter notices](packaging/linux/DesktopConnections.txt) under `share/licenses/skybridge-compass/`.
 
 Choose the archive for your architecture. Extract it, verify `sha256sum --check SHA256SUMS` inside the extracted directory and start `./launch.sh`. The compact archive uses the system GTK runtime. The Ubuntu compatibility archive includes a private loader and desktop libraries. It leaves the system libraries and the host version unchanged.
 
