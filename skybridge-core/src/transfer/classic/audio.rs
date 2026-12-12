@@ -449,7 +449,7 @@ impl Artifact {
 }
 
 #[cfg(test)]
-pub(crate) async fn offer_test_wave(
+pub(crate) async fn offer_test_original(
     port: u16,
     sender: &str,
     keys: &crate::p2p::SessionKeys,
@@ -493,7 +493,7 @@ pub(crate) async fn offer_test_wave(
     }
     // Bad metadata and a general resume request cannot consume the slot.
     let mut other = open().await.unwrap();
-    let resume = wire::Resume::new(&file, 65536, &key).unwrap();
+    let resume = wire::Resume::new(&file, file.file_size.min(65536), &key).unwrap();
     wire::write(&mut other, wire::RESUME, &resume)
         .await
         .unwrap();

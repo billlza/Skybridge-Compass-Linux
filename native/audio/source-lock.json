@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "bridgeAbi": 1,
+  "files": {
+    "COPYING.LGPLv2.1": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30",
+    "COPYING.Xiph": "7866ee98760fc1f0156b4fe6bf530257e02be487ab3fd94e2b63799dd32d6b2c",
+    "LICENSE.SkyBridge": "32e4cb968aa8ff27fbdf946102b530020fd150ad38670fab746dd6aa315e5899",
+    "LICENSE.md": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af",
+    "SkyBridgeALACABI.c": "cc7029012a2a82945f28475fe6721421063155eb1a379564ff90cf7f2a27b265",
+    "SkyBridgeALACDecoder.c": "a57fdcebba08c760a00deee349ac9b63fcc4e34c689a8596c69a4545a7fd77be",
+    "SkyBridgeFLACABI.c": "562fe9d68d9224853c778e2905c8d90e0713333e89576c95d02ed3480450c5a7",
+    "SkyBridgeFLACDecoder.c": "306c23e9642cd336b70662aa71d0dfd2a0e6acd08755eedd5868d5fffea23702",
+    "ffmpeg-build-probes.patch": "d6a817c3ffc76e8c8dc5b291057532f8c774196eefd64f96ae4cb2439509600d",
+    "ffmpeg-strict-errors.patch": "fa89155298ed603af68e176f1ddc904a7c41d39f5fa7d8cac75c9b0ec80c4c68",
+    "include/SkyBridgeALACDecoder.h": "64937077427af9c918231db0383fcfefaca6fe7edd98c7e82ca11c82f071061c",
+    "include/SkyBridgeFLACDecoder.h": "1885a4ef62ba4210b61e29737e1007fcf05935f8e1ff8b92fcffbf9f7ba41f13",
+    "libflac-1.5.0-crc-fixture-alignment.patch": "fdea795bdbca89c2687ebf99fa0814d94f355544b611096e08d8847a1f17e325"
+  },
+  "alac": {
+    "schema": 1,
+    "version": "9.0.2",
+    "archive": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+    "archiveSha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+    "signature": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz.asc",
+    "signatureSha256": "d617fd94ea354dadd2a8bb16243d37c44e1e9729b06b6ad58fe30bfb0fa943f2",
+    "signingKey": "https://ffmpeg.org/ffmpeg-devel.asc",
+    "signingKeySha256": "397b3becedcd5a98769967ff1ff8501ddc89f8368b8f766e4701377d7dbaabe5",
+    "signingKeyFingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+    "providerContract": 1,
+    "patch": {
+      "path": "ffmpeg-strict-errors.patch",
+      "sha256": "fa89155298ed603af68e176f1ddc904a7c41d39f5fa7d8cac75c9b0ec80c4c68",
+      "files": [
+        {
+          "path": "libavcodec/alac.c",
+          "originalSha256": "76fda3b1079c6a1bbea717e36e060ca8444a855f007acfd8523bcc30ce758333",
+          "patchedSha256": "296d012f67f4532b31f62e89d2375b8c1ba2e088afe0ca5ddc1da0b4e0a5e7e0"
+        },
+        {
+          "path": "libavcodec/avcodec.h",
+          "originalSha256": "324452903f0d3b4bb4078652ca32c9ca29d7b3db5e005e1af04487409bd3090d",
+          "patchedSha256": "293044a2a87a59368cf760825b8b2a43e0e592464845031556b9bc884167de33"
+        }
+      ],
+      "applePatchSha256": "1559e2f5cbe5c64c67c8804c74c17b384aec54784a250666a1e903d61e2f9abc"
+    },
+    "licenses": {
+      "COPYING.LGPLv2.1": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30",
+      "LICENSE.md": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af"
+    },
+    "scope": "ALAC packet decoding only; no container, protocol, resampler, capture or output runtime. SDK and product/playback qualification are separate.",
+    "buildPatch": {
+      "path": "ffmpeg-build-probes.patch",
+      "sha256": "d6a817c3ffc76e8c8dc5b291057532f8c774196eefd64f96ae4cb2439509600d",
+      "files": [
+        {
+          "path": "configure",
+          "originalSha256": "5b281b249ad5ad859030b4da0a24ec105b5abff7b3d87a65b302df8bf5fd9833",
+          "patchedSha256": "684f4a2858325bcb16da8ceb6cf9f1cf84097f79bfb035978cf6bc568ba4987a"
+        },
+        {
+          "path": "ffbuild/common.mak",
+          "originalSha256": "d034717744c175698b077c831abc2b6a5aff1c7baef5e30b19a30343289c1cc3",
+          "patchedSha256": "1e7735fed4a29f571bb7c15d49378e8e812b3e2e1a910e4b93a2f1c60a36ea52"
+        }
+      ],
+      "applePatchSha256": "1a163405f04af48abef8d4a565618dd7b9c73494376a2ec995c6cf404a0540ab"
+    },
+    "gitSource": {
+      "name": "ffmpeg-alac",
+      "version": "9.0.2",
+      "ref": "n9.0.2",
+      "commit": "946fcce07b6dcd0331c8cc609192aeff5e1924f8",
+      "repository": "https://github.com/FFmpeg/FFmpeg.git",
+      "git_tree": "f314f188666de54687c464fc975e5ee43fae26e1",
+      "source_archive_sha256": "d250dbe3301b5645d45adadc19a10d5c57a046f22ea731c7e2bc68d43aa6cdee"
+    }
+  },
+  "flac": {
+    "version": "1.5.0",
+    "commit": "1507800de4b70e21be71f38caa0d9079d0bc6e45",
+    "url": "https://downloads.xiph.org/releases/flac/flac-1.5.0.tar.xz",
+    "sha256": "f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920",
+    "patch": {
+      "path": "libflac-1.5.0-crc-fixture-alignment.patch",
+      "sha256": "fdea795bdbca89c2687ebf99fa0814d94f355544b611096e08d8847a1f17e325",
+      "applePatchSha256": "a9cc31d1c061281eed68c1696c9c8b7d77c8772e6bdf3f68b626ce56ac1f25a8",
+      "files": [
+        {
+          "path": "src/test_libFLAC/crc.c",
+          "originalSha256": "35859926f8e4b20836389b9ad8c6911a722cd4351c6a35d625cd48d816813db7",
+          "patchedSha256": "d98c574bf52134d588a1d10214f32dd256856800bb9419cb858cdc1c787f8723"
+        }
+      ]
+    }
+  }
+}

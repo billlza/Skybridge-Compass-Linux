@@ -19,6 +19,27 @@ interoperability remains gated on coordinated protocol work and physical-device 
   key schedule and packet layout verified byte-for-byte against the Apple implementation
 - **Supabase-backed authentication** with explicit local identity persistence
 
+### Audio reception
+
+Choose an output and enable reception before starting a stream from an approved
+device. System PCM uses the selected PipeWire sink. Direct playback uses an
+explicit ALSA device. In either mode the sender must present its current,
+authenticated account identity and obtain playback approval for each stream.
+
+When file transfers and direct playback are enabled, WAVE and the installed
+lossless decoders can receive an original file. The desktop uses private
+temporary storage for this operation. A paired Apple USB return does not
+require a LAN file listener. Transfer verification, device progress and the
+final playback receipt are separate. A busy device, unknown channel layout
+or unsupported native precision stops playback. A high-aligned 20-bit M4A retains
+its 20-bit declaration in the 24-bit container. Direct output refuses
+formats whose valid-bit count cannot be represented exactly by the ALSA path.
+
+The [audio packaging recipe](native/audio/README.md) builds private FLAC
+and ALAC libraries. A source checkout without those libraries still supports
+WAVE and PCM. The signed FFmpeg archive and the Xiph archive can be supplied
+offline by setting `SKYBRIDGE_AUDIO_SOURCE_DIR` to the source kit's inputs folder.
+
 ### Desktop connections
 
 Choose **Remote Desktop → New connection** to enter a target. Device discovery remains available in the same form.

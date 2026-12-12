@@ -21,6 +21,7 @@ const LIMIT: usize = DEFAULT_MAX_CONTROL_FRAME_SIZE;
 struct Pair {
     channel: CrossNetworkChannel,
     source: Option<(String, SessionKeys, u16)>,
+    file_roles: (bool, bool),
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     prompts: mpsc::Receiver<Prompt>,
@@ -94,6 +95,7 @@ impl Pair {
         let mut pair = Self {
             channel,
             source: None,
+            file_roles: (false, false),
             reader,
             writer,
             host,
@@ -160,6 +162,10 @@ impl Pair {
                 if let Some(caps) = payload.capabilities {
                     if file && caps.iter().any(|v| v == "audio_capture_receive_v1") {
                         assert!(caps.iter().any(|v| v == "audio_file_receive_v1"));
+                        pair.file_roles = (
+                            caps.iter().any(|v| v == "audio_flac_file_receive_v1"),
+                            caps.iter().any(|v| v == "audio_alac_file_receive_v1"),
+                        );
                         assert_eq!(
                             caps.iter()
                                 .filter(|v| *v == "audio_file_output_progress_report_v1")
@@ -193,6 +199,8 @@ impl Pair {
                             "audio_capture_receive_v1"
                                 | "audio_file_receive_v1"
                                 | "audio_file_output_progress_report_v1"
+                                | "audio_flac_file_receive_v1"
+                                | "audio_alac_file_receive_v1"
                         )));
                         return pair;
                     }
@@ -299,7 +307,7 @@ async fn encrypted_mobile_capture_must_pass_roster_and_one_stream_consent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_playback() {
     use crate::media::playback::tests::{file_accept, original, removed_hardware, removed_stop};
-    use crate::transfer::classic::audio::offer_test_wave;
+    use crate::transfer::classic::audio::offer_test_original;
     tokio::time::timeout(Duration::from_secs(24), async {
         let mut pair = Pair::open(Some(removed_hardware())).await;
         let stream = Uuid::new_v4();
@@ -322,11 +330,11 @@ async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_p
             Some((bytes.len() as u64, Sha256::digest(&bytes).into()))
         );
         let (sender, keys, port) = pair.source.as_ref().unwrap();
-        offer_test_wave(*port, sender, keys, transfer, &bytes, false).await;
+        offer_test_original(*port, sender, keys, transfer, &bytes, false).await;
         assert!(prompt.decide(true));
         assert!(file_accept(&pair.audio_reply().await, stream));
         let (sender, keys, port) = pair.source.as_ref().unwrap();
-        offer_test_wave(*port, sender, keys, transfer, &bytes, true).await;
+        offer_test_original(*port, sender, keys, transfer, &bytes, true).await;
         assert!(removed_stop(&pair.audio_reply().await, stream));
         pair.ping().await;
         assert!(pair.prompts.try_recv().is_err());
@@ -334,4 +342,62 @@ async fn original_wave_has_a_private_receipt_and_never_claims_missing_hardware_p
     })
     .await
     .expect("MAIN original audio deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_files_use_real_approval_and_receipts_but_never_substitute_for_output() {
+    use crate::media::playback::tests::{file_accept, file_stop, original, removed_hardware};
+    use crate::transfer::classic::audio::offer_test_original;
+    let fixtures = std::env::var_os("SKYBRIDGE_TEST_AUDIO_FIXTURES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lossless")
+        });
+    tokio::time::timeout(Duration::from_secs(36), async {
+        for (name, is_flac, damaged) in [
+            ("alac-decoder-v1/48000-2-s24.m4a", false, false),
+            ("flac-decoder-v1/reference-true32-stereo.flac", true, false),
+            ("flac-decoder-v1/valid-crc-wrong-pcm-md5.flac", true, true),
+        ] {
+            let mut pair = Pair::open(Some(removed_hardware())).await;
+            if let Some(profile) = std::env::var_os("SKYBRIDGE_TEST_AUDIO_PROFILE") {
+                assert_eq!(
+                    pair.file_roles,
+                    (
+                        profile == "both" || profile == "flac",
+                        profile == "both" || profile == "alac"
+                    )
+                );
+            }
+            let role = if is_flac {
+                pair.file_roles.0
+            } else {
+                pair.file_roles.1
+            };
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            let stream = Uuid::new_v4();
+            let transfer = Uuid::new_v4();
+            pair.audio(original(stream, transfer, &bytes)).await;
+            let prompt = pair.prompts.recv().await.unwrap();
+            assert!(prompt.current());
+            // The peer's approval request commits length and digest only.
+            // The file fixture deliberately has an untrusted .wav name.
+            assert!(!prompt.description().contains("WAVE"));
+            let (sender, keys, port) = pair.source.as_ref().unwrap();
+            offer_test_original(*port, sender, keys, transfer, &bytes, false).await;
+            assert!(prompt.decide(true));
+            assert!(file_accept(&pair.audio_reply().await, stream));
+            let (sender, keys, port) = pair.source.as_ref().unwrap();
+            offer_test_original(*port, sender, keys, transfer, &bytes, true).await;
+            assert!(
+                file_stop(&pair.audio_reply().await, stream, role, damaged),
+                "{name}"
+            );
+            pair.ping().await;
+            assert!(pair.prompts.try_recv().is_err());
+            pair.finish().await;
+        }
+    })
+    .await
+    .expect("Compressed MAIN file receipt deadline");
 }

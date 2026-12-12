@@ -1,7 +1,7 @@
 //! Nearby playback uses a non-modal output chooser. A separate modal
 //! permission sheet is required for every live stream, including reconnects.
 use gtk4::{self as gtk, glib, prelude::*};
-use skybridge_core::media::playback::{Endpoint, Mode, PlaybackHost, Prompt, Status};
+use skybridge_core::media::playback::{ControlError, Endpoint, Mode, PlaybackHost, Prompt, Status};
 use skybridge_ui::{desktop::landmark, utils::localized_text as tr};
 use std::{
     cell::{Cell, RefCell},
@@ -74,9 +74,9 @@ fn detail(mode: Mode) -> &'static str {
             "システム PCM。他の音もミックスされます。レートやチャンネル順が異なる場合は停止します。",
         ),
         Mode::Direct => tr(
-            "独占 PCM 和原始 WAVE。文件传输已开启时，可逐次批准临时播放。声卡被占用或原格式不受支持时停止。",
-            "Exclusive PCM and original WAVE. With file transfers enabled, approve each temporary file for playback. A busy device or format mismatch stops playback.",
-            "排他 PCM と元の WAVE。ファイル転送が有効な場合、一時再生を毎回承認します。デバイスが使用中か形式が非対応なら停止します。",
+            "独占 PCM 和 WAVE，安装对应解码器后还可接收 FLAC 和 ALAC。开启文件传输后，需逐次批准临时播放。设备忙或不支持原格式时停止。",
+            "Exclusive PCM and WAVE, plus FLAC and ALAC with the respective decoders. Enable file transfers and approve each file. A busy device or format mismatch stops playback.",
+            "排他 PCM と WAVE に対応し、デコーダーがある場合は FLAC と ALAC も受信できます。ファイル転送を有効にして毎回承認します。デバイスが使用中か形式が非対応なら停止します。",
         ),
     }
 }
@@ -327,11 +327,18 @@ impl Panel {
                 } else if let Some(device) = panel.selected() {
                     if let Err(failure) = panel.host.enable(device) {
                         tracing::warn!(%failure,"Playback could not be enabled");
-                        panel.note.set_text(tr(
-                            "无法启用接收，请检查账号和输出。",
-                            "Check your account and output before enabling reception.",
-                            "アカウントと出力先を確認してください。",
-                        ));
+                        panel.note.set_text(match failure {
+                            ControlError::Decoder=>tr(
+                                "音频解码器与当前应用不兼容，请重新安装完整应用包。",
+                                "An audio decoder is incompatible. Reinstall the complete application package.",
+                                "音声デコーダーが非対応です。完全なパッケージを再インストールしてください。",
+                            ),
+                            _=>tr(
+                                "无法启用接收，请检查账号和输出。",
+                                "Check your account and output before enabling reception.",
+                                "アカウントと出力先を確認してください。",
+                            )
+                        });
                     }
                     panel.render();
                 }

@@ -32,6 +32,7 @@ install -D -m 0644 -- "$project/packaging/linux/DesktopConnections.txt" \
 runtime_args=(--prefix "$bundle")
 if (($# == 3)); then runtime_args+=(--archive "$3"); fi
 "$project/scripts/install_qperiapt_runtime.sh" "${runtime_args[@]}"
+python3 "$project/scripts/build_audio_decoders.py" --prefix "$bundle"
 
 schemas="$bundle/share/glib-2.0/schemas"
 schema_source=${SKYBRIDGE_SCHEMA_SOURCE_DIR:-/usr/share/glib-2.0/schemas}

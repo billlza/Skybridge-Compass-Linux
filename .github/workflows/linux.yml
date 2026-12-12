@@ -60,7 +60,7 @@ jobs:
           ubuntu_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu_sources[@]}" update
           sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends \
-            build-essential clang cmake pkg-config patch libclang-dev libssl-dev \
+            build-essential clang cmake pkg-config patch gnupg libclang-dev libssl-dev \
             libgtk-4-dev libegl-dev libgles-dev libcairo2-dev libadwaita-1-dev libpipewire-0.3-dev libasound2-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libxcb1-dev \
             fontconfig fonts-liberation fonts-droid-fallback xvfb xauth x11-xkb-utils xkb-data dbus-x11 gnome-keyring libsecret-tools xdotool python3-pil
@@ -149,6 +149,7 @@ jobs:
               --mount "type=bind,source=$(cat "$RUNNER_TEMP/test-path"),target=/tmp/handshake-tests,readonly" \
               --mount "type=bind,source=$RUNNER_TEMP/test-libraries,target=/tmp/test-libraries,readonly" \
               --mount "type=bind,source=$RUNNER_TEMP/secret-service,target=/opt/test-secret-service,readonly" \
+              --mount "type=bind,source=$GITHUB_WORKSPACE/skybridge-core/tests/fixtures/lossless,target=/work/audio-fixtures,readonly" \
               --mount "type=bind,source=$GITHUB_WORKSPACE/scripts,target=/work/scripts,readonly" \
               "ubuntu:$release" bash scripts/check_ubuntu_compat.sh "$release"; then
               echo "::error::Ubuntu $release compatibility check failed"

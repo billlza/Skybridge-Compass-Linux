@@ -2,6 +2,7 @@
 //! This is separate from remote-desktop audio and never opens an input device.
 mod channel;
 mod host;
+mod lossless;
 mod membership;
 mod progress;
 #[cfg(test)]

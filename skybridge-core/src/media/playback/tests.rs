@@ -151,6 +151,16 @@ pub(crate) fn original(stream: Uuid, transfer: Uuid, data: &[u8]) -> Vec<u8> {
 pub(crate) fn file_accept(payload: &[u8], stream: Uuid) -> bool {
     matches!(wire::decode(payload),Ok((id,Body::Accept(0))) if id==stream)
 }
+pub(crate) fn file_stop(payload: &[u8], stream: Uuid, supported: bool, damaged: bool) -> bool {
+    let expected = if !supported {
+        Stop::UnsupportedSource
+    } else if damaged {
+        Stop::Mismatch
+    } else {
+        Stop::OutputLost
+    };
+    matches!(wire::decode(payload),Ok((id,Body::Stop(reason))) if id==stream && reason==expected)
+}
 pub(crate) fn removed_stop(payload: &[u8], stream: Uuid) -> bool {
     matches!(wire::decode(payload),Ok((id,Body::Stop(Stop::OutputLost))) if id==stream)
 }

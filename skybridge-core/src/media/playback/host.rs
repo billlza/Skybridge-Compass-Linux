@@ -1,5 +1,6 @@
 use super::{
     Endpoint, Mode,
+    lossless::Codecs,
     membership::{self, Login, Moment, Pair, Registry},
     wire::{Format, Stop},
 };
@@ -80,11 +81,7 @@ impl Prompt {
         let f = match &self.owner.source {
             Source::Capture(format) => *format,
             Source::Original(file) => {
-                return format!(
-                    "WAVE · {} B · SHA-256 {}",
-                    file.len,
-                    hex::encode(file.digest)
-                );
+                return format!("{} B · SHA-256 {}", file.len, hex::encode(file.digest));
             }
         };
         format!(
@@ -113,6 +110,9 @@ pub enum ControlError {
     /// Finish or stop the active stream before enabling a new endpoint.
     #[error("audio endpoint is busy")]
     Busy,
+    /// An installed lossless decoder did not meet the native ABI contract.
+    #[error("packaged audio decoder unavailable")]
+    Decoder,
     /// The previous endpoint did not close successfully.
     #[error("audio release unconfirmed")]
     Release,
@@ -121,6 +121,7 @@ pub enum ControlError {
 struct State {
     registry: Option<Arc<dyn Registry>>,
     output: Option<Endpoint>,
+    codecs: Arc<Codecs>,
     active: Option<Arc<Owner>>,
     status: Status,
     cache: Vec<(Pair, Moment)>,
@@ -146,6 +147,7 @@ impl PlaybackHost {
                 state: Mutex::new(State {
                     registry: None,
                     output: None,
+                    codecs: Arc::default(),
                     active: None,
                     status: Status::Disabled,
                     cache: Vec::new(),
@@ -204,6 +206,11 @@ impl PlaybackHost {
     }
     /// Enable only the selected local output.
     pub fn enable(&self, output: Endpoint) -> Result<(), ControlError> {
+        let codecs = if output.mode() == Mode::Direct {
+            Arc::new(Codecs::installed().map_err(|_| ControlError::Decoder)?)
+        } else {
+            Arc::default()
+        };
         let mut state = self.0.state.lock();
         if state.closed || self.0.prompts.is_closed() {
             return Err(ControlError::Release);
@@ -214,6 +221,7 @@ impl PlaybackHost {
         if state.output.is_some() || state.active.is_some() {
             return Err(ControlError::Busy);
         }
+        state.codecs = codecs;
         state.output = Some(output);
         state.status = Status::Waiting;
         self.0.change.send_replace(());
@@ -225,6 +233,7 @@ impl PlaybackHost {
     }
     fn stop(&self, state: &mut State, reason: Stop) {
         state.output = None;
+        state.codecs = Arc::default();
         if let Some(owner) = &state.active {
             owner.cancel(reason);
         }
@@ -261,6 +270,9 @@ impl PlaybackHost {
     }
     pub(super) fn account(&self) -> Option<Arc<dyn Registry>> {
         self.0.state.lock().registry.clone()
+    }
+    pub(super) fn codecs(&self) -> (bool, bool) {
+        self.0.state.lock().codecs.capabilities()
     }
     pub(super) fn mode(&self, account: &Arc<dyn Registry>) -> Option<Mode> {
         let state = self.0.state.lock();
@@ -316,6 +328,7 @@ impl PlaybackHost {
             account: account.clone(),
             output,
             source,
+            codecs: state.codecs.clone(),
             verified_file: std::sync::OnceLock::new(),
             file_output: super::progress::Observations::default(),
             trust_revision: Mutex::new(None),
@@ -422,6 +435,7 @@ impl PlaybackHost {
             state.status = Status::ReleaseUnconfirmed;
             state.closed = true;
             state.output = None;
+            state.codecs = Arc::default();
         } else if state.output.is_some() {
             state.status = match result {
                 Ok(()) => Status::Completed,
@@ -515,6 +529,7 @@ pub(super) struct Owner {
     pub account: Arc<dyn Registry>,
     pub output: Endpoint,
     pub source: Source,
+    pub codecs: Arc<Codecs>,
     pub verified_file: std::sync::OnceLock<(Format, u64)>,
     pub file_output: super::progress::Observations,
     trust_revision: Mutex<Option<u64>>,

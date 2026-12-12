@@ -95,8 +95,8 @@ impl Flow {
     // Private-file bytes have already passed the complete file commitment.
     // The reader revalidates each held block. Never manufacture a capture End
     // or a capture verification acknowledgement for this source.
-    pub fn seal_file(&mut self, wave: super::wave::Wave) -> Result<(), Stop> {
-        if self.verified || wave.format != self.format || self.received != wave.bytes {
+    pub fn seal_file(&mut self, format: Format, bytes: u64) -> Result<(), Stop> {
+        if self.verified || format != self.format || self.received != bytes {
             return Err(Stop::Mismatch);
         }
         self.verified = true;

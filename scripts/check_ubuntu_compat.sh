@@ -38,6 +38,16 @@ run_test() {
         --exact "$name" | tee /tmp/test-result
     grep -Fq "test $name ... ok" /tmp/test-result
 }
+# Test the codecs shipped with the private loader. The same executable
+# exercises both codec passes and actual per-file consent over encrypted MAIN.
+(
+    export SKYBRIDGE_TEST_AUDIO_FIXTURES=/work/audio-fixtures
+    export SKYBRIDGE_TEST_AUDIO_PROFILE=both
+    "$product/runtime/loader" --inhibit-cache --library-path "$product/runtime:/tmp/test-libraries" /tmp/handshake-tests \
+        --nocapture media::playback::lossless::tests p2p::tcp_control::audio_tests | tee /tmp/audio-result
+    grep -Fq 'Installed audio profile both, verified 32 FLAC and 24 ALAC PCM pairs, 4 invalid inputs denied' /tmp/audio-result
+    grep -Fq 'compressed_files_use_real_approval_and_receipts_but_never_substitute_for_output ... ok' /tmp/audio-result
+)
 run_test test_handshake_classic
 case "$VERSION_ID" in
     20.04)

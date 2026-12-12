@@ -37,13 +37,14 @@ def input_names(revision=None):
         "Cargo.lock",
         "rust-toolchain.toml",
         "scripts/package_linux.sh",
+        "scripts/build_audio_decoders.py",
         "scripts/install_qperiapt_runtime.sh",
     }
     return sorted(
         n
         for n in names
         if n in explicit
-        or n.startswith(("packaging/", "vendor/", ".cargo/"))
+        or n.startswith(("packaging/", "native/audio/", "vendor/", ".cargo/"))
         or (
             n.split("/")[0] in {"skybridge-app", "skybridge-core", "skybridge-ui"}
             and n.split("/")[1] not in {"tests", "examples", "benches"}

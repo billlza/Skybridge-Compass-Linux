@@ -198,7 +198,7 @@ pub(crate) struct Channel {
     pair: Option<(Pair, Vec<u8>)>,
     announced: Option<Mode>,
     files: Option<crate::transfer::classic::audio::Endpoint>,
-    advertised_file: Option<FilePath>,
+    advertised_file: Option<(FilePath, (bool, bool))>,
     active: Option<Active>,
     used: HashSet<Uuid>,
     tx: mpsc::Sender<Delivery>,
@@ -335,16 +335,17 @@ impl Channel {
                 .as_ref()
                 .is_some_and(|route| !route.usb() && route.enabled())
     }
-    fn file_path(&self, port: Option<u16>) -> Option<FilePath> {
+    fn file_path(&self, port: Option<u16>) -> Option<(FilePath, (bool, bool))> {
         let route = self.files.as_ref().filter(|route| route.enabled())?;
         if self.mode() != Some(Mode::Direct) {
             return None;
         }
-        if route.usb() {
-            Some(FilePath::Usb)
+        let path = if route.usb() {
+            FilePath::Usb
         } else {
-            port.map(FilePath::Lan)
-        }
+            FilePath::Lan(port?)
+        };
+        Some((path, self.host.as_ref()?.codecs()))
     }
     pub(crate) fn changed(&self, port: Option<u16>) -> bool {
         self.announced != self.mode() || self.advertised_file != self.file_path(port)
@@ -362,10 +363,16 @@ impl Channel {
             let caps = message.capabilities.get_or_insert_with(Vec::new);
             caps.push(capability.to_owned());
             if mode == Mode::Direct
-                && let Some(path) = self.advertised_file
+                && let Some((path, (flac, alac))) = self.advertised_file
             {
                 caps.push("audio_file_receive_v1".into());
                 caps.push("audio_file_output_progress_report_v1".into());
+                if flac {
+                    caps.push("audio_flac_file_receive_v1".into());
+                }
+                if alac {
+                    caps.push("audio_alac_file_receive_v1".into());
+                }
                 if !caps.iter().any(|cap| cap == "classic_approval_v1") {
                     caps.push("classic_approval_v1".into());
                 }
@@ -413,7 +420,9 @@ impl Channel {
                 self.files
                     .as_ref()
                     .filter(|route| {
-                        route.usb() == matches!(self.advertised_file, Some(FilePath::Usb))
+                        self.advertised_file.is_some_and(|(path, codecs)| {
+                            route.usb() == matches!(path, FilePath::Usb) && host.codecs() == codecs
+                        })
                     })
                     .and_then(|route| {
                         route.request(&pair.peer.device_id, transcript, id, len, digest)
