@@ -940,7 +940,6 @@ impl HandshakeDriver {
     /// rekey, where advertising extra suites can push MessageA beyond the
     /// parser's size limit or accidentally offer a suite the peer did not
     /// explicitly publish for the current path.
-    #[cfg(any(feature = "webrtc", test))]
     pub fn set_explicit_offered_suites(&mut self, suites: Vec<CryptoSuiteId>) {
         self.explicit_offered_suites = if suites.is_empty() {
             None
@@ -949,7 +948,6 @@ impl HandshakeDriver {
         };
     }
 
-    #[cfg(any(feature = "webrtc", test))]
     pub(crate) fn constrain_session_suites(
         &mut self,
         suites: Vec<CryptoSuiteId>,
@@ -1027,7 +1025,9 @@ impl HandshakeDriver {
         let supports_pqc = identity.supported_suites.iter().any(|suite| suite.is_pqc());
         match local_crypto_suite_policy {
             LocalCryptoSuitePolicy::ClassicOnly => HandshakeAttemptStrategy::ClassicOnly,
-            LocalCryptoSuitePolicy::QPeriaptBetaOnly => HandshakeAttemptStrategy::PqcOnly,
+            LocalCryptoSuitePolicy::QPeriaptBetaOnly
+            | LocalCryptoSuitePolicy::XWingOnly
+            | LocalCryptoSuitePolicy::MlKemOnly => HandshakeAttemptStrategy::PqcOnly,
             LocalCryptoSuitePolicy::PqcRequired { .. } => HandshakeAttemptStrategy::PqcOnly,
             LocalCryptoSuitePolicy::PqcPreferred { .. } => {
                 if policy.require_pqc {

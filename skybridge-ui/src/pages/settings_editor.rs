@@ -108,6 +108,7 @@ pub enum SettingsChange {
     ResetRemotePreferences,
     VerboseLogging(bool),
     NetworkStageLog(bool),
+    HandshakeMode(crate::DesktopHandshakeMode),
     WebRtcSuite(Option<crate::WebRtcPqcSuite>),
     MonitorInterval(u32),
     MonitorCpu(bool),
@@ -358,6 +359,25 @@ impl SettingsChange {
                     ..Default::default()
                 };
             }
+            Self::HandshakeMode(mode) => {
+                if skybridge_core::p2p::qperiapt_is_environment_requested() {
+                    return Err(tr(
+                        "本次启动由环境指定 Q-Periapt",
+                        "This launch requires Q-Periapt",
+                        "起動時に Q-Periapt が指定されています",
+                    )
+                    .to_owned());
+                }
+                if !mode.available() {
+                    return Err(tr(
+                        "当前系统或运行库不支持此方式。已保留原设置。",
+                        "This mode is unavailable on this system. The previous setting was kept.",
+                        "この環境では利用できないため、以前の設定を維持しました。",
+                    )
+                    .to_owned());
+                }
+                settings.security.set_desktop_mode(*mode);
+            }
             Self::WebRtcSuite(v) => settings.security.webrtc_suite = *v,
             Self::NetworkStageLog(v) => settings.developer.save_network_stages = *v,
             Self::VerboseLogging(value) => {
@@ -418,6 +438,7 @@ impl SettingsChange {
 }
 pub type ChangeHandler = Rc<RefCell<Option<Box<dyn Fn(SettingsChange) -> Result<(), String>>>>>;
 pub(super) fn submit(handler: &ChangeHandler, status: &gtk::Label, change: SettingsChange) -> bool {
+    let restart_required = matches!(change, SettingsChange::HandshakeMode(_));
     let result = match handler.borrow().as_ref() {
         Some(apply) => apply(change),
         None => Err(tr(
@@ -430,11 +451,19 @@ pub(super) fn submit(handler: &ChangeHandler, status: &gtk::Label, change: Setti
     match result {
         Ok(()) => {
             status.remove_css_class("error");
-            status.set_text(tr(
-                "已保存，将用于后续操作",
-                "Saved for subsequent operations",
-                "保存しました",
-            ));
+            status.set_text(if restart_required {
+                tr(
+                    "已保存，请重启应用",
+                    "Saved. Restart the app to apply.",
+                    "保存しました。アプリを再起動してください。",
+                )
+            } else {
+                tr(
+                    "已保存，将用于后续操作",
+                    "Saved for subsequent operations",
+                    "保存しました",
+                )
+            });
             true
         }
         Err(error) => {
@@ -991,6 +1020,104 @@ fn video_controls(
         handler,
         status,
     );
+}
+
+fn desktop_handshake_controls(
+    parent: &gtk::Box,
+    policy: &crate::SecuritySettings,
+    handler: &ChangeHandler,
+    status: &gtk::Label,
+) {
+    use crate::DesktopHandshakeMode::*;
+    use crate::WebRtcPqcSuite::*;
+
+    let current = policy.desktop_mode();
+    let choices = [
+        (
+            Automatic,
+            tr(
+                "自动选择后量子套件",
+                "Automatic PQC",
+                "耐量子方式を自動選択",
+            ),
+        ),
+        (
+            Compatible,
+            tr(
+                "自动选择，允许旧设备",
+                "Allow older devices",
+                "旧機種との接続を許可",
+            ),
+        ),
+        (Only(QPeriaptAbi2), "Q-Periapt ABI2 (Beta)"),
+        (Only(XWing), "X-Wing"),
+        (Only(MlKem768), "ML-KEM-768"),
+        (
+            ClassicOnly,
+            tr("仅经典握手", "Classic only", "従来方式のみ"),
+        ),
+    ];
+    let options = choices
+        .iter()
+        .filter(|(mode, _)| mode.available() || *mode == current)
+        .map(|(mode, label)| {
+            let text = if mode.available() {
+                (*label).to_owned()
+            } else {
+                format!("{} · {}", label, tr("不可用", "Unavailable", "利用不可"))
+            };
+            (*mode, text)
+        })
+        .collect::<Vec<_>>();
+
+    let title = tr(
+        "所有连接的握手方式",
+        "Handshake for all connections",
+        "すべての接続方式",
+    );
+    let picker = preference_picker(
+        title,
+        current,
+        options,
+        SettingsChange::HandshakeMode,
+        handler,
+        status,
+    );
+    picker.set_halign(gtk::Align::Start);
+    picker.set_sensitive(!skybridge_core::p2p::qperiapt_is_environment_requested());
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.)
+        .wrap(true)
+        .build();
+    label.set_mnemonic_widget(Some(&picker));
+    parent.append(&label);
+    parent.append(&picker);
+    let explanation = gtk::Label::builder().xalign(0.).wrap(true).max_width_chars(54)
+        .label(tr(
+            "指定算法后只允许该算法。更改会替换 WebRTC 单独设置，请重启应用。允许旧设备时，仅在双方策略均允许时使用经典握手。",
+            "A selected algorithm is mandatory. Changes replace any WebRTC override. Restart the app after changing modes. Older devices can use a classic handshake only if both sides allow it.",
+            "指定した方式のみを使用します。変更すると WebRTC の個別指定も置き換わります。変更後はアプリを再起動してください。旧機種との接続でも両方が許可した場合のみ従来方式を使います。",
+        )).build();
+    explanation.add_css_class("dim-label");
+    parent.append(&explanation);
+
+    let extra = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    parent.append(&extra);
+    if matches!(current, Automatic | Compatible) {
+        webrtc_suite_controls(&extra, policy, handler, status);
+    }
+    // After a committed all-transport change the old WebRTC picker must not
+    // remain usable while the signed discovery and key owner are restarting.
+    let extra = extra.downgrade();
+    let original = picker.selected();
+    picker.connect_selected_notify(move |picker| {
+        if picker.selected() != original
+            && let Some(extra) = extra.upgrade()
+        {
+            extra.set_visible(false);
+        }
+    });
 }
 
 fn webrtc_suite_controls(
@@ -2481,7 +2608,7 @@ pub(super) fn build(
         tr("安全握手", "Secure handshake", "安全なハンドシェイク"),
         true,
     );
-    webrtc_suite_controls(&admission, &settings.security, handler, &status);
+    desktop_handshake_controls(&admission, &settings.security, handler, &status);
     let probe_button = gtk::Button::with_label(tr(
         "检查 Q-Periapt 运行时",
         "Check Q-Periapt runtime",

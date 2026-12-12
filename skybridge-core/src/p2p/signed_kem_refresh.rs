@@ -30,6 +30,17 @@ use crate::crypto::suite::{CryptoSuite, CryptoSuiteId};
 use crate::device_id::is_valid_legacy_remote_device_id;
 
 mod negotiation;
+/// Pick only an exact suite authenticated by this refresh. Long-lived
+/// KEM aliases must never introduce a second MessageA suite.
+pub(super) fn preferred_refresh_suite(
+    keys: &HashMap<CryptoSuiteId, Vec<u8>>,
+) -> Option<CryptoSuiteId> {
+    negotiation::ORDER
+        .into_iter()
+        .filter_map(CryptoSuiteId::from_wire_id)
+        .find(|id| keys.contains_key(id))
+}
+
 pub(super) use negotiation::matches_local_q_profile;
 pub(crate) const SKR3_VERSION: u32 = 3;
 pub(crate) const SKR1_VERSION: u32 = 1;
@@ -1381,6 +1392,10 @@ mod tests {
                         .any(|key| key.wire_id() == *id)
                 });
                 assert_eq!(best, Some(expected));
+                assert_eq!(
+                    preferred_refresh_suite(&admitted.kem_public_keys).map(|s| s.wire_id()),
+                    Some(expected)
+                );
             } else {
                 assert!(
                     matches!(result, Err(SignedKemRefreshError::RequestedKemUnavailable)),

@@ -182,9 +182,13 @@ pub fn qperiapt_is_environment_requested() -> bool {
 
 /// Whether a verified runtime session may be offered by this Ubuntu process.
 pub fn qperiapt_is_enabled_for_local_runtime() -> bool {
-    qperiapt_is_requested()
-        && local_ubuntu_version()
-            .is_some_and(|version| ubuntu_version_is_eligible(&version.version_id))
+    qperiapt_is_requested() && qperiapt_runtime_admitted()
+}
+
+/// True only after platform, signed policy, and native provider admission.
+/// The settings picker uses readiness without turning on the beta.
+pub fn qperiapt_runtime_admitted() -> bool {
+    local_ubuntu_version().is_some_and(|version| ubuntu_version_is_eligible(&version.version_id))
         && RUNTIME_ADMITTED.load(Ordering::Acquire)
 }
 

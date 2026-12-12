@@ -6879,6 +6879,16 @@ fn main() -> glib::ExitCode {
             policy_version = session.policy_version(),
             "Q-Periapt ABI2 production policy session activated"
         ),
+        Err(skybridge_core::p2p::QPeriaptProductError::UnsupportedPlatform)
+            if qperiapt_requested && !qperiapt_is_environment_requested() =>
+        {
+            // Preserve the exact saved requirement. No Q session is installed,
+            // so the driver refuses attempts. Keep Settings available to let
+            // the owner explicitly select a compatible mode.
+            tracing::warn!(
+                "saved Q-Periapt mode unavailable on this system; new handshakes are blocked"
+            );
+        }
         Err(error) if qperiapt_requested => {
             eprintln!(
                 "Q-Periapt beta was explicitly requested but runtime admission failed: {error}"
@@ -7283,6 +7293,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         let monitor = Rc::downgrade(&monitoring_page);
         let scene = Rc::downgrade(&weather_scene);
         let parent = window.downgrade();
+        let handshake_updates = security_policy_updates.clone();
+        let initial_beta = settings.security.prefer_qperiapt_beta;
         settings_page.connect_settings_changed(move |change| {
             let mut updated = current_settings.require_current()?;
             let previous = updated.appearance.clone();
@@ -7297,6 +7309,16 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
             updated.validate().map_err(|error| error.to_string())?;
             updated.save().map_err(|error| error.to_string())?;
+            // Do not leave the previous authority available for the settings
+            // watcher's next poll. A Q transition needs a new key owner.
+            if matches!(change, skybridge_ui::SettingsChange::HandshakeMode(_)) {
+                if updated.security.prefer_qperiapt_beta != initial_beta {
+                    handshake_updates.publish_invalid();
+                } else {
+                    handshake_updates
+                        .publish_valid(connection_security_policy_from_settings(&updated));
+                }
+            }
             let device_name = updated.device.name.clone();
             let appearance = updated.appearance.clone();
             let monitoring = updated.monitoring.clone();
@@ -11383,6 +11405,7 @@ fn connection_security_policy_from_settings(settings: &AppSettings) -> Connectio
 fn webrtc_session_launch_inputs_unchanged(initial: &AppSettings, current: &AppSettings) -> bool {
     initial.device.name == current.device.name
         && initial.security.webrtc_suite == current.security.webrtc_suite
+        && initial.security.required_pqc_suite == current.security.required_pqc_suite
         && initial.security.enable_pqc == current.security.enable_pqc
         && initial.security.prefer_hybrid == current.security.prefer_hybrid
         && initial.security.prefer_qperiapt_beta == current.security.prefer_qperiapt_beta
@@ -11872,9 +11895,10 @@ fn validate_outbound_device_trust(
     let has_approved_authority = match security_policy.local_crypto_suite_policy {
         LocalCryptoSuitePolicy::ClassicOnly => has_classic_authority,
         LocalCryptoSuitePolicy::PqcPreferred { .. } => has_classic_authority || has_pqc_authority,
-        LocalCryptoSuitePolicy::QPeriaptBetaOnly | LocalCryptoSuitePolicy::PqcRequired { .. } => {
-            has_pqc_authority
-        }
+        LocalCryptoSuitePolicy::QPeriaptBetaOnly
+        | LocalCryptoSuitePolicy::MlKemOnly
+        | LocalCryptoSuitePolicy::XWingOnly
+        | LocalCryptoSuitePolicy::PqcRequired { .. } => has_pqc_authority,
     };
 
     if policy.block_unknown && !store.is_trusted(&device.device_id) {

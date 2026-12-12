@@ -2514,8 +2514,19 @@ impl WebRtcCrossNetworkManager {
                                     bootstrap.algorithm,
                                     bootstrap.fingerprint.clone(),
                                 );
-                                channel.set_peer_kem_public_keys(bootstrap.keys.clone());
+                                let admitted = channel.install_current_join(bootstrap.keys.clone());
                                 drop(channel);
+                                if let Err(error) = admitted {
+                                    fail_session_task(
+                                        &mgr,
+                                        &sid,
+                                        &closed,
+                                        &session,
+                                        &format!("bind current JOIN key inventory: {error}"),
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 if let Some(hint) = resolved_hint.lock().await.as_mut() {
                                     hint.expected_peer_fingerprint =
                                         Some(bootstrap.fingerprint.clone());

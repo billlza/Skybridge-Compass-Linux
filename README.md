@@ -71,6 +71,10 @@ Choose the archive for your architecture. Extract it, verify `sha256sum --check 
 
 The desktop needs a working display and desktop services. Camera, audio, capture and network access depend on the host. A strict PQC or Q-only connection fails when no permitted suite is available. A failed policy or identity check never triggers a weaker retry. The compatibility jobs check 20.04 and 22.04 userspaces on a newer kernel. In the 20.04 container the distro keyring daemon cannot start under default Docker permissions. That check runs a separate Ubuntu 24.04 GNOME Secret Service inside the container and verifies actual credential writes and reads. The 22.04 check uses the distro daemon. Neither service is bundled. The stock 20.04 keyring and physical desktops require independent verification.
 
+In **Settings → Security → Secure handshake**, a single algorithm applies to LAN, verified USB and WebRTC. Automatic PQC requires a mutually supported post-quantum suite. Compatibility mode permits classic handshakes only under both peers’ policy. Changing the desktop mode explicitly replaces a WebRTC-only selection. Restart the app to refresh discovery, identity and provider state. No connection can substitute a different wire suite for a strictly selected algorithm.
+
+A saved Q-only preference on an older Ubuntu version keeps Settings accessible. It blocks new handshakes until the owner chooses a supported option and restarts. An explicit Q launch request still requires admission at startup. Identity, policy, and library validation failures remain errors.
+
 ## Source build requirements
 
 - Ubuntu 24.04+ or a Linux distribution providing GTK 4.14 and libadwaita 1.5

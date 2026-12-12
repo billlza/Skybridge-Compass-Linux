@@ -16,9 +16,7 @@ use crate::p2p::driver::{HandshakeDriver, LocalIdentity};
 use crate::p2p::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::p2p::framing::FrameDecoder;
 use crate::p2p::messages::{HandshakeErrorMessage, HandshakeMessage, IdentityPublicKeys};
-#[cfg(any(feature = "webrtc", test))]
-use crate::p2p::types::HandshakeState;
-use crate::p2p::types::{HandshakePolicy, P2PError, PeerIdentity, SessionKeys};
+use crate::p2p::types::{HandshakePolicy, HandshakeState, P2PError, PeerIdentity, SessionKeys};
 use crate::p2p::{
     LocalCryptoSuitePolicy, PairingAdmissionCoordinator, PairingIdentityExchangePayload,
     TrustStore, ValidatedPairingIdentity,
@@ -27,9 +25,7 @@ use crate::webrtc::{
     AppSecureCounter, AppSecurePacketType, AppSecureReplayWindow, OpenedAppPayload,
     open_app_secure_envelope, seal_app_secure_envelope,
 };
-use std::collections::HashMap;
-#[cfg(any(feature = "webrtc", test))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -293,7 +289,6 @@ pub struct CrossNetworkChannel {
     application_transport: ApplicationTransport,
     decoder: FrameDecoder,
     driver: HandshakeDriver,
-    #[cfg(any(feature = "webrtc", test))]
     initial_handshake_initiator: bool,
     exact_session_suites: Option<Vec<CryptoSuiteId>>,
     local_crypto_suite_policy: LocalCryptoSuitePolicy,
@@ -358,7 +353,6 @@ impl CrossNetworkChannel {
                 policy,
                 local_crypto_suite_policy,
             )?,
-            #[cfg(any(feature = "webrtc", test))]
             initial_handshake_initiator: true,
             exact_session_suites: None,
             local_crypto_suite_policy,
@@ -423,7 +417,6 @@ impl CrossNetworkChannel {
                 policy,
                 local_crypto_suite_policy,
             )?,
-            #[cfg(any(feature = "webrtc", test))]
             initial_handshake_initiator: false,
             exact_session_suites: None,
             local_crypto_suite_policy,
@@ -453,7 +446,6 @@ impl CrossNetworkChannel {
     /// The allowlist applies to the initial MessageA and every later inbound or outbound rekey.
     /// The persistent identity and its key material are not modified. It must be configured before
     /// [`Self::start_handshake`].
-    #[cfg(any(feature = "webrtc", test))]
     pub fn set_exact_session_suites(&mut self, suites: Vec<CryptoSuiteId>) -> Result<(), P2PError> {
         if self.exact_session_suites.is_some() {
             return Err(P2PError::Protocol(
@@ -642,6 +634,35 @@ impl CrossNetworkChannel {
             .sign(&transcript, key)
             .await
             .map_err(|_| "join receipt signing failed")
+    }
+
+    /// Bind the initial offer to the exact suite IDs in the current room.
+    /// Keep the local JOIN inventory and rekey policy unchanged. In particular,
+    /// an ML-KEM-only room cannot be expanded to the distinct FS wire protocol.
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn install_current_join(
+        &mut self,
+        mut keys: HashMap<CryptoSuiteId, Vec<u8>>,
+    ) -> Result<(), P2PError> {
+        if self.initial_handshake_initiator {
+            if !matches!(self.driver.state(), HandshakeState::Idle) {
+                return Err(P2PError::Protocol("late JOIN key installation".into()));
+            }
+            if self
+                .locally_allowed_suites()
+                .iter()
+                .any(CryptoSuiteId::is_pqc)
+            {
+                keys.retain(|suite, _| self.session_allows_suite(*suite));
+                let fs = CryptoSuiteId::MlKem768FsCompatAes256GcmMlDsa65;
+                let selected = super::signed_kem_refresh::preferred_refresh_suite(&keys)
+                    .or_else(|| keys.contains_key(&fs).then_some(fs))
+                    .ok_or(P2PError::NoCommonSuite)?;
+                self.driver.set_explicit_offered_suites(vec![selected]);
+            }
+        }
+        self.set_peer_kem_public_keys(keys);
+        Ok(())
     }
 
     /// Provide peer KEM public keys to enable PQC handshake.
@@ -1610,6 +1631,47 @@ mod tests {
                 .is_err(),
             "an established session must reject late suite replacement"
         );
+    }
+
+    #[cfg(feature = "webrtc")]
+    #[tokio::test]
+    async fn current_join_freezes_the_exact_wire_offer_without_expanding_key_aliases() {
+        let ml = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let fs = CryptoSuiteId::MlKem768FsCompatAes256GcmMlDsa65;
+        let alice = LocalIdentity::generate(uuid::Uuid::new_v4().to_string(), &[ml, fs]).unwrap();
+        let bob = LocalIdentity::generate(uuid::Uuid::new_v4().to_string(), &[ml, fs]).unwrap();
+        let keys = bob.kem_public_key_map();
+        let new_channel = || {
+            CrossNetworkChannel::new_initiator_with_crypto_policy(
+                alice.clone(),
+                HandshakePolicy::strict_pqc(),
+                LocalCryptoSuitePolicy::from_handshake_policy(HandshakePolicy::strict_pqc()),
+            )
+            .unwrap()
+        };
+        for chosen in [ml, fs] {
+            let mut channel = new_channel();
+            channel.set_peer_device_id(Some(bob.device_id().to_owned()));
+            channel.set_exact_session_suites(vec![ml, fs]).unwrap();
+            channel
+                .install_current_join(HashMap::from([(chosen, keys[&chosen].clone())]))
+                .unwrap();
+            let frame = channel.start_handshake().await.unwrap();
+            let raw = unwrap_handshake_padding_p1_if_needed(&frame).unwrap();
+            let HandshakeMessage::MessageA(a) = HandshakeMessage::from_bytes(raw).unwrap() else {
+                panic!("missing room offer")
+            };
+            assert_eq!(a.supported_suites, [chosen.wire_id()]);
+            assert_eq!(a.key_shares.len(), 1);
+            assert_eq!(a.key_shares[0].suite_id, chosen.wire_id());
+            assert!(channel.install_current_join(keys.clone()).is_err());
+        }
+        let mut strict = new_channel();
+        strict.set_exact_session_suites(vec![fs]).unwrap();
+        assert!(matches!(
+            strict.install_current_join(HashMap::from([(ml, keys[&ml].clone())])),
+            Err(P2PError::NoCommonSuite)
+        ));
     }
 
     #[tokio::test]

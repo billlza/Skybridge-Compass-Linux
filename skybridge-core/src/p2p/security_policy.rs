@@ -29,6 +29,10 @@ pub enum PqcSuitePreference {
 pub enum LocalCryptoSuitePolicy {
     /// Permit only classic suites and never advertise PQC KEM material.
     ClassicOnly,
+    /// Match exactly the canonical ML-KEM-768 wire suite.
+    MlKemOnly,
+    /// Match exactly the X-Wing hybrid wire suite.
+    XWingOnly,
     /// Explicit Q-Periapt ABI2 beta attempt. This authority is single-suite and
     /// never falls back to another PQC or classic provider.
     QPeriaptBetaOnly,
@@ -63,10 +67,21 @@ impl LocalCryptoSuitePolicy {
         }
     }
 
+    /// Availability for the next launch. A beta selection can only be
+    /// offered after admission, even before the preference has been enabled.
+    pub fn runtime_supports_choice(suite: CryptoSuiteId) -> bool {
+        if suite.requires_runtime_admission() {
+            return super::qperiapt_runtime_admitted();
+        }
+        super::HandshakeDriver::runtime_advertised_crypto_suites().contains(&suite)
+    }
+
     /// Whether this local policy permits a concrete negotiable suite.
     pub fn allows_suite(self, suite: CryptoSuiteId) -> bool {
         match self {
             Self::ClassicOnly => !suite.is_pqc(),
+            Self::MlKemOnly => suite == CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
+            Self::XWingOnly => suite == CryptoSuiteId::XWingAes256GcmMlDsa65,
             Self::QPeriaptBetaOnly => {
                 suite == CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65
             }
@@ -94,9 +109,11 @@ impl LocalCryptoSuitePolicy {
     pub fn control_path_signing_algorithm(self) -> SignatureAlgorithm {
         match self {
             Self::ClassicOnly => SignatureAlgorithm::Ed25519,
-            Self::QPeriaptBetaOnly | Self::PqcPreferred { .. } | Self::PqcRequired { .. } => {
-                SignatureAlgorithm::MlDsa65
-            }
+            Self::QPeriaptBetaOnly
+            | Self::XWingOnly
+            | Self::MlKemOnly
+            | Self::PqcPreferred { .. }
+            | Self::PqcRequired { .. } => SignatureAlgorithm::MlDsa65,
         }
     }
 
@@ -121,7 +138,10 @@ impl LocalCryptoSuitePolicy {
     ) -> Result<Self, P2PError> {
         match (self, signing_algorithm) {
             (Self::ClassicOnly, SignatureAlgorithm::Ed25519) => Ok(Self::ClassicOnly),
-            (Self::QPeriaptBetaOnly, SignatureAlgorithm::MlDsa65) => Ok(Self::QPeriaptBetaOnly),
+            (
+                Self::QPeriaptBetaOnly | Self::XWingOnly | Self::MlKemOnly,
+                SignatureAlgorithm::MlDsa65,
+            ) => Ok(self),
             (Self::PqcPreferred { preference }, SignatureAlgorithm::MlDsa65)
             | (Self::PqcRequired { preference }, SignatureAlgorithm::MlDsa65) => {
                 Ok(Self::PqcRequired { preference })
@@ -135,6 +155,8 @@ impl LocalCryptoSuitePolicy {
         match self {
             Self::ClassicOnly => CryptoSuiteId::classic(),
             Self::QPeriaptBetaOnly => CryptoSuiteId::qperiapt_beta(),
+            Self::MlKemOnly => &[CryptoSuiteId::MlKem768Aes256GcmMlDsa65],
+            Self::XWingOnly => &[CryptoSuiteId::XWingAes256GcmMlDsa65],
             Self::PqcPreferred {
                 preference: PqcSuitePreference::HybridFirst,
             }
@@ -453,6 +475,48 @@ mod tests {
             decoded.require_secure_enclave_pop,
             pqc_floor_with_fallback_flag.require_secure_enclave_pop
         );
+    }
+
+    #[test]
+    fn strict_desktop_choice_survives_control_path_binding_and_rejects_aliases() {
+        for (local, suite) in [
+            (
+                LocalCryptoSuitePolicy::MlKemOnly,
+                CryptoSuiteId::MlKem768Aes256GcmMlDsa65,
+            ),
+            (
+                LocalCryptoSuitePolicy::XWingOnly,
+                CryptoSuiteId::XWingAes256GcmMlDsa65,
+            ),
+            (
+                LocalCryptoSuitePolicy::QPeriaptBetaOnly,
+                CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65,
+            ),
+        ] {
+            assert!(!local.allows_classic());
+            assert_eq!(local.control_path_suite_allowlist(), [suite]);
+            let policy = ConnectionSecurityPolicy::with_local_crypto_suite_policy(
+                HandshakePolicy::strict_pqc(),
+                local,
+                ConnectionTrustPolicy::default(),
+            );
+            let (signed, ids) = policy
+                .for_control_path_signing_algorithm(SignatureAlgorithm::MlDsa65)
+                .unwrap();
+            assert_eq!(signed, policy);
+            assert_eq!(ids, [suite]);
+            assert!(
+                policy
+                    .for_control_path_signing_algorithm(SignatureAlgorithm::Ed25519)
+                    .is_err()
+            );
+            for id in CryptoSuiteId::all()
+                .iter()
+                .chain(CryptoSuiteId::qperiapt_beta())
+            {
+                assert_eq!(local.allows_suite(*id), *id == suite);
+            }
+        }
     }
 
     #[test]

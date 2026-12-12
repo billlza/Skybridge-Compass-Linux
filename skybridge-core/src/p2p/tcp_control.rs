@@ -1889,7 +1889,12 @@ async fn drive_tcp_control_connection(
         if let Some(peer_device_id) = peer_device_id_hint.as_deref() {
             channel.set_peer_device_id(Some(peer_device_id.to_string()));
             let keys = match fresh_keys {
-                Some(keys) => keys,
+                Some(keys) => {
+                    let suite = super::signed_kem_refresh::preferred_refresh_suite(&keys)
+                        .ok_or(P2PError::NoCommonSuite)?;
+                    channel.set_exact_session_suites(vec![suite])?;
+                    keys
+                }
                 None => TrustStore::load()?.peer_kem_keys(peer_device_id),
             };
             if !keys.is_empty() {

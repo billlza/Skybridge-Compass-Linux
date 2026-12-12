@@ -8,7 +8,7 @@ use crate::p2p::{
 };
 
 pub(super) const Q: u16 = CryptoSuiteId::QPeriaptAbi2PolicyBoundAes256GcmMlDsa65 as u16;
-const ORDER: [u16; 3] = [
+pub(super) const ORDER: [u16; 3] = [
     Q,
     CryptoSuiteId::XWingAes256GcmMlDsa65 as u16,
     CryptoSuiteId::MlKem768Aes256GcmMlDsa65 as u16,

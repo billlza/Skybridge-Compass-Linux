@@ -59,8 +59,8 @@ pub use qperiapt::{
     local_ubuntu_version_id, prepare_qperiapt_production_runtime, qperiapt_capabilities,
     qperiapt_is_enabled_for_local_runtime, qperiapt_is_environment_requested,
     qperiapt_is_requested, qperiapt_local_platform_string, qperiapt_message_a_application_context,
-    qperiapt_peer_app_platform_is_eligible, set_qperiapt_settings_requested,
-    validate_qperiapt_peer_capabilities,
+    qperiapt_peer_app_platform_is_eligible, qperiapt_runtime_admitted,
+    set_qperiapt_settings_requested, validate_qperiapt_peer_capabilities,
 };
 pub use security_policy::{
     ConnectionSecurityPolicy, ConnectionSecurityPolicyPublisher, LocalCryptoSuitePolicy,

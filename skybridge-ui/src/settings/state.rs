@@ -1195,7 +1195,7 @@ fn invalid_settings_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
 
-/// Optional additional WebRTC restriction. The manager intersects the selected suite with
+/// Exact desktop or additional WebRTC restriction. The manager intersects the selected suite with
 /// the current signed identity, admitted runtime, local policy and the peer offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1214,11 +1214,36 @@ impl WebRtcPqcSuite {
     }
 }
 
+/// A settings edit selects one complete policy. Existing stored profiles
+/// retain their own classic permissions and independent WebRTC restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopHandshakeMode {
+    Automatic,
+    Compatible,
+    Only(WebRtcPqcSuite),
+    ClassicOnly,
+}
+
+impl DesktopHandshakeMode {
+    pub fn available(self) -> bool {
+        match self {
+            Self::Automatic => [WebRtcPqcSuite::MlKem768, WebRtcPqcSuite::XWing]
+                .iter()
+                .any(|s| LocalCryptoSuitePolicy::runtime_supports_choice(s.suite_id())),
+            Self::Only(s) => LocalCryptoSuitePolicy::runtime_supports_choice(s.suite_id()),
+            Self::Compatible | Self::ClassicOnly => true,
+        }
+    }
+}
+
 /// Security settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecuritySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webrtc_suite: Option<WebRtcPqcSuite>,
+    /// An exact all-transport requirement, independent of a legacy WebRTC-only choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_pqc_suite: Option<WebRtcPqcSuite>,
     /// Enable post-quantum cryptography
     pub enable_pqc: bool,
     /// Prefer hybrid PQC (X-Wing)
@@ -1238,6 +1263,7 @@ impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
             webrtc_suite: None,
+            required_pqc_suite: None,
             enable_pqc: true,
             prefer_hybrid: true,
             prefer_qperiapt_beta: false,
@@ -1249,6 +1275,35 @@ impl Default for SecuritySettings {
 }
 
 impl SecuritySettings {
+    pub fn desktop_mode(&self) -> DesktopHandshakeMode {
+        use DesktopHandshakeMode::*;
+        if self.prefer_qperiapt_beta {
+            Only(WebRtcPqcSuite::QPeriaptAbi2)
+        } else if let Some(chosen) = self.required_pqc_suite {
+            Only(chosen)
+        } else if !self.enable_pqc {
+            ClassicOnly
+        } else if self.allow_classic_only {
+            Compatible
+        } else {
+            Automatic
+        }
+    }
+
+    pub fn set_desktop_mode(&mut self, mode: DesktopHandshakeMode) {
+        use DesktopHandshakeMode::*;
+        // Only a deliberate all-transport selection can replace the existing
+        // WebRTC-only choice. Never do this during load or provider failure.
+        self.enable_pqc = mode != ClassicOnly;
+        self.allow_classic_only = matches!(mode, Compatible | ClassicOnly);
+        self.prefer_qperiapt_beta = mode == Only(WebRtcPqcSuite::QPeriaptAbi2);
+        self.required_pqc_suite = match mode {
+            Only(suite) => Some(suite),
+            _ => None,
+        };
+        self.webrtc_suite = None;
+    }
+
     fn handshake_policy(&self) -> HandshakePolicy {
         if self.prefer_qperiapt_beta {
             return HandshakePolicy {
@@ -1283,6 +1338,13 @@ impl SecuritySettings {
         if self.prefer_qperiapt_beta {
             return LocalCryptoSuitePolicy::QPeriaptBetaOnly;
         }
+        if let Some(required) = self.required_pqc_suite {
+            return match required {
+                WebRtcPqcSuite::MlKem768 => LocalCryptoSuitePolicy::MlKemOnly,
+                WebRtcPqcSuite::XWing => LocalCryptoSuitePolicy::XWingOnly,
+                WebRtcPqcSuite::QPeriaptAbi2 => LocalCryptoSuitePolicy::QPeriaptBetaOnly,
+            };
+        }
         let preference = if self.prefer_hybrid {
             PqcSuitePreference::HybridFirst
         } else {
@@ -1315,10 +1377,22 @@ impl SecuritySettings {
     }
 
     pub fn exact_webrtc_suites(&self) -> Option<Vec<CryptoSuiteId>> {
-        self.webrtc_suite.map(|choice| vec![choice.suite_id()])
+        self.required_pqc_suite
+            .or(self.webrtc_suite)
+            .map(|choice| vec![choice.suite_id()])
     }
 
     fn validate(&self) -> Result<(), std::io::Error> {
+        if let Some(required) = self.required_pqc_suite
+            && (!self.enable_pqc
+                || self.allow_classic_only
+                || (required == WebRtcPqcSuite::QPeriaptAbi2) != self.prefer_qperiapt_beta
+                || self.webrtc_suite.is_some_and(|suite| suite != required))
+        {
+            return Err(invalid_settings_data(
+                "An exact desktop suite requires the same PQC policy on every transport",
+            ));
+        }
         if let Some(selected) = self.webrtc_suite
             && (!self.enable_pqc
                 || (selected == WebRtcPqcSuite::QPeriaptAbi2) != self.prefer_qperiapt_beta)
@@ -1758,6 +1832,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn desktop_handshake_mode_round_trips_and_restricts_every_transport() {
+        use super::{DesktopHandshakeMode::*, WebRtcPqcSuite::*};
+        let mut p = SecuritySettings::default();
+        assert_eq!(p.desktop_mode(), Compatible);
+        for suite in [QPeriaptAbi2, MlKem768, XWing] {
+            p.set_desktop_mode(Only(suite));
+            p.validate().unwrap();
+            let bytes = serde_json::to_vec(&p).unwrap();
+            let mut stored: SecuritySettings = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(stored.desktop_mode(), Only(suite));
+            let applied = stored.connection_security_policy();
+            assert!(applied.handshake.require_pqc);
+            assert!(!applied.handshake.allow_classic_fallback);
+            assert_eq!(
+                applied
+                    .local_crypto_suite_policy
+                    .control_path_suite_allowlist(),
+                [suite.suite_id()]
+            );
+            assert_eq!(stored.exact_webrtc_suites(), Some(vec![suite.suite_id()]));
+            stored.allow_classic_only = true;
+            assert!(stored.validate().is_err());
+            stored.allow_classic_only = false;
+            stored.webrtc_suite = Some(if suite == MlKem768 { XWing } else { MlKem768 });
+            assert!(stored.validate().is_err());
+        }
+        p.set_desktop_mode(Automatic);
+        assert!(p.connection_security_policy().handshake.require_pqc);
+        assert_eq!(p.exact_webrtc_suites(), None);
+        p.set_desktop_mode(Compatible);
+        assert!(
+            p.connection_security_policy()
+                .handshake
+                .allow_classic_fallback
+        );
+        p.set_desktop_mode(ClassicOnly);
+        assert!(
+            !p.connection_security_policy()
+                .local_crypto_suite_policy
+                .allows_pqc()
+        );
+        p.validate().unwrap();
     }
 
     #[test]

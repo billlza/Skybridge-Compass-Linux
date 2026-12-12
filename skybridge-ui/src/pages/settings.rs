@@ -264,6 +264,12 @@ impl SettingsPage {
         let session_audio_label = session_audio_label(settings);
         let post_quantum_policy = if settings.security.prefer_qperiapt_beta {
             "Require Q-Periapt ABI2 beta; no fallback"
+        } else if let Some(suite) = settings.security.required_pqc_suite {
+            match suite {
+                crate::WebRtcPqcSuite::XWing => "X-Wing only",
+                crate::WebRtcPqcSuite::MlKem768 => "ML-KEM-768 only",
+                crate::WebRtcPqcSuite::QPeriaptAbi2 => "Q-Periapt ABI2 only",
+            }
         } else if !settings.security.enable_pqc {
             "Classic only"
         } else if settings.security.allow_classic_only {

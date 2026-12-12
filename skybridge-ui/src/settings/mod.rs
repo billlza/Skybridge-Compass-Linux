@@ -11,7 +11,7 @@ mod monitor;
 pub use monitor::{MonitorChart, MonitorSettings, SamplingPrecision};
 mod state;
 pub use interface::InterfacePreferences;
-pub use state::WebRtcPqcSuite;
+pub use state::{DesktopHandshakeMode, WebRtcPqcSuite};
 
 pub use state::{
     AppSettings, AppearanceMode, AppearanceSettings, ClipboardPolicy, DeploymentProfile,
