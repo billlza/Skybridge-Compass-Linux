@@ -7,6 +7,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod picker;
 #[cfg(target_os = "linux")]
 mod share;
 mod workspace;
@@ -208,19 +209,7 @@ impl Controller {
             )
             .into());
         }
-        let targets: Vec<_> = backend
-            .devices
-            .borrow()
-            .iter()
-            .filter(|d| has_route(d))
-            .flat_map(|device| {
-                device
-                    .remote_addresses
-                    .iter()
-                    .map(move |address| (device.clone(), *address))
-            })
-            .take(64)
-            .collect();
+        let targets = picker::candidates(&backend.devices.borrow());
         if targets.is_empty() {
             return Err(tr(
                 "附近暂无远程桌面。",
@@ -229,13 +218,6 @@ impl Controller {
             )
             .into());
         }
-        let names = gtk::StringList::new(&[]);
-        for (peer, address) in &targets {
-            names.append(&format!("{} · {address}", label(peer)));
-        }
-        let select = gtk::DropDown::new(Some(names), None::<gtk::Expression>);
-        select.set_hexpand(true);
-        select.set_enable_search(true);
         let clipboard = gtk::CheckButton::with_label(tr(
             "控制期间双向共享新复制的文字和图片",
             "Share new text and images while in control",
@@ -243,8 +225,6 @@ impl Controller {
         ));
         clipboard.set_sensitive(clipboard_allowed(&settings));
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        fields.append(&select);
-        fields.append(&clipboard);
         let sound = gtk::CheckButton::with_label(tr(
             "请求对方的系统声音",
             "Request system audio from the host",
@@ -258,15 +238,6 @@ impl Controller {
                 "先に設定で音声転送を有効にしてください",
             )));
         }
-        fields.append(&sound);
-        select.connect_selected_notify({
-            let clipboard = clipboard.clone();
-            let sound = sound.clone();
-            move |_| {
-                clipboard.set_active(false);
-                sound.set_active(false);
-            }
-        });
         let dialog=adw::AlertDialog::builder()
             .heading(tr("查看已配对设备","View a paired desktop","ペアリング済みの画面を表示"))
             .body(tr("仅可连接已核验的设备。对方会看到你的账号和设备名称，并决定是否允许查看或控制。",
@@ -277,6 +248,7 @@ impl Controller {
         dialog.add_response("view", tr("请求查看", "Request screen", "画面を要求"));
         dialog.set_close_response("cancel");
         dialog.set_default_response(Some("cancel"));
+        let picker = picker::Picker::install(targets, &fields, &dialog, &clipboard, &sound);
         if dialog.choose_future(Some(&parent)).await.as_str() != "view" {
             return Ok(());
         }
@@ -288,14 +260,12 @@ impl Controller {
             )
             .into());
         }
-        let (device, address) = targets
-            .get(select.selected() as usize)
-            .ok_or("no desktop selected")?;
+        let (device, address) = picker.selection().ok_or("no desktop selected")?;
         if backend
             .devices
             .borrow()
             .iter()
-            .filter(|peer| same_choice(peer, device, *address))
+            .filter(|peer| same_choice(peer, device, address))
             .count()
             != 1
         {
@@ -316,7 +286,7 @@ impl Controller {
             .devices
             .borrow()
             .iter()
-            .filter(|candidate| same_choice(candidate, device, *address))
+            .filter(|candidate| same_choice(candidate, device, address))
             .count()
             != 1
         {
@@ -331,7 +301,7 @@ impl Controller {
         identity.device_name = Some(backend.settings.require_current()?.device.name);
         self.connect(Selection {
             device: device.clone(),
-            address: *address,
+            address,
             identity,
             clipboard: clipboard.is_active(),
             sound: sound.is_active(),
