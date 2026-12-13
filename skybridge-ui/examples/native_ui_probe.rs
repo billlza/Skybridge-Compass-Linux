@@ -51,6 +51,81 @@ fn resolved_family(label: &gtk::Label) -> Result<String, Box<dyn std::error::Err
         .to_string())
 }
 
+fn check_presentation_preferences() -> Result<(), Box<dyn std::error::Error>> {
+    use skybridge_ui::{LogLevel, PerformanceMode, utils::localized_text as tr};
+    let initial = AppSettings::default();
+    let page = SettingsPage::new(&initial)?;
+    let controls = descendants(page.widget.upcast_ref());
+    let picker = |text: &str| {
+        controls
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>())
+            .find(|label| label.text().as_str() == text)
+            .and_then(|label| label.next_sibling())
+            .and_then(|w| w.downcast::<gtk::DropDown>().ok())
+    };
+    let level = picker(tr("日志级别", "Log level", "ログレベル")).ok_or("missing log level")?;
+    let mode = picker(tr(
+        "背景性能模式",
+        "Background performance",
+        "背景のパフォーマンス",
+    ))
+    .ok_or("missing performance selector")?;
+    let detailed = controls
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::CheckButton>())
+        .find(|button| {
+            button.label().as_deref() == Some(tr("启用详细日志", "Detailed logging", "詳細ログ"))
+        })
+        .ok_or("missing detail toggle")?;
+    let settings = Rc::new(RefCell::new(initial));
+    let current = settings.clone();
+    let rejected = Rc::new(Cell::new(0u8));
+    let failures = rejected.clone();
+    page.connect_settings_changed(move |change| {
+        if matches!(
+            change,
+            SettingsChange::PerformanceMode(PerformanceMode::Extreme)
+        ) {
+            failures.set(failures.get() + 1);
+            return Err("Test profile is read-only".into());
+        }
+        change.apply(&mut current.borrow_mut())
+    });
+    assert_eq!(level.selected(), 2);
+    assert_eq!(mode.selected(), 1);
+    assert!(!detailed.is_active());
+    level.set_selected(1);
+    detailed.set_active(true);
+    assert_eq!(settings.borrow().developer.log_level, LogLevel::Warn);
+    assert_eq!(
+        settings.borrow().developer.effective_log_level(),
+        LogLevel::Debug
+    );
+    detailed.set_active(false);
+    assert_eq!(
+        settings.borrow().developer.effective_log_level(),
+        LogLevel::Warn
+    );
+    assert_eq!(level.selected(), 1);
+    mode.set_selected(2);
+    assert_eq!(
+        settings.borrow().appearance.performance_mode,
+        PerformanceMode::PowerSaving
+    );
+    mode.set_selected(0);
+    assert_eq!(mode.selected(), 2);
+    assert_eq!(rejected.get(), 1);
+    assert_eq!(
+        settings.borrow().appearance.performance_mode,
+        PerformanceMode::PowerSaving
+    );
+    println!(
+        "PRESENTATION_VERIFIED: separate diagnostic threshold, background rate and rollback on failed edit"
+    );
+    Ok(())
+}
+
 fn check_webrtc_picker() -> Result<(), Box<dyn std::error::Error>> {
     use skybridge_ui::{DesktopHandshakeMode::*, WebRtcPqcSuite::*};
     let mut original = AppSettings::default();
@@ -550,6 +625,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .all(|w| w.is_visible())
     );
     check_webrtc_picker()?;
+    check_presentation_preferences()?;
     let settings = AppSettings::default();
     let settings_page = SettingsPage::new(&settings)?;
     let controls = descendants(settings_page.widget.upcast_ref());

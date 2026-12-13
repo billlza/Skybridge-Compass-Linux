@@ -1,4 +1,5 @@
 //! Desktop wallpaper layer underneath the dashboard weather and controls.
+use super::cadence::ScenePacer;
 use crate::settings::{AppearanceSettings, WallpaperTheme};
 use gtk4::{self as gtk, cairo, glib, prelude::*};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     f64::consts::TAU,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub struct Wallpaper {
@@ -20,6 +21,7 @@ pub struct Wallpaper {
 struct State {
     theme: Cell<WallpaperTheme>,
     animated: Cell<bool>,
+    pacing: ScenePacer,
     covered: Cell<bool>,
     elapsed: Cell<f64>,
 }
@@ -220,6 +222,7 @@ impl Wallpaper {
         let state = Rc::new(State {
             theme: Cell::new(WallpaperTheme::StarryNight),
             animated: Cell::new(true),
+            pacing: ScenePacer::new(crate::PerformanceMode::default(), Instant::now()),
             covered: Cell::new(false),
             elapsed: Cell::new(0.),
         });
@@ -265,6 +268,9 @@ impl Wallpaper {
         self.drawing.set_visible(!custom);
         self.state.theme.set(appearance.wallpaper);
         self.state.animated.set(appearance.animations);
+        self.state
+            .pacing
+            .set_mode(appearance.performance_mode, Instant::now());
         self.schedule();
         self.drawing.queue_draw();
         Ok(())
@@ -292,7 +298,7 @@ impl Wallpaper {
                 return glib::ControlFlow::Break;
             };
             let now = Instant::now();
-            if now.duration_since(previous.get()) < Duration::from_millis(66) {
+            if !s.pacing.due(now) {
                 return glib::ControlFlow::Continue;
             }
             let delta = (now - previous.get()).as_secs_f64().min(0.1);

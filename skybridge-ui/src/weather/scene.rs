@@ -2,6 +2,7 @@ use super::{
     WeatherKind,
     renderer::{Layers, Renderer, Request},
 };
+use crate::theme::cadence::ScenePacer;
 use crate::utils::localized_text as tr;
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use std::{
@@ -59,7 +60,7 @@ struct SceneState {
     last_animation: Cell<Option<bool>>,
     generation: Cell<u64>,
     epoch: Cell<Instant>,
-    next: Cell<Instant>,
+    pacing: ScenePacer,
     worker: RefCell<Option<Worker>>,
     failed: Cell<bool>,
     quality: Cell<f32>,
@@ -236,7 +237,7 @@ impl WeatherScene {
             last_animation: Cell::new(None),
             generation: Cell::new(0),
             epoch: Cell::new(Instant::now()),
-            next: Cell::new(Instant::now()),
+            pacing: ScenePacer::new(crate::PerformanceMode::default(), Instant::now()),
             worker: RefCell::new(None),
             failed: Cell::new(false),
             quality: Cell::new(1.),
@@ -301,7 +302,7 @@ impl WeatherScene {
                 return glib::ControlFlow::Break;
             };
             let now = Instant::now();
-            if !s.failed.get() && now >= s.next.get() {
+            if !s.failed.get() && s.pacing.due(now) {
                 let frame = || -> Result<(), String> {
                     let mut worker = s.worker.borrow_mut();
                     if worker.is_none() {
@@ -404,7 +405,6 @@ impl WeatherScene {
                     }
                     msg.set_visible(true);
                 }
-                s.next.set(now + Duration::from_millis(40));
             }
             glib::ControlFlow::Continue
         });
@@ -414,6 +414,9 @@ impl WeatherScene {
         &self,
         appearance: &crate::settings::AppearanceSettings,
     ) -> Result<(), String> {
+        self.state
+            .pacing
+            .set_mode(appearance.performance_mode, Instant::now());
         let animation_changed =
             self.state.animations.replace(appearance.animations) != appearance.animations;
         let glass_changed = self.state.glass_effects.replace(appearance.glass) != appearance.glass;

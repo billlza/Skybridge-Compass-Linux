@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tracing::{Level, info};
-use tracing_subscriber::FmtSubscriber;
+use tracing::info;
+use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, reload};
 
 mod account_avatar;
 #[cfg(feature = "webrtc")]
@@ -160,11 +160,11 @@ struct AppRuntimeOwner {
 }
 
 impl AppRuntimeOwner {
-    fn new(runtime: tokio::runtime::Runtime, initial_settings: AppSettings) -> Self {
+    fn new(runtime: tokio::runtime::Runtime, settings: RuntimeSettings) -> Self {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             runtime: Arc::new(runtime),
-            settings: RuntimeSettings::new(initial_settings),
+            settings,
             shutdown_tx,
             service_task: Mutex::new(None),
             activation_claimed: AtomicBool::new(false),
@@ -276,6 +276,8 @@ fn should_minimize_window_to_tray(settings: &AppSettings, tray_available: bool) 
 #[derive(Clone)]
 struct RuntimeSettings {
     state: Arc<RwLock<RuntimeSettingsState>>,
+    diagnostics: tracing::Dispatch,
+    log_filter: reload::Handle<LevelFilter, tracing_subscriber::Registry>,
     validation: tokio::sync::watch::Sender<Option<String>>,
 }
 
@@ -290,9 +292,27 @@ struct RuntimeSettingsState {
 }
 
 impl RuntimeSettings {
+    fn log_level(settings: &AppSettings) -> LevelFilter {
+        match settings.developer.effective_log_level() {
+            LogLevel::Error => LevelFilter::ERROR,
+            LogLevel::Warn => LevelFilter::WARN,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Trace => LevelFilter::TRACE,
+        }
+    }
+
     fn new(initial: AppSettings) -> Self {
         let (validation, _) = tokio::sync::watch::channel(None);
+        let (layer, log_filter) = reload::Layer::new(Self::log_level(&initial));
+        let diagnostics = tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(layer)
+                .with(tracing_subscriber::fmt::layer()),
+        );
         Self {
+            diagnostics,
+            log_filter,
             state: Arc::new(RwLock::new(RuntimeSettingsState {
                 #[cfg(feature = "webrtc")]
                 desktop_audio_revoked: tokio::sync::watch::channel(()).0,
@@ -383,6 +403,14 @@ impl RuntimeSettings {
             .state
             .write()
             .map_err(|_| "runtime settings state was poisoned".to_string())?;
+        // A confirmed UI change and a validated settings reload share this path.
+        // Keep the previous level if a new profile could not be parsed or saved.
+        let level = Self::log_level(&settings);
+        if Self::log_level(&state.last_valid) != level {
+            self.log_filter
+                .reload(level)
+                .map_err(|err| format!("could not update the desktop log filter: {err}"))?;
+        }
         #[cfg(feature = "webrtc")]
         if !settings.remote_desktop.allows_desktop_audio() {
             state.desktop_audio_revoked.send_replace(());
@@ -7016,17 +7044,10 @@ fn main() -> glib::ExitCode {
         eprintln!("invalid effective application settings: {error}");
         return glib::ExitCode::FAILURE;
     }
-    let log_level = match initial_settings.developer.log_level {
-        LogLevel::Error => Level::ERROR,
-        LogLevel::Warn => Level::WARN,
-        LogLevel::Info => Level::INFO,
-        LogLevel::Debug => Level::DEBUG,
-        LogLevel::Trace => Level::TRACE,
-    };
-
-    // Initialize logging
-    let subscriber = FmtSubscriber::builder().with_max_level(log_level).finish();
-    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+    let runtime_settings = RuntimeSettings::new(initial_settings);
+    if let Err(error) =
+        tracing::dispatcher::set_global_default(runtime_settings.diagnostics.clone())
+    {
         eprintln!("failed to initialize application logging: {error}");
         return glib::ExitCode::FAILURE;
     }
@@ -7073,7 +7094,7 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
-    let runtime_owner = Arc::new(AppRuntimeOwner::new(runtime, initial_settings));
+    let runtime_owner = Arc::new(AppRuntimeOwner::new(runtime, runtime_settings));
 
     // Initialize libadwaita
     let mut app_builder = adw::Application::builder().application_id(APP_ID);
@@ -15384,7 +15405,10 @@ mod webrtc_security_tests {
             .enable_all()
             .build()
             .expect("test runtime");
-        let owner = Arc::new(AppRuntimeOwner::new(runtime, AppSettings::default()));
+        let owner = Arc::new(AppRuntimeOwner::new(
+            runtime,
+            RuntimeSettings::new(AppSettings::default()),
+        ));
         assert!(owner.try_claim_activation());
         assert!(!owner.try_claim_activation());
         let mut shutdown = owner.subscribe_shutdown();
@@ -15411,7 +15435,10 @@ mod webrtc_security_tests {
             .enable_all()
             .build()
             .expect("test runtime");
-        let owner = Arc::new(AppRuntimeOwner::new(runtime, AppSettings::default()));
+        let owner = Arc::new(AppRuntimeOwner::new(
+            runtime,
+            RuntimeSettings::new(AppSettings::default()),
+        ));
         let mut shutdown = owner.subscribe_shutdown();
         let first = owner.runtime().spawn(async move {
             wait_for_service_shutdown(&mut shutdown).await;
@@ -15440,7 +15467,10 @@ mod webrtc_security_tests {
             .enable_all()
             .build()
             .expect("test runtime");
-        let owner = Arc::new(AppRuntimeOwner::new(runtime, AppSettings::default()));
+        let owner = Arc::new(AppRuntimeOwner::new(
+            runtime,
+            RuntimeSettings::new(AppSettings::default()),
+        ));
         let task = owner
             .runtime()
             .spawn(async { Err("injected cleanup failure".to_string()) });
@@ -17294,6 +17324,48 @@ mod webrtc_security_tests {
         );
         assert!(!liveness.accept_pong(ping, refreshed));
         assert!(liveness.issue_ping().is_some());
+    }
+}
+
+#[cfg(test)]
+mod desktop_logging_tests {
+    use super::*;
+
+    #[test]
+    fn live_log_threshold_follows_only_published_settings() {
+        let mut next = AppSettings::default();
+        next.developer.log_level = LogLevel::Warn;
+        let settings = RuntimeSettings::new(next.clone());
+        // Keep the same dispatcher active during both reloads and emits.
+        // Tracing rebuilds the callsite cache inside reload(), before the next event.
+        let _dispatcher = tracing::dispatcher::set_default(&settings.diagnostics);
+        let active = || {
+            [
+                tracing::enabled!(tracing::Level::ERROR),
+                tracing::enabled!(tracing::Level::WARN),
+                tracing::enabled!(tracing::Level::INFO),
+                tracing::enabled!(tracing::Level::DEBUG),
+                tracing::enabled!(tracing::Level::TRACE),
+            ]
+        };
+        assert_eq!(active(), [true, true, false, false, false]);
+        next.developer.verbose_logging = true;
+        assert_eq!(active(), [true, true, false, false, false]);
+        settings.publish_valid(next.clone()).unwrap();
+        assert_eq!(active(), [true, true, true, true, false]);
+        next.developer.log_level = LogLevel::Error;
+        settings.publish_valid(next.clone()).unwrap();
+        assert_eq!(active(), [true, true, true, true, false]);
+        next.developer.verbose_logging = false;
+        settings.publish_valid(next.clone()).unwrap();
+        assert_eq!(active(), [true, false, false, false, false]);
+        settings
+            .publish_invalid(&std::io::Error::other("Unreadable profile"))
+            .unwrap();
+        assert_eq!(active(), [true, false, false, false, false]);
+        next.developer.log_level = LogLevel::Trace;
+        settings.publish_valid(next).unwrap();
+        assert_eq!(active(), [true; 5]);
     }
 }
 

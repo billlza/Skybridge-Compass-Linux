@@ -15,6 +15,6 @@ pub use state::{DesktopHandshakeMode, WebRtcPqcSuite};
 
 pub use state::{
     AppSettings, AppearanceMode, AppearanceSettings, ClipboardPolicy, DeploymentProfile,
-    DeveloperSettings, HudCorner, InterfaceLanguage, LogLevel, NetworkSettings,
+    DeveloperSettings, HudCorner, InterfaceLanguage, LogLevel, NetworkSettings, PerformanceMode,
     RemoteDesktopSettings, SecuritySettings, TransferSettings, VideoResolution, WallpaperTheme,
 };

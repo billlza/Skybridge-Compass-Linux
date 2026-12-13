@@ -148,6 +148,25 @@ pub enum InterfaceLanguage {
     Japanese,
 }
 
+/// Wallpaper and weather cadence. Remote desktop video has its own negotiated rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerformanceMode {
+    Extreme,
+    #[default]
+    Balanced,
+    PowerSaving,
+}
+
+impl PerformanceMode {
+    pub const fn frame_target(self) -> u32 {
+        match self {
+            Self::Extreme => 60,
+            Self::Balanced => 30,
+            Self::PowerSaving => 15,
+        }
+    }
+}
+
 /// Missing fields in existing preferences use the same defaults as the Mac.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -173,6 +192,7 @@ pub struct AppearanceSettings {
     pub mode: AppearanceMode,
     pub wallpaper: WallpaperTheme,
     pub animations: bool,
+    pub performance_mode: PerformanceMode,
     pub glass: bool,
     pub background_image: Option<PathBuf>,
 }
@@ -200,6 +220,7 @@ impl Default for AppearanceSettings {
             mode: AppearanceMode::System,
             wallpaper: WallpaperTheme::StarryNight,
             animations: true,
+            performance_mode: PerformanceMode::default(),
             glass: true,
             background_image: None,
         }
@@ -1781,6 +1802,8 @@ pub struct DeveloperSettings {
     pub hud_fps: bool,
     pub hud_memory: bool,
     pub hud_corner: HudCorner,
+    /// Detailed diagnostics override the live threshold without replacing the selected level.
+    pub verbose_logging: bool,
     /// Log verbosity level
     #[serde(default)]
     pub log_level: LogLevel,
@@ -1796,7 +1819,18 @@ impl Default for DeveloperSettings {
             hud_fps: true,
             hud_memory: true,
             hud_corner: HudCorner::default(),
-            log_level: LogLevel::Debug,
+            verbose_logging: false,
+            log_level: LogLevel::default(),
+        }
+    }
+}
+
+impl DeveloperSettings {
+    pub fn effective_log_level(&self) -> LogLevel {
+        if self.verbose_logging {
+            LogLevel::Debug
+        } else {
+            self.log_level
         }
     }
 }
@@ -1809,9 +1843,9 @@ pub enum LogLevel {
     /// Warning and error
     Warn,
     /// Info, warning, and error
+    #[default]
     Info,
     /// Debug logging
-    #[default]
     Debug,
     /// Trace logging
     Trace,

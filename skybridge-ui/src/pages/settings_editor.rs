@@ -35,6 +35,7 @@ pub enum SettingsChange {
     CompactMode(bool),
     Accent(Option<[u8; 3]>),
     LogLevel(crate::settings::LogLevel),
+    PerformanceMode(crate::settings::PerformanceMode),
     TopBarLocation(bool),
     TopBarSpeed(bool),
     TopBarLatency(bool),
@@ -292,6 +293,7 @@ impl SettingsChange {
             Self::Accent(v) => settings.appearance.accent = *v,
             Self::CompactMode(v) => settings.appearance.compact_mode = *v,
             Self::LogLevel(v) => settings.developer.log_level = *v,
+            Self::PerformanceMode(v) => settings.appearance.performance_mode = *v,
             Self::TopBarLocation(v) => settings.appearance.top_bar_location = *v,
             Self::TopBarSpeed(v) => settings.appearance.top_bar_speed = *v,
             Self::TopBarLatency(v) => settings.appearance.top_bar_latency = *v,
@@ -403,13 +405,7 @@ impl SettingsChange {
                 settings.security.webrtc_suite = *next;
             }
             Self::NetworkStageLog(v) => settings.developer.save_network_stages = *v,
-            Self::VerboseLogging(value) => {
-                settings.developer.log_level = if *value {
-                    crate::LogLevel::Debug
-                } else {
-                    crate::LogLevel::Info
-                };
-            }
+            Self::VerboseLogging(value) => settings.developer.verbose_logging = *value,
             Self::ResetMonitoring => settings.monitoring = Default::default(),
             Self::MonitorRealtime(v) => settings.monitoring.realtime = *v,
             Self::MonitorInterval(v) => settings.monitoring.interval_seconds = *v,
@@ -2379,15 +2375,8 @@ pub(super) fn build(
     }
     check(
         &debug,
-        tr(
-            "启用详细日志（重启后生效）",
-            "Detailed logging (after restart)",
-            "詳細ログ（再起動後に適用）",
-        ),
-        matches!(
-            settings.developer.log_level,
-            crate::LogLevel::Debug | crate::LogLevel::Trace
-        ),
+        tr("启用详细日志", "Detailed logging", "詳細ログ"),
+        settings.developer.verbose_logging,
         SettingsChange::VerboseLogging,
         handler,
         &status,
@@ -2431,11 +2420,7 @@ pub(super) fn build(
     );
     choice(
         &debug,
-        tr(
-            "日志级别（重启后生效）",
-            "Log level (after restart)",
-            "ログレベル（再起動後）",
-        ),
+        tr("日志级别", "Log level", "ログレベル"),
         settings.developer.log_level,
         log_levels,
         SettingsChange::LogLevel,
@@ -2446,6 +2431,32 @@ pub(super) fn build(
         &advanced,
         tr("性能优化", "Performance", "パフォーマンス"),
         true,
+    );
+    use crate::PerformanceMode;
+    choice(
+        &performance,
+        tr(
+            "背景性能模式",
+            "Background performance",
+            "背景のパフォーマンス",
+        ),
+        settings.appearance.performance_mode,
+        [
+            (PerformanceMode::Extreme, tr("极致", "High", "高性能")),
+            (
+                PerformanceMode::Balanced,
+                tr("平衡", "Balanced", "バランス"),
+            ),
+            (
+                PerformanceMode::PowerSaving,
+                tr("节能", "Power saving", "省電力"),
+            ),
+        ]
+        .map(|(mode, label)| (mode, format!("{label} · {} FPS", mode.frame_target())))
+        .into(),
+        SettingsChange::PerformanceMode,
+        handler,
+        &status,
     );
     check(
         &performance,
@@ -3056,6 +3067,80 @@ fn build_monitor_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbose_switch_preserves_the_selected_log_level() {
+        let mut settings = AppSettings::default();
+        SettingsChange::LogLevel(crate::LogLevel::Warn)
+            .apply(&mut settings)
+            .unwrap();
+        SettingsChange::VerboseLogging(true)
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(settings.developer.log_level, crate::LogLevel::Warn);
+        assert_eq!(
+            settings.developer.effective_log_level(),
+            crate::LogLevel::Debug
+        );
+        SettingsChange::VerboseLogging(false)
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(
+            settings.developer.effective_log_level(),
+            crate::LogLevel::Warn
+        );
+        assert_eq!(settings.developer.log_level, crate::LogLevel::Warn);
+    }
+
+    #[test]
+    fn appearance_and_logging_survive_reopening_without_changing_stream_preferences() {
+        let mut settings = AppSettings::default();
+        let video = settings.remote_desktop.framerate;
+        assert_eq!(
+            settings.appearance.performance_mode,
+            crate::PerformanceMode::Balanced
+        );
+        assert_eq!(
+            settings.developer.effective_log_level(),
+            crate::LogLevel::Info
+        );
+        SettingsChange::PerformanceMode(crate::PerformanceMode::PowerSaving)
+            .apply(&mut settings)
+            .unwrap();
+        SettingsChange::VerboseLogging(true)
+            .apply(&mut settings)
+            .unwrap();
+        SettingsChange::LogLevel(crate::LogLevel::Error)
+            .apply(&mut settings)
+            .unwrap();
+        let mut stored = serde_json::to_value(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(restored.remote_desktop.framerate, video);
+        assert_eq!(restored.appearance.performance_mode.frame_target(), 15);
+        assert_eq!(restored.developer.log_level, crate::LogLevel::Error);
+        assert_eq!(
+            restored.developer.effective_log_level(),
+            crate::LogLevel::Debug
+        );
+
+        stored["appearance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("performance_mode")
+            .unwrap();
+        stored["developer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("verbose_logging")
+            .unwrap();
+        let legacy: AppSettings = serde_json::from_value(stored).unwrap();
+        assert_eq!(legacy.appearance.performance_mode.frame_target(), 30);
+        assert_eq!(
+            legacy.developer.effective_log_level(),
+            crate::LogLevel::Error
+        );
+    }
+
     #[test]
     fn udp_is_independent_of_local_sharing_files_and_the_saved_audio_profile() {
         use skybridge_core::media::AudioMode;

@@ -5,6 +5,7 @@
 //! icons and pointer coordinates. GTK retains its native font and accessibility settings.
 //! The fixed-size screenshot scenes continue to render at their specified logical size.
 
+pub(crate) mod cadence;
 mod viewport;
 pub mod wallpaper;
 

@@ -23,6 +23,12 @@ Ubuntu 20.04 and 21 can use the compatibility package and X25519 with Ed25519 wh
   key schedule and packet layout verified byte-for-byte against the Apple implementation
 - **Supabase-backed authentication** with explicit local identity persistence
 
+### Desktop performance and diagnostics
+
+Under **Settings → Advanced**, choose a background target of 60, 30 or 15 FPS. This controls wallpaper and weather drawing. The display refresh rate and available rendering time also limit the delivered frame rate. System reduced motion and the app's animation switch take priority. Remote desktop video keeps its own negotiated rate.
+
+**Detailed logging** selects Debug immediately. Disable it to restore the selected log level. The saved level and this override stay local when desktop preferences are exported. New profiles start at Info.
+
 ### Audio reception
 
 Choose an output and enable reception before starting a stream from an approved

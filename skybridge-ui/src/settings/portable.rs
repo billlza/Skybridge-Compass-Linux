@@ -121,6 +121,8 @@ struct DesktopDocument {
     video: Video,
     monitor: Monitor,
     performance: Performance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background_performance: Option<super::PerformanceMode>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -149,6 +151,7 @@ impl PortablePreferences {
             video: Video::capture(&s.remote_desktop),
             monitor: Monitor::capture(&s.monitoring),
             performance: Performance::capture(&s.developer),
+            background_performance: Some(s.appearance.performance_mode),
         })))
     }
     pub fn apply(&self, target: &mut AppSettings) -> Result<(), String> {
@@ -167,6 +170,9 @@ impl PortablePreferences {
                 doc.video.apply(&mut next.remote_desktop);
                 doc.monitor.apply(&mut next.monitoring);
                 doc.performance.apply(&mut next.developer);
+                if let Some(mode) = doc.background_performance {
+                    next.appearance.performance_mode = mode;
+                }
             }
         }
         next.validate().map_err(|e| e.to_string())?;
@@ -177,6 +183,33 @@ impl PortablePreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_export_has_a_scene_rate_without_enabling_diagnostics() {
+        use crate::PerformanceMode;
+        let mut source = AppSettings::default();
+        source.appearance.performance_mode = PerformanceMode::Extreme;
+        source.developer.verbose_logging = true;
+        let mut json = serde_json::to_value(PortablePreferences::capture(&source)).unwrap();
+        let mut local = AppSettings::default();
+        let imported: PortablePreferences = serde_json::from_value(json.clone()).unwrap();
+        imported.apply(&mut local).unwrap();
+        assert_eq!(local.appearance.performance_mode, PerformanceMode::Extreme);
+        assert!(!local.developer.verbose_logging);
+        json.as_object_mut()
+            .unwrap()
+            .remove("background_performance")
+            .unwrap();
+        local.appearance.performance_mode = PerformanceMode::PowerSaving;
+        let legacy: PortablePreferences = serde_json::from_value(json.clone()).unwrap();
+        legacy.apply(&mut local).unwrap();
+        assert_eq!(
+            local.appearance.performance_mode,
+            PerformanceMode::PowerSaving
+        );
+        json["background_performance"] = "unsupported".into();
+        assert!(serde_json::from_value::<PortablePreferences>(json).is_err());
+    }
     #[test]
     fn portable_groups_roundtrip_without_credentials_permissions_scan_or_trust_policy() {
         let mut source = AppSettings::default();
