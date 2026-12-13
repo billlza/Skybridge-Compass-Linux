@@ -39,73 +39,97 @@ pub struct CrossNetworkFileTransferMessage {
 
     // Peer info (optional, used for UI/logging)
     /// Optional authenticated sender device identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_device_id: Option<String>,
     /// Optional sender display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
 
     // Metadata
     /// Leaf file name from metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
     /// Declared full file size in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_size: Option<i64>,
     /// Declared raw bytes per chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<i32>,
     /// Declared number of chunks.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_chunks: Option<i32>,
     /// Optional MIME type supplied for presentation.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
 
     // Chunk
     /// Zero-based chunk index.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_index: Option<i32>,
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
     /// Canonical base64-decoded chunk bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_data: Option<Vec<u8>>,
     /// SHA-256 of `chunk_data`, encoded as Swift-compatible base64 in JSON.
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_sha256: Option<Vec<u8>>,
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
     /// Optional authenticated-encryption nonce for the chunk payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<Vec<u8>>,
     /// Uncompressed/raw size in bytes (used for progress/offset; optional for compatibility).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_size: Option<i32>,
     /// Receiver-reported cumulative raw byte count.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub received_bytes: Option<i64>,
 
     /// Negotiated payload-encryption label.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption: Option<String>,
 
     /// Full-file SHA-256 supplied by the sender on completion.
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<Vec<u8>>,
 
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
     /// Optional Merkle root for chunk-set verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub merkle_root: Option<Vec<u8>>,
     #[serde(default)]
     #[serde(with = "super::serde_bytes_flex::opt_canonical_base64")]
     /// Signature over the Merkle root.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub merkle_root_signature: Option<Vec<u8>>,
     /// Protocol signing algorithm used for the Merkle-root signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub merkle_root_signature_alg: Option<String>,
     /// Chunk indices requested for retransmission.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_chunks: Option<Vec<i32>>,
     /// Optional directory/batch transfer identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
     /// Zero-based entry index within a batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_index: Option<i32>,
     /// Declared number of entries in a batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_total: Option<i32>,
     /// Sanitized relative path for directory transfers.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_path: Option<String>,
 
     // Error/cancel
     /// Human-readable cancel or error detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
@@ -304,6 +328,44 @@ impl FileResponseExpectation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_file_fields_are_omitted_and_present_payloads_round_trip() {
+        let mut msg =
+            CrossNetworkFileTransferMessage::new(CrossNetworkFileTransferOp::Metadata, "t".into());
+        msg.file_name = Some("room.bin".into());
+        msg.file_size = Some(7);
+        msg.chunk_size = Some(64 * 1024);
+        msg.total_chunks = Some(1);
+        msg.sender_device_id = Some("sender".into());
+        let body = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "version": 1, "op": "metadata", "transferId": "t",
+                "fileName": "room.bin", "fileSize": 7, "chunkSize": 65536,
+                "totalChunks": 1, "senderDeviceId": "sender",
+            })
+        );
+        let mut ack =
+            CrossNetworkFileTransferMessage::new(CrossNetworkFileTransferOp::ChunkAck, "t".into());
+        ack.chunk_index = Some(0);
+        ack.received_bytes = Some(7);
+        assert_eq!(
+            serde_json::to_value(&ack).unwrap(),
+            serde_json::json!({
+                "version":1,"op":"chunkAck","transferId":"t","chunkIndex":0,"receivedBytes":7
+            })
+        );
+        let old = r#"{"version":1,"op":"chunk","transferId":"t","chunkIndex":0,"chunkData":"AQID","fileSha256":null,"nonce":null}"#;
+        let received: CrossNetworkFileTransferMessage = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(received).unwrap(),
+            serde_json::json!({
+                "version":1,"op":"chunk","transferId":"t","chunkIndex":0,"chunkData":"AQID"
+            })
+        );
+    }
 
     #[test]
     fn only_a_bound_explicit_rejection_settles_a_missing_final_receipt() {

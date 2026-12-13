@@ -388,7 +388,8 @@ impl SessionFiles {
             completion,
         } = request;
         let id = uuid::Uuid::new_v4().to_string();
-        let (sender, mut responses) = mpsc::channel(2);
+        let (sender, inbox) = mpsc::channel(CHUNK_ATTEMPTS);
+        let mut responses = FileReceipts::new(inbox);
         let admitted = {
             let mut routes = self.routes.lock();
             if routes.active.len() >= 4 {
@@ -458,12 +459,6 @@ impl SessionFiles {
                     .map_err(|error| format!("selected file read failed: {error}"))?;
                 received +=
                     i64::try_from(bytes.len()).map_err(|_| "chunk length exceeds wire range")?;
-                engine
-                    .pace_outbound_chunk(
-                        u32::try_from(bytes.len()).map_err(|_| "chunk size exceeds wire range")?,
-                    )
-                    .await;
-                route.require_current().await?;
                 let mut chunk = Message::new(Op::Chunk, id.clone());
                 chunk.chunk_index = Some(index);
                 chunk.chunk_sha256 = Some(Sha256::digest(&bytes).to_vec());
@@ -543,7 +538,10 @@ impl SessionFiles {
             if registered && let Err(error) = engine.fail_transfer(&id, reason.clone()).await {
                 reason.push_str(&format!("; transfer status update failed: {error}"));
             }
-            if metadata_attempted && !handle.is_closed() {
+            if metadata_attempted
+                && !completion_attempted.load(Ordering::Acquire)
+                && !handle.is_closed()
+            {
                 let stop = async {
                     route.require_current().await?;
                     let mut cancel = Message::new(Op::Cancel, id.clone());
@@ -628,37 +626,112 @@ fn response_deadline(expected: &FileResponseExpectation) -> Duration {
     }
 }
 
+// An ordered channel may return up to two extra receipts when an ACK is late.
+// Only copies of the last confirmed index *and* byte offset are harmless.
+const CHUNK_ATTEMPTS: usize = 3;
+
+struct FileReceipts {
+    inbox: mpsc::Receiver<Message>,
+    late: Option<(FileResponseExpectation, usize)>,
+}
+
+impl FileReceipts {
+    fn new(inbox: mpsc::Receiver<Message>) -> Self {
+        Self { inbox, late: None }
+    }
+
+    fn consume_late(&mut self, id: &str, message: &Message) -> bool {
+        let Some((expected, remaining)) = &mut self.late else {
+            return false;
+        };
+        if expected.classify(id, message) != Ok(FileReceiptStatus::Accepted) {
+            return false;
+        }
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.late = None;
+        }
+        true
+    }
+
+    async fn receive(
+        &mut self,
+        id: &str,
+        expected: &FileResponseExpectation,
+        sent: usize,
+    ) -> Result<FileReceiptStatus, String> {
+        loop {
+            let response = self.inbox.recv().await.ok_or("file response owner ended")?;
+            if self.consume_late(id, &response) {
+                continue;
+            }
+            let status = expected.classify(id, &response).map_err(str::to_string)?;
+            self.late = (status == FileReceiptStatus::Accepted
+                && sent > 1
+                && matches!(expected, FileResponseExpectation::Chunk { .. }))
+            .then(|| (expected.clone(), sent - 1));
+            return Ok(status);
+        }
+    }
+}
+
+fn transmission_limit(expected: &FileResponseExpectation) -> usize {
+    match expected {
+        FileResponseExpectation::Chunk { .. } => CHUNK_ATTEMPTS,
+        FileResponseExpectation::Metadata | FileResponseExpectation::Complete { .. } => 1,
+    }
+}
+
 async fn exchange(
     route: &ApprovedRoute<'_>,
-    responses: &mut mpsc::Receiver<Message>,
+    responses: &mut FileReceipts,
     message: Message,
     expected: FileResponseExpectation,
     completion_attempted: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    route.require_current().await?;
-    let id = message.transfer_id.clone();
-    let bytes = serde_json::to_vec(&message)
-        .map_err(|error| format!("file message encoding failed: {error}"))?;
-    if let Some(flag) = completion_attempted {
-        flag.store(true, Ordering::Release);
-    }
-    route
-        .handle
-        .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
-        .await
-        .map_err(|error| error.to_string())?;
-    let response = tokio::time::timeout(response_deadline(&expected), responses.recv())
-        .await
-        .map_err(|_| "peer file receipt timed out")?
-        .ok_or("file response owner ended")?;
-    route.require_current().await?;
-    match expected.classify(&id, &response).map_err(str::to_string)? {
-        FileReceiptStatus::Accepted => Ok(()),
-        FileReceiptStatus::Rejected => {
-            if let Some(flag) = completion_attempted {
-                flag.store(false, Ordering::Release);
+    let id = &message.transfer_id;
+    let limit = transmission_limit(&expected);
+    let mut sent = 0;
+    loop {
+        route.require_current().await?;
+        if let Some(data) = &message.chunk_data {
+            let length = u32::try_from(data.len()).map_err(|_| "chunk size exceeds wire range")?;
+            route.registry.engine.pace_outbound_chunk(length).await;
+            route.require_current().await?;
+        }
+        let bytes = serde_json::to_vec(&message)
+            .map_err(|error| format!("file message encoding failed: {error}"))?;
+        if let Some(flag) = completion_attempted {
+            flag.store(true, Ordering::Release);
+        }
+        // A write failure, revocation, peer refusal or malformed receipt is terminal.
+        // Re-submit the same immutable chunk through the normal encryption queue
+        // only after the transport finished the write and no ACK arrived.
+        route
+            .handle
+            .send_app_payload_and_wait(bytes, AppSecurePacketType::FileTransfer)
+            .await
+            .map_err(|error| error.to_string())?;
+        sent += 1;
+        let receipt = tokio::time::timeout(
+            response_deadline(&expected),
+            responses.receive(id, &expected, sent),
+        )
+        .await;
+        route.require_current().await?;
+        match receipt {
+            Ok(Ok(FileReceiptStatus::Accepted)) => return Ok(()),
+            Ok(Ok(FileReceiptStatus::Rejected)) => {
+                if let Some(flag) = completion_attempted {
+                    flag.store(false, Ordering::Release);
+                }
+                return Err("peer rejected or cancelled the file transfer".into());
             }
-            Err("peer rejected or cancelled the file transfer".into())
+            Ok(Err(reason)) => return Err(reason),
+            Err(_) if sent < limit => {
+                tracing::warn!(sent, limit, "WebRTC chunk acknowledgement timed out");
+            }
+            Err(_) => return Err("peer file receipt timed out".into()),
         }
     }
 }
@@ -1404,6 +1477,100 @@ pub(super) fn install_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_chunk_ack_allows_three_writes() {
+        assert_eq!(transmission_limit(&FileResponseExpectation::Metadata), 1);
+        assert_eq!(
+            transmission_limit(&FileResponseExpectation::Complete {
+                size: 12,
+                sha256: [9; 32]
+            }),
+            1
+        );
+        let chunk = FileResponseExpectation::Chunk {
+            index: 0,
+            received_bytes: 12,
+        };
+        assert_eq!(transmission_limit(&chunk), 3);
+        assert_eq!(response_deadline(&chunk), Duration::from_secs(30));
+    }
+
+    fn chunk_receipt(index: i32, bytes: i64) -> Message {
+        let mut m = Message::new(Op::ChunkAck, "file".to_string());
+        m.chunk_index = Some(index);
+        m.received_bytes = Some(bytes);
+        m
+    }
+
+    #[tokio::test]
+    async fn delayed_acknowledgments_cannot_confirm_another_chunk_or_reset_the_deadline() {
+        let (sender, inbox) = mpsc::channel(CHUNK_ATTEMPTS);
+        let mut queue = FileReceipts::new(inbox);
+        let first = FileResponseExpectation::Chunk {
+            index: 0,
+            received_bytes: 4,
+        };
+        let next = FileResponseExpectation::Chunk {
+            index: 1,
+            received_bytes: 6,
+        };
+        let ack = chunk_receipt(0, 4);
+        sender.try_send(ack.clone()).unwrap();
+        assert_eq!(
+            queue.receive("file", &first, 3).await.unwrap(),
+            FileReceiptStatus::Accepted
+        );
+        sender.try_send(ack.clone()).unwrap();
+        sender.try_send(ack.clone()).unwrap();
+        sender.try_send(chunk_receipt(1, 6)).unwrap();
+        assert_eq!(
+            queue.receive("file", &next, 1).await.unwrap(),
+            FileReceiptStatus::Accepted
+        );
+        assert!(queue.late.is_none());
+        sender.try_send(ack).unwrap();
+        assert!(queue.receive("file", &next, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn late_receipt_allowance_never_hides_refusal_or_changed_bytes() {
+        let (sender, inbox) = mpsc::channel(CHUNK_ATTEMPTS);
+        let mut queue = FileReceipts::new(inbox);
+        let expected = FileResponseExpectation::Chunk {
+            index: 0,
+            received_bytes: 4,
+        };
+        let final_ack = FileResponseExpectation::Complete {
+            size: 4,
+            sha256: [7; 32],
+        };
+        sender.try_send(chunk_receipt(0, 4)).unwrap();
+        assert_eq!(
+            queue.receive("file", &expected, 2).await.unwrap(),
+            FileReceiptStatus::Accepted
+        );
+        assert!(!queue.consume_late("other", &chunk_receipt(0, 4)));
+        assert!(!queue.consume_late("file", &chunk_receipt(0, 5)));
+        let mut extra = chunk_receipt(0, 4);
+        extra.file_sha256 = Some(vec![7; 32]);
+        assert!(!queue.consume_late("file", &extra));
+        let mut error = Message::new(Op::Error, "file".into());
+        error.message = Some("declined".into());
+        sender.try_send(error).unwrap();
+        assert_eq!(
+            queue.receive("file", &final_ack, 1).await.unwrap(),
+            FileReceiptStatus::Rejected
+        );
+        drop(sender);
+        assert!(
+            queue
+                .receive("file", &expected, 1)
+                .await
+                .unwrap_err()
+                .contains("owner ended")
+        );
+    }
 
     #[test]
     fn metadata_deadline_covers_the_receivers_full_review_window() {
