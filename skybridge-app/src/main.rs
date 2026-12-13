@@ -102,7 +102,7 @@ use skybridge_core::webrtc::{
     ProtocolIdentityBinding, RemoteMessageTypeWire, SignalingControlClient, SignalingControlError,
     SignalingUserAuthContext, SignalingVersionInfo, TurnCredentialResponse,
     WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
-    preferred_turn_uri_with_override, should_initiate_pqc_rekey, signaling_websocket_url,
+    should_initiate_pqc_rekey, signaling_websocket_url, turn_urls_with_override,
 };
 #[cfg(feature = "webrtc")]
 use std::time::Duration;
@@ -945,27 +945,38 @@ fn local_protocol_identity_binding(
 }
 
 #[cfg(feature = "webrtc")]
-fn preferred_turn_uri(
-    server_uris: &[String],
-    override_url: &str,
-) -> Result<Option<String>, String> {
-    preferred_turn_uri_with_override(server_uris, override_url).map_err(|error| error.to_string())
-}
-
-#[cfg(feature = "webrtc")]
 fn finalize_turn_credentials(
-    selected_url: Option<String>,
-    username: String,
-    password: String,
+    server: &[String],
+    issued: (&str, &str),
+    settings: &AppSettings,
     relay_only: bool,
-) -> Result<(String, String, String), String> {
-    match selected_url {
-        Some(url) => Ok((url, username, password)),
-        None if relay_only => Err(
-            "relay-only WebRTC requires a TURN URI supported by the current runtime".to_string(),
-        ),
-        None => Ok((String::new(), String::new(), String::new())),
+) -> Result<(Vec<String>, String, String), String> {
+    let address = settings.network.webrtc_turn_url.trim();
+    let username = settings.network.webrtc_turn_username.trim();
+    let password = settings.network.webrtc_turn_password.trim();
+    let urls = turn_urls_with_override(server, address).map_err(|e| e.to_string())?;
+    // A local account belongs to its configured endpoint. A temporary service
+    // grant may only be used on the endpoints returned with that grant.
+    if !username.is_empty() || !password.is_empty() {
+        if address.is_empty() || username.is_empty() || password.is_empty() {
+            return Err("A custom TURN account requires a server, username and password".into());
+        }
+        return Ok((urls, username.into(), password.into()));
     }
+    if !address.is_empty() && !server.iter().any(|uri| uri.trim() == address) {
+        return Err("A different TURN server needs its own account".into());
+    }
+    if urls.is_empty() {
+        if relay_only {
+            return Err("relay-only WebRTC requires a supported TURN endpoint".into());
+        }
+        return Ok((Vec::new(), String::new(), String::new()));
+    }
+    let (username, password) = (issued.0.trim(), issued.1.trim());
+    if username.is_empty() || password.is_empty() {
+        return Err("TURN endpoints require a complete credential grant".into());
+    }
+    Ok((urls, username.into(), password.into()))
 }
 
 #[cfg(feature = "webrtc")]
@@ -994,67 +1005,36 @@ async fn dynamic_ice_config(
         .fetch_turn_credentials(turn_admission_token, Some(device_id))
         .await;
 
-    let override_url = settings.network.webrtc_turn_url.trim();
-    let override_username = settings.network.webrtc_turn_username.trim();
-    let override_password = settings.network.webrtc_turn_password.trim();
-
-    let (turn_url, turn_username, turn_password) = match dynamic {
+    let relay_only = settings.deployment.relay_only_webrtc || settings.is_cloud_terminal();
+    let (turn_urls, turn_username, turn_password) = match dynamic {
         Ok(TurnCredentialResponse {
             username,
             password,
             uris,
             ..
-        }) => {
-            let selected = preferred_turn_uri(&uris, override_url)?;
-            let relay_only = settings.deployment.relay_only_webrtc || settings.is_cloud_terminal();
-            if selected.is_none() && !relay_only {
-                tracing::warn!(
-                    available_uri_count = uris.len(),
-                    "No TURN URI supported by the current Rust WebRTC runtime; continuing with STUN/direct candidates only"
-                );
-            } else if selected.is_some() {
-                tracing::info!(
-                    available_uri_count = uris.len(),
-                    override_used = !override_url.is_empty(),
-                    "Selected supported TURN URI"
-                );
-            }
-            let username = if override_username.is_empty() {
-                username.trim().to_string()
-            } else {
-                override_username.to_string()
-            };
-            let password = if override_password.is_empty() {
-                password.trim().to_string()
-            } else {
-                override_password.to_string()
-            };
-            finalize_turn_credentials(selected, username, password, relay_only)?
-        }
+        }) => finalize_turn_credentials(&uris, (&username, &password), settings, relay_only)?,
         Err(err) => {
             if !turn_credentials_may_fallback(&err) {
                 return Err(format!("TURN credential request failed: {err}"));
             }
-            let selected_override = preferred_turn_uri(&[], override_url)?;
-            let credentials = finalize_turn_credentials(
-                selected_override,
-                override_username.to_string(),
-                override_password.to_string(),
-                settings.deployment.relay_only_webrtc || settings.is_cloud_terminal(),
-            )?;
+            let credentials = finalize_turn_credentials(&[], ("", ""), settings, relay_only)?;
             tracing::warn!(
                 "TURN credential service is temporarily unavailable; applying the explicit override/direct-candidate policy"
             );
             credentials
         }
     };
-
+    tracing::info!(
+        count = turn_urls.len(),
+        relay_only,
+        "Selected WebRTC relay endpoints"
+    );
     Ok(IceConfig {
         stun_url: settings.network.webrtc_stun_url.clone(),
-        turn_url,
+        turn_urls,
         turn_username,
         turn_password,
-        relay_only: settings.deployment.relay_only_webrtc || settings.is_cloud_terminal(),
+        relay_only,
     })
 }
 
@@ -16449,12 +16429,12 @@ mod webrtc_security_tests {
     fn unsupported_optional_turn_clears_orphaned_credentials() {
         assert_eq!(
             finalize_turn_credentials(
-                None,
-                "dynamic-user".to_string(),
-                "dynamic-password".to_string(),
+                &[],
+                ("dynamic-user", "dynamic-password"),
+                &AppSettings::default(),
                 false,
             ),
-            Ok((String::new(), String::new(), String::new()))
+            Ok((Vec::new(), String::new(), String::new()))
         );
     }
 
@@ -16462,10 +16442,53 @@ mod webrtc_security_tests {
     fn unsupported_relay_only_turn_is_rejected() {
         assert!(
             finalize_turn_credentials(
-                None,
-                "dynamic-user".to_string(),
-                "dynamic-password".to_string(),
+                &[],
+                ("dynamic-user", "dynamic-password"),
+                &AppSettings::default(),
                 true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn desktop_turn_grants_keep_their_own_servers_and_credentials() {
+        let mut settings = AppSettings::default();
+        let server = vec![
+            "turn:relay.example.test".into(),
+            "turns:relay.example.test".into(),
+        ];
+        let grant = ("issued", "temporary");
+        let check = |s: &AppSettings| finalize_turn_credentials(&server, grant, s, true);
+        assert_eq!(
+            check(&settings).unwrap().0,
+            [server[1].clone(), server[0].clone()]
+        );
+        settings.network.webrtc_turn_url = server[1].clone();
+        assert_eq!(check(&settings).unwrap().0, [server[1].clone()]);
+        settings.network.webrtc_turn_url = "turns:custom.example.test".into();
+        assert!(check(&settings).is_err());
+        settings.network.webrtc_turn_username = "local".into();
+        assert!(check(&settings).is_err());
+        settings.network.webrtc_turn_password = "configured".into();
+        assert_eq!(
+            check(&settings).unwrap(),
+            (
+                vec!["turns:custom.example.test".into()],
+                "local".into(),
+                "configured".into()
+            )
+        );
+        settings.network.webrtc_turn_url.clear();
+        assert!(check(&settings).is_err());
+        settings = AppSettings::default();
+        assert!(finalize_turn_credentials(&server, ("issued", ""), &settings, false).is_err());
+        assert!(
+            finalize_turn_credentials(
+                &["turns:relay.example.test?transport=udp".into()],
+                grant,
+                &settings,
+                false
             )
             .is_err()
         );

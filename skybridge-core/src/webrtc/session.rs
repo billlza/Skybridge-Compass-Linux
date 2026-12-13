@@ -24,7 +24,8 @@ use webrtc::peer_connection::{
     register_default_interceptors,
 };
 
-use super::turn_uri::is_supported_turn_udp_uri;
+use super::turn_stream::{self, RelayRuntime};
+use super::turn_uri::{Endpoint, MAX_TURN_URLS, Transport};
 
 const DATA_CHANNEL_LABEL: &str = "skybridge";
 const SCREEN_DATA_CHANNEL_LABEL: &str = "skybridge-screen";
@@ -110,8 +111,8 @@ impl IceCandidate {
 pub struct IceConfig {
     /// Optional STUN server URI, or an empty string when STUN is disabled.
     pub stun_url: String,
-    /// Optional TURN server URI, or an empty string when TURN is disabled.
-    pub turn_url: String,
+    /// TURN routes from a single credential grant. Empty disables TURN.
+    pub turn_urls: Vec<String>,
     /// TURN username paired with `turn_password`.
     pub turn_username: String,
     /// TURN credential paired with `turn_username`.
@@ -125,7 +126,7 @@ impl std::fmt::Debug for IceConfig {
         formatter
             .debug_struct("IceConfig")
             .field("stun_configured", &!self.stun_url.trim().is_empty())
-            .field("turn_configured", &!self.turn_url.trim().is_empty())
+            .field("turn_configured", &!self.turn_urls.is_empty())
             .field("relay_only", &self.relay_only)
             .finish()
     }
@@ -581,7 +582,7 @@ pub(crate) struct WebRtcSession {
 
 impl WebRtcSession {
     pub(crate) async fn new(role: WebRtcRole, ice: IceConfig) -> Result<Self, WebRtcSessionError> {
-        let ice_servers = validated_ice_servers(&ice)?;
+        let (ice_servers, streams) = validated_ice_servers(&ice)?;
         let mut configuration = RTCConfigurationBuilder::new().with_ice_servers(ice_servers);
         if ice.relay_only {
             configuration = configuration.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
@@ -626,6 +627,9 @@ impl WebRtcSession {
             .with_handler(Arc::clone(&events) as Arc<dyn PeerConnectionEventHandler>)
             .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
             .with_data_channel_send_buffer_limit(DATA_CHANNEL_SEND_BUFFER_LIMIT_BYTES);
+        if !streams.is_empty() {
+            builder = builder.with_runtime(Arc::new(RelayRuntime::new(streams)));
+        }
 
         let mut settings = SettingEngineBuilder::new();
         if role == WebRtcRole::Answerer {
@@ -921,28 +925,30 @@ async fn teardown_session_resources(
     }
 }
 
-fn validated_ice_servers(ice: &IceConfig) -> Result<Vec<RTCIceServer>, WebRtcSessionError> {
+type IcePlan = (Vec<RTCIceServer>, Vec<Endpoint>);
+
+fn validated_ice_servers(ice: &IceConfig) -> Result<IcePlan, WebRtcSessionError> {
     let stun_url = ice.stun_url.trim();
-    let turn_url = ice.turn_url.trim();
+    let turn_urls = &ice.turn_urls;
     let turn_username = ice.turn_username.trim();
     let turn_password = ice.turn_password.trim();
 
-    if turn_url.is_empty() && (!turn_username.is_empty() || !turn_password.is_empty()) {
+    if turn_urls.is_empty() && (!turn_username.is_empty() || !turn_password.is_empty()) {
         return Err(WebRtcSessionError::InvalidIceConfiguration(
             "TURN credentials were provided without a TURN URL",
         ));
     }
-    if !turn_url.is_empty() && (turn_username.is_empty() || turn_password.is_empty()) {
+    if !turn_urls.is_empty() && (turn_username.is_empty() || turn_password.is_empty()) {
         return Err(WebRtcSessionError::InvalidIceConfiguration(
             "TURN URL requires both username and password",
         ));
     }
-    if !turn_url.is_empty() && !is_supported_turn_udp_uri(turn_url) {
+    if turn_urls.len() > MAX_TURN_URLS {
         return Err(WebRtcSessionError::InvalidIceConfiguration(
-            "TURN URL must use the UDP transport supported by the current runtime",
+            "too many TURN endpoints",
         ));
     }
-    if ice.relay_only && turn_url.is_empty() {
+    if ice.relay_only && turn_urls.is_empty() {
         return Err(WebRtcSessionError::InvalidIceConfiguration(
             "relay-only mode requires a TURN URL and credentials",
         ));
@@ -955,14 +961,30 @@ fn validated_ice_servers(ice: &IceConfig) -> Result<Vec<RTCIceServer>, WebRtcSes
             ..Default::default()
         });
     }
-    if !turn_url.is_empty() {
+    let mut streams = Vec::new();
+    if !turn_urls.is_empty() {
+        let mut urls = Vec::with_capacity(turn_urls.len());
+        for raw in turn_urls {
+            let url = raw.trim();
+            let endpoint =
+                Endpoint::parse(url).ok_or(WebRtcSessionError::InvalidIceConfiguration(
+                    "invalid TURN endpoint or unsupported transport",
+                ))?;
+            match endpoint.transport {
+                Transport::Udp => urls.push(url.to_owned()),
+                Transport::Tls | Transport::Tcp => {
+                    urls.push(turn_stream::key_url(streams.len()));
+                    streams.push(endpoint);
+                }
+            }
+        }
         servers.push(RTCIceServer {
-            urls: vec![turn_url.to_string()],
+            urls,
             username: turn_username.to_string(),
             credential: turn_password.to_string(),
         });
     }
-    Ok(servers)
+    Ok((servers, streams))
 }
 
 fn explicit_public_nat_ip() -> Result<Option<String>, WebRtcSessionError> {
@@ -1107,7 +1129,7 @@ mod tests {
     fn ice_config() -> IceConfig {
         IceConfig {
             stun_url: "stun:stun.example.test:3478".to_string(),
-            turn_url: "turn:turn.example.test:3478?transport=udp".to_string(),
+            turn_urls: vec!["turn:turn.example.test:3478?transport=udp".to_string()],
             turn_username: "user".to_string(),
             turn_password: "password".to_string(),
             relay_only: false,
@@ -1118,7 +1140,8 @@ mod tests {
     fn ice_debug_output_redacts_credentials_and_network_endpoints() {
         let mut config = ice_config();
         config.stun_url = "stun:internal-stun-sentinel.invalid:3478".to_string();
-        config.turn_url = "turn:internal-turn-sentinel.invalid:3478?transport=tcp".to_string();
+        config.turn_urls =
+            vec!["turn:internal-turn-sentinel.invalid:3478?transport=tcp".to_string()];
         config.turn_username = "temporary-turn-user-sentinel".to_string();
         config.turn_password = "turn-secret-987".to_string();
         let debug = format!("{config:?}");
@@ -1137,7 +1160,7 @@ mod tests {
     #[test]
     fn relay_only_requires_turn_configuration() {
         let mut config = ice_config();
-        config.turn_url.clear();
+        config.turn_urls.clear();
         config.turn_username.clear();
         config.turn_password.clear();
         config.relay_only = true;
@@ -1164,14 +1187,33 @@ mod tests {
     }
 
     #[test]
+    fn relay_grant_preserves_distinct_allocations_on_the_same_host_and_port() {
+        let mut config = ice_config();
+        config.relay_only = true;
+        config.turn_urls.extend([
+            "turns:turn.example.test:3478?transport=tcp".into(),
+            "turn:turn.example.test:3478?transport=tcp".into(),
+        ]);
+        let (servers, routes) = validated_ice_servers(&config).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].transport, super::Transport::Tls);
+        assert_eq!(routes[1].transport, super::Transport::Tcp);
+        let endpoints = &servers[1].urls;
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(endpoints[0], config.turn_urls[0]);
+        assert_ne!(endpoints[1], endpoints[2]);
+        assert_eq!(servers[1].urls().unwrap().len(), 3);
+    }
+
+    #[test]
     fn unsupported_turn_transport_is_rejected() {
         let mut config = ice_config();
-        config.turn_url = "turns:turn.example.test:5349?transport=tcp".to_string();
+        config.turn_urls = vec!["turns:turn.example.test:5349?transport=udp".to_string()];
 
         assert_eq!(
             validated_ice_servers(&config),
             Err(WebRtcSessionError::InvalidIceConfiguration(
-                "TURN URL must use the UDP transport supported by the current runtime"
+                "invalid TURN endpoint or unsupported transport"
             ))
         );
     }

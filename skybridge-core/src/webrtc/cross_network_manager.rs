@@ -3316,7 +3316,7 @@ mod tests {
             signaling_server_origin: Some("https://signal.example.test".to_string()),
             ice: IceConfig {
                 stun_url: "stun:private-stun-sentinel.invalid:3478".to_string(),
-                turn_url: "turn:private-turn-sentinel.invalid:3478".to_string(),
+                turn_urls: vec!["turn:private-turn-sentinel.invalid:3478".to_string()],
                 turn_username: "turn-user-sentinel".to_string(),
                 turn_password: "turn-password-sentinel".to_string(),
                 relay_only: true,

@@ -30,7 +30,7 @@ async fn real_dtls_routes_the_screen_channel_without_claiming_control_readiness(
             WebRtcRole::Answerer,
             IceConfig {
                 stun_url: String::new(),
-                turn_url: String::new(),
+                turn_urls: Vec::new(),
                 turn_username: String::new(),
                 turn_password: String::new(),
                 relay_only: false,
@@ -231,7 +231,7 @@ async fn late_join_offer_contains_candidates_gathered_before_peer_was_present() 
         WebRtcRole::Offerer,
         IceConfig {
             stun_url: String::new(),
-            turn_url: String::new(),
+            turn_urls: Vec::new(),
             turn_username: String::new(),
             turn_password: String::new(),
             relay_only: false,

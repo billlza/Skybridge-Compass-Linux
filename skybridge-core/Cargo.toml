@@ -74,6 +74,8 @@ crossbeam-queue = { version = "0.3.14", optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webrtc = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7.1", optional = true }
 rtc = { workspace = true, optional = true }
 
 # Remote desktop
@@ -113,7 +115,7 @@ vaapi-real = ["ffmpeg"]
 # format, key schedule, replay window, and jitter buffer stay available without
 # this feature so wire-compatibility tests run in every configuration.
 audio = ["dep:tempfile", "dep:alsa", "dep:opus", "dep:cpal", "dep:pipewire", "dep:crossbeam-queue"]
-webrtc = ["dep:tokio-tungstenite", "dep:url", "dep:webrtc", "dep:rtc"]
+webrtc = ["dep:tokio-tungstenite", "dep:url", "dep:webrtc", "dep:rtc", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
 
 # Linux native libraries for remote desktop
 [target.'cfg(target_os = "linux")'.dependencies]

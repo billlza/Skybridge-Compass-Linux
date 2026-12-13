@@ -165,12 +165,11 @@ struct QPeriaptNativeApi {
 fn native_api() -> Result<Arc<QPeriaptNativeApi>, QPeriaptRuntimeError> {
     let loaded = NATIVE_API.get_or_init(|| load_native_api().map(Arc::new));
     loaded.as_ref().map(Arc::clone).map_err(|failure| {
-        let reason = match failure {
+        QPeriaptRuntimeError::NativeLibraryUnavailable(match failure {
             #[cfg(target_os = "linux")]
-            LibraryFailure::Missing(message) => message,
-            LibraryFailure::Rejected(message) => message,
-        };
-        QPeriaptRuntimeError::NativeLibraryUnavailable(reason.clone())
+            LibraryFailure::Missing(message) => message.clone(),
+            LibraryFailure::Rejected(message) => message.clone(),
+        })
     })
 }
 

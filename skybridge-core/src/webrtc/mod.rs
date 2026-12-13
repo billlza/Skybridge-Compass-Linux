@@ -32,6 +32,8 @@ mod session;
 #[cfg(feature = "webrtc")]
 mod signaling_ws;
 #[cfg(feature = "webrtc")]
+mod turn_stream;
+#[cfg(feature = "webrtc")]
 mod turn_uri;
 
 pub(crate) use app_secure_envelope::DesktopEnvelope;
@@ -101,6 +103,7 @@ pub use signaling_ws::{
 #[cfg(feature = "webrtc")]
 pub use turn_uri::{
     TurnUriSelectionError, preferred_turn_uri_for_webrtc_rs, preferred_turn_uri_with_override,
+    turn_urls_with_override,
 };
 
 /// Bounded remote clipboard schema and byte budget.

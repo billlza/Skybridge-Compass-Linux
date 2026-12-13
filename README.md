@@ -52,6 +52,13 @@ This viewer uses a separate authenticated connection to the selected desktop ser
 
 On the sharing device, **Manage viewers** lets you invite a second paired LAN viewer. Each invitation requires separate approval. A second viewer starts with view-only access. To transfer control, select a viewer approved for control. The previous device releases held keys and mouse buttons before the next one receives a fresh grant. Reclaim control, stop one selected viewer, or stop all sharing from the host. Closing the controller never promotes another viewer automatically.
 
+For WebRTC, a single service grant may advertise multiple TURN addresses. The client
+keeps the distinct TLS, UDP and TCP choices and lists TLS first. A secure address
+always uses the system trust store and the server name from that address. A local
+override replaces the list. A different server needs its own complete account.
+Relay-only connections fail when there is no usable relay. On a restricted network,
+use a relay the service or your administrator has authorized.
+
 Choose **Remote Desktop → New connection** to enter a target. Device discovery remains available in the same form.
 
 | Protocol | How it connects |

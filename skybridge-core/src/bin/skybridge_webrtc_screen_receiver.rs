@@ -27,7 +27,7 @@ use skybridge_core::webrtc::{
     CrossNetworkEvent, IceConfig, ProtocolIdentityBinding, ScreenDataWire, SignalingControlClient,
     SignalingUserAuthContext, SignalingVersionInfo, WebRtcCrossNetworkHandle,
     WebRtcCrossNetworkManager, WebRtcSignalingClientConfig, WebRtcStartParams,
-    preferred_turn_uri_for_webrtc_rs, should_initiate_pqc_rekey, signaling_websocket_url,
+    should_initiate_pqc_rekey, signaling_websocket_url, turn_urls_with_override,
 };
 use tokio::time::{Instant, interval};
 use tracing::info;
@@ -887,11 +887,13 @@ async fn fetch_ice_config(
     let credentials = control
         .fetch_turn_credentials(turn_admission_token, Some(device_id))
         .await?;
-    let turn_url = preferred_turn_uri_for_webrtc_rs(&credentials.uris)
-        .ok_or_else(|| anyhow!("TURN service returned no supported UDP TURN URI"))?;
+    let turn_urls = turn_urls_with_override(&credentials.uris, "")?;
+    if turn_urls.is_empty() {
+        return Err(anyhow!("TURN service returned no supported endpoint"));
+    }
     Ok(IceConfig {
         stun_url: "stun:54.92.79.99:3478".to_string(),
-        turn_url,
+        turn_urls,
         turn_username: credentials.username,
         turn_password: credentials.password,
         relay_only: false,
