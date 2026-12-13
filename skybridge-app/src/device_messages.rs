@@ -1,0 +1,536 @@
+//! Text conversations are addressed by an approved device and its protocol signer.
+use gtk4::{self as gtk, glib, prelude::*};
+use skybridge_core::p2p::device_text::{
+    Conversation, Delivery, DeviceMessages, Error, Mailbox, Peer,
+};
+use skybridge_ui::utils::localized_text as tr;
+use std::{cell::Cell, rc::Rc, sync::Arc};
+use tokio::runtime::Runtime;
+
+fn title() -> &'static str {
+    tr("设备消息", "Device messages", "デバイスメッセージ")
+}
+fn problem(error: Error) -> &'static str {
+    match error {
+        Error::Invalid => tr(
+            "请输入 1 到 8,000 个字符，UTF-8 编码不超过 64 KiB。",
+            "Enter 1 to 8,000 characters, up to 64 KiB in UTF-8.",
+            "1～8,000 文字、UTF-8 で 64 KiB 以内にしてください。",
+        ),
+        Error::NotCurrent => tr(
+            "账号或设备授权已变更。请重新打开设备消息。",
+            "Account or device approval changed. Reopen device messages.",
+            "アカウントまたはデバイスの許可が変わりました。開き直してください。",
+        ),
+        Error::Full => tr(
+            "消息队列已满。请先连接对方设备，完成待发消息。",
+            "Queue full. Connect to the peer to finish pending deliveries.",
+            "送信待ちキューが満杯です。接続して未送信のメッセージを送ってください。",
+        ),
+        Error::Keyring => tr(
+            "无法访问系统密钥环。请解锁后重试。",
+            "Unlock your keyring before opening message history.",
+            "キーリングを解除して再試行してください。",
+        ),
+        Error::Conflict => tr(
+            "消息或回执与当前会话不匹配。",
+            "The message or receipt did not match this conversation.",
+            "メッセージまたは受領確認が一致しませんでした。",
+        ),
+        Error::Storage => tr(
+            "无法读写消息记录，请检查存储权限和可用空间。",
+            "Could not access message history. Check storage access and free space.",
+            "履歴を読み書きできません。保存権限と空き容量を確認してください。",
+        ),
+    }
+}
+fn caption(state: Delivery, sent_at: i64) -> Result<String, Error> {
+    let instant = glib::DateTime::from_unix_local(sent_at).map_err(|_| Error::Invalid)?;
+    let time = instant.format("%H:%M").map_err(|_| Error::Storage)?;
+    Ok(format!("{} · {time}", label(state)))
+}
+
+fn label(state: Delivery) -> &'static str {
+    match state {
+        Delivery::Received => tr("已接收", "Received", "受信済み"),
+        Delivery::Queued => tr("待发送", "Queued", "送信待ち"),
+        Delivery::AwaitingReceipt => tr("等待对方确认", "Awaiting receipt", "受領確認待ち"),
+        Delivery::Delivered => tr("已送达", "Delivered", "配信済み"),
+        Delivery::Expired => tr("已到期", "Expired", "期限切れ"),
+        Delivery::Failed => tr(
+            "未获确认，已停止重试",
+            "No receipt. Retries stopped.",
+            "受領確認がなく再試行を停止しました",
+        ),
+    }
+}
+
+struct WindowState {
+    runtime: Arc<Runtime>,
+    mailbox: Mailbox,
+    peers: Vec<Peer>,
+    selector: gtk::DropDown,
+    signer: gtk::Label,
+    history: gtk::Box,
+    input: gtk::TextView,
+    send: gtk::Button,
+    status: gtk::Label,
+    revision: Cell<Option<i64>>,
+    loading: Cell<bool>,
+    sending: Cell<bool>,
+    blocked: Cell<bool>,
+    closed: Cell<bool>,
+}
+
+impl WindowState {
+    fn draft(&self) -> glib::GString {
+        let buffer = self.input.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
+    }
+    fn update(&self) {
+        let writable = !self.sending.get() && !self.closed.get() && self.mailbox.is_current();
+        let dirty = self.input.buffer().char_count() != 0;
+        self.selector
+            .set_sensitive(writable && !dirty && self.peers.len() > 1);
+        self.input.set_editable(writable && !self.blocked.get());
+        self.send
+            .set_sensitive(writable && dirty && !self.blocked.get());
+    }
+    fn clear(&self) {
+        while let Some(row) = self.history.first_child() {
+            self.history.remove(&row);
+        }
+    }
+    fn error(&self, failure: Error) {
+        if failure != Error::Invalid && failure != Error::Full {
+            self.clear();
+            self.blocked.set(true);
+            if failure == Error::NotCurrent {
+                self.input.buffer().set_text("");
+            }
+        }
+        self.status.set_text(problem(failure));
+        self.update();
+    }
+    fn render(&self, data: Conversation) {
+        self.revision.set(Some(data.revision));
+        self.clear();
+        let mut last = None;
+        for row in data.items {
+            let item = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let incoming = row.state == Delivery::Received;
+            item.set_halign(if incoming {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+            let body = gtk::Label::builder()
+                .label(row.text)
+                .selectable(true)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .max_width_chars(40)
+                .xalign(0.0)
+                .build();
+            body.add_css_class("device-text");
+            if !incoming {
+                body.add_css_class("outgoing");
+            }
+            let Ok(caption) = caption(row.state, row.sent_at) else {
+                self.error(Error::Storage);
+                return;
+            };
+            let delivery = gtk::Label::builder()
+                .label(caption)
+                .xalign(if incoming { 0.0 } else { 1.0 })
+                .build();
+            delivery.add_css_class("caption");
+            delivery.add_css_class("dim-label");
+            item.append(&body);
+            item.append(&delivery);
+            self.history.append(&item);
+            last = Some(item);
+        }
+        if let Some(item) = last {
+            item.add_tick_callback(|widget, _| {
+                if let Some(scroll) = widget
+                    .ancestor(gtk::ScrolledWindow::static_type())
+                    .and_downcast::<gtk::ScrolledWindow>()
+                {
+                    let a = scroll.vadjustment();
+                    a.set_value(a.upper() - a.page_size());
+                }
+                glib::ControlFlow::Break
+            });
+        }
+        self.status.set_text(tr(
+            "离线时保留 24 小时。再次建立已认证的直连后自动投递。",
+            "Messages wait up to 24 hours for an authenticated direct connection.",
+            "認証済みの直接接続を最大 24 時間待ち、再接続すると自動送信します。",
+        ));
+    }
+    fn refresh(self: &Rc<Self>) {
+        if self.closed.get() || self.blocked.get() || self.loading.replace(true) {
+            return;
+        }
+        let selection = self.selector.selected();
+        let Some(peer) = self.peers.get(selection as usize).cloned() else {
+            self.loading.set(false);
+            self.error(Error::NotCurrent);
+            return;
+        };
+        let mailbox = self.mailbox.clone();
+        let revision = self.revision.get();
+        let worker = self
+            .runtime
+            .spawn_blocking(move || mailbox.read(&peer, revision));
+        let state = self.clone();
+        glib::spawn_future_local(async move {
+            let result = worker.await;
+            state.loading.set(false);
+            if state.closed.get() {
+                return;
+            }
+            if !state.mailbox.is_current() {
+                state.error(Error::NotCurrent);
+                return;
+            }
+            if state.selector.selected() != selection {
+                state.refresh();
+                return;
+            }
+            match result {
+                Ok(Ok(Some(rows))) => state.render(rows),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => state.error(error),
+                Err(_) => state.error(Error::Storage),
+            }
+            state.update();
+        });
+    }
+    fn select(self: &Rc<Self>) {
+        self.clear();
+        self.revision.set(None);
+        self.blocked.set(false);
+        let Some(peer) = self.peers.get(self.selector.selected() as usize) else {
+            self.error(Error::NotCurrent);
+            return;
+        };
+        self.signer.set_text(peer.fingerprint());
+        self.status.set_text(tr(
+            "读取记录…",
+            "Reading history…",
+            "履歴を読み込んでいます…",
+        ));
+        self.refresh();
+        self.update();
+    }
+    fn submit(self: &Rc<Self>) {
+        if self.closed.get() || self.sending.get() || self.blocked.get() {
+            return;
+        }
+        let Some(peer) = self.peers.get(self.selector.selected() as usize).cloned() else {
+            self.error(Error::NotCurrent);
+            return;
+        };
+        let text = self.draft().to_string();
+        let mailbox = self.mailbox.clone();
+        self.sending.set(true);
+        self.update();
+        let worker = self
+            .runtime
+            .spawn_blocking(move || mailbox.enqueue(&peer, &text));
+        let state = self.clone();
+        glib::spawn_future_local(async move {
+            let outcome = worker.await;
+            state.sending.set(false);
+            if state.closed.get() {
+                return;
+            }
+            if !state.mailbox.is_current() {
+                state.error(Error::NotCurrent);
+                return;
+            }
+            match outcome {
+                Ok(Ok(_)) => {
+                    state.input.buffer().set_text("");
+                    state.refresh();
+                }
+                Ok(Err(error)) => state.error(error),
+                Err(_) => state.error(Error::Storage),
+            }
+            state.update();
+        });
+    }
+}
+
+fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Vec<Peer>) {
+    let window = gtk::Window::builder()
+        .title(title())
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(464)
+        .default_height(540)
+        .build();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    box_.set_margin_start(18);
+    box_.set_margin_end(18);
+    box_.set_margin_top(18);
+    box_.set_margin_bottom(18);
+    let choices: Vec<_> = peers
+        .iter()
+        .map(|p| format!("{} · {}", p.device_id(), &p.fingerprint()[..12]))
+        .collect();
+    let selector =
+        gtk::DropDown::from_strings(&choices.iter().map(String::as_str).collect::<Vec<_>>());
+    selector.update_property(&[gtk::accessible::Property::Label(tr(
+        "已配对设备",
+        "Paired device",
+        "ペアリング済みデバイス",
+    ))]);
+    let signer = gtk::Label::builder()
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::Char)
+        .selectable(true)
+        .xalign(0.0)
+        .build();
+    signer.add_css_class("dim-label");
+    let history = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&history)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    status.add_css_class("dim-label");
+    let input = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .accepts_tab(false)
+        .top_margin(6)
+        .bottom_margin(6)
+        .left_margin(8)
+        .right_margin(8)
+        .build();
+    input.update_property(&[gtk::accessible::Property::Label(tr(
+        "输入消息",
+        "Write a message",
+        "メッセージを入力",
+    ))]);
+    let entry = gtk::ScrolledWindow::builder()
+        .child(&input)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(56)
+        .max_content_height(116)
+        .propagate_natural_height(true)
+        .build();
+    let send = gtk::Button::with_label(tr("发送", "Send", "送信"));
+    send.set_halign(gtk::Align::End);
+    send.add_css_class("suggested-action");
+    box_.append(&selector);
+    box_.append(&signer);
+    box_.append(&scroll);
+    box_.append(&status);
+    box_.append(&entry);
+    box_.append(&send);
+    window.set_child(Some(&box_));
+    let view = Rc::new(WindowState {
+        runtime,
+        mailbox,
+        peers,
+        selector,
+        signer,
+        history,
+        input,
+        send,
+        status,
+        revision: Cell::new(None),
+        loading: Cell::new(false),
+        sending: Cell::new(false),
+        blocked: Cell::new(false),
+        closed: Cell::new(false),
+    });
+    let weak = Rc::downgrade(&view);
+    view.selector.connect_selected_notify(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.select();
+        }
+    });
+    let weak = Rc::downgrade(&view);
+    view.input.buffer().connect_changed(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.update();
+        }
+    });
+    let weak = Rc::downgrade(&view);
+    view.send.connect_clicked(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.submit();
+        }
+    });
+    let weak = Rc::downgrade(&view);
+    glib::timeout_add_seconds_local(2, move || {
+        let Some(view) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if view.closed.get() {
+            return glib::ControlFlow::Break;
+        }
+        if !view.mailbox.is_current() {
+            view.error(Error::NotCurrent);
+            return glib::ControlFlow::Break;
+        }
+        view.refresh();
+        glib::ControlFlow::Continue
+    });
+    view.select();
+    window.connect_close_request(move |_| {
+        if view.sending.get() {
+            return glib::Propagation::Stop;
+        }
+        view.closed.set(true);
+        view.clear();
+        view.input.buffer().set_text("");
+        glib::Propagation::Proceed
+    });
+    window.present();
+}
+
+pub(super) fn install(
+    parent: &gtk::Window,
+    button: &gtk::Button,
+    runtime: Arc<Runtime>,
+    service: DeviceMessages,
+) {
+    let window = parent.downgrade();
+    button.connect_clicked(move |button| {
+        let Some(parent) = window.upgrade() else {
+            return;
+        };
+        button.set_sensitive(false);
+        let action = button.downgrade();
+        let runtime = runtime.clone();
+        let mailbox = service.mailbox();
+        glib::spawn_future_local(async move {
+            let peers = runtime.spawn_blocking(Peer::approved).await;
+            let Some(button) = action.upgrade() else {
+                return;
+            };
+            button.set_sensitive(true);
+            if !parent.is_visible() {
+                return;
+            }
+            if !mailbox.is_current() {
+                crate::sidebar_menu::message(&parent, title(), problem(Error::NotCurrent));
+                return;
+            }
+            match peers {
+                Ok(Ok(peers)) if peers.is_empty() => crate::sidebar_menu::message(
+                    &parent,
+                    title(),
+                    tr(
+                        "请先完成 P2P 身份配对。",
+                        "Complete P2P pairing first.",
+                        "先に P2P ペアリングを完了してください。",
+                    ),
+                ),
+                Ok(Ok(peers)) => show(&parent, runtime, mailbox, peers),
+                Ok(Err(error)) => crate::sidebar_menu::message(&parent, title(), problem(error)),
+                Err(_) => crate::sidebar_menu::message(&parent, title(), problem(Error::Storage)),
+            }
+        });
+    });
+}
+
+#[cfg(all(test, feature = "webrtc"))]
+mod tests {
+    use super::*;
+    use skybridge_core::p2p::device_text::Row;
+
+    #[test]
+    fn cancelled_owner_clears_text_and_disables_submission() {
+        const MARKER: &str = "Device conversation privacy and visible receipt states verified";
+        let Some(_root) = crate::private_gtk::session("SKYBRIDGE_DEVICE_TEXT_UI", MARKER) else {
+            return;
+        };
+        let owner = DeviceMessages::new("sample");
+        let view = WindowState {
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            ),
+            mailbox: owner.mailbox(),
+            peers: vec![],
+            selector: gtk::DropDown::from_strings(&[]),
+            signer: gtk::Label::new(None),
+            history: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            input: gtk::TextView::new(),
+            send: gtk::Button::new(),
+            status: gtk::Label::new(None),
+            revision: Cell::new(None),
+            loading: Cell::new(false),
+            sending: Cell::new(false),
+            blocked: Cell::new(false),
+            closed: Cell::new(false),
+        };
+        let window = gtk::Window::builder().child(&view.history).build();
+        window.present();
+        view.render(Conversation {
+            revision: 5,
+            items: vec![
+                Row {
+                    text: "signed inbound".to_owned(),
+                    sent_at: 1_750_000_000,
+                    state: Delivery::Received,
+                },
+                Row {
+                    text: "waiting".to_owned(),
+                    sent_at: 1_750_000_000,
+                    state: Delivery::AwaitingReceipt,
+                },
+                Row {
+                    text: "confirmed".to_owned(),
+                    sent_at: 1_750_000_000,
+                    state: Delivery::Delivered,
+                },
+            ],
+        });
+        for (i, status) in [
+            Delivery::Received,
+            Delivery::AwaitingReceipt,
+            Delivery::Delivered,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let group = view
+                .history
+                .observe_children()
+                .item(i as u32)
+                .unwrap()
+                .downcast::<gtk::Box>()
+                .unwrap();
+            assert_eq!(
+                group
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                caption(status, 1_750_000_000).unwrap()
+            );
+        }
+        view.input.buffer().set_text("pending draft");
+        owner.close();
+        view.error(Error::NotCurrent);
+        assert!(
+            !view.send.is_sensitive()
+                && !view.input.is_editable()
+                && view.draft().is_empty()
+                && view.history.first_child().is_none()
+        );
+        window.close();
+        println!("{MARKER}");
+    }
+}

@@ -717,6 +717,7 @@ pub struct TcpControlService {
     security_policy: ConnectionSecurityPolicyPublisher,
     max_frame_size: usize,
     transfer_keys: Option<Arc<TransferKeyStore>>,
+    messages: Option<super::device_text::DeviceMessages>,
     inbound_admission: Arc<InboundWorkAdmissionController>,
     callback: Option<TcpControlCallback>,
 }
@@ -746,6 +747,7 @@ impl TcpControlService {
             #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
             playback: None,
             transfer_keys: None,
+            messages: None,
             inbound_admission: Arc::new(InboundWorkAdmissionController::new()),
             callback: None,
         }
@@ -760,6 +762,11 @@ impl TcpControlService {
         }
         self.max_frame_size = bytes;
         Ok(())
+    }
+
+    /// Bind the application message registry to subsequently created MAIN sessions.
+    pub fn set_device_messages(&mut self, messages: super::device_text::DeviceMessages) {
+        self.messages = Some(messages);
     }
 
     /// Install the shared transfer-key store used after exact peer authorization.
@@ -824,6 +831,7 @@ impl TcpControlService {
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         let playback = self.playback.clone();
         let transfer_keys = self.transfer_keys.clone();
+        let messages = self.messages.clone();
         let inbound_admission = Arc::clone(&self.inbound_admission);
         let cb = self.callback.clone();
         let (shutdown, mut shutdown_rx) = watch::channel(false);
@@ -904,6 +912,7 @@ impl TcpControlService {
                 #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
                 let playback = playback.clone();
                 let transfer_keys = transfer_keys.clone();
+                let messages = messages.clone();
                 let connection_admission = Arc::clone(&inbound_admission);
                 let binding = Arc::clone(&binding);
                 connections.spawn(async move {
@@ -919,6 +928,7 @@ impl TcpControlService {
                         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
                         playback,
                         transfer_keys,
+                        messages,
                         callback: cb.clone(),
                         app_rx: None,
                         peer_device_id_hint: None,
@@ -1146,6 +1156,7 @@ impl TcpControlService {
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         let playback = self.playback.clone();
         let transfer_keys = self.transfer_keys.clone();
+        let messages = self.messages.clone();
         let inbound_admission = Arc::clone(&self.inbound_admission);
         let cb = self.callback.clone();
         let peer_device_id = peer_device_id.map(|s| s.to_string());
@@ -1193,6 +1204,7 @@ impl TcpControlService {
                 #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
                 playback,
                 transfer_keys,
+                messages,
                 callback: cb.clone(),
                 app_rx: Some(app_rx),
                 peer_device_id_hint: peer_device_id,
@@ -1380,6 +1392,7 @@ struct TcpControlConnectionTaskParams {
     policy: ConnectionSecurityPolicy,
     max_frame_size: usize,
     transfer_keys: Option<Arc<TransferKeyStore>>,
+    messages: Option<super::device_text::DeviceMessages>,
     callback: Option<TcpControlCallback>,
     app_rx: Option<mpsc::Receiver<BufferedTcpAppPayload>>,
     peer_device_id_hint: Option<String>,
@@ -1874,6 +1887,7 @@ async fn drive_tcp_control_connection(
         policy,
         max_frame_size,
         transfer_keys,
+        messages,
         callback,
         mut app_rx,
         peer_device_id_hint,
@@ -1885,6 +1899,8 @@ async fn drive_tcp_control_connection(
     } = parameters;
     #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
     let mut audio = AudioChannel::new(playback);
+    let mut text_link =
+        super::device_text::Link::new(messages.as_ref().map(|messages| messages.mailbox()));
     let handshake_policy = policy.handshake;
     let local_crypto_suite_policy = policy.local_crypto_suite_policy;
     let trust_policy = policy.trust;
@@ -2046,6 +2062,9 @@ async fn drive_tcp_control_connection(
             audio.invalidate();
         }
         if authorized && !channel.rekey_in_progress() {
+            if let (Some(id), Some(signer)) = (peer_device_id.as_deref(), channel.peer_identity()) {
+                text_link.bind(id, signer);
+            }
             #[cfg(unix)]
             let file_changed = if let Some(store) = transfer_keys.as_ref() {
                 if let (Some(lease), Some(route)) =
@@ -2161,6 +2180,12 @@ async fn drive_tcp_control_connection(
                 }
             }, if rekey_deadline.is_some() => {
                 channel.expire_rekey_if_due()?;
+            }
+            packet = text_link.next(), if authorized && !channel.rekey_in_progress() => {
+                if let Some(payload) = packet {
+                    let sealed = channel.encrypt_app_payload(&payload)?;
+                    send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
+                }
             }
             _ = heartbeat.tick(), if established && !channel.rekey_in_progress() => {
                 let heartbeat_message = AppMessage::Heartbeat(crate::p2p::HeartbeatPayload {
@@ -2599,8 +2624,22 @@ async fn drive_tcp_control_connection(
                                 }
 
                             // JSON AppMessage.
-                            let msg = serde_json::from_slice::<AppMessage>(&plaintext)
-                                .map_err(|error| P2PError::InvalidMessage(format!("invalid authenticated TCP application payload: {error}")))?;
+                            let msg = match serde_json::from_slice::<AppMessage>(&plaintext) {
+                                Ok(message) => message,
+                                // Text and its receipt are strict MAIN-only discriminators.
+                                // They are intentionally absent from WebRTC bootstrap parsing.
+                                Err(_) if authorized && !channel.rekey_in_progress() => {
+                                    match text_link.offer(&plaintext) {
+                                        Ok(()) => {}
+                                        Err(super::device_text::Error::Invalid) => {
+                                            return Err(P2PError::InvalidMessage("invalid authenticated TCP application payload".into()));
+                                        }
+                                        Err(error) => tracing::warn!(?error,"No receipt issued for an unavailable conversation"),
+                                    }
+                                    continue;
+                                }
+                                Err(_) => return Err(P2PError::InvalidMessage("unexpected TCP application payload outside an approved epoch".into())),
+                            };
                             match msg {
                                     AppMessage::PairingIdentityExchange(payload) => {
                                         let pairing = channel.validate_pairing_identity(&payload)?;

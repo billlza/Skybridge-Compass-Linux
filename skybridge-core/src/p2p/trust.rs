@@ -1066,7 +1066,7 @@ impl TrustStore {
         Ok(serde_json::from_str(&raw)?)
     }
 
-    fn ensure_parent_directory(path: &Path) -> Result<(), TrustError> {
+    pub(super) fn ensure_parent_directory(path: &Path) -> Result<(), TrustError> {
         // This root is shared with the identity store, which requires 0700 even
         // when the first operation on a new profile is just a trust lookup.
         let mut builder = fs::DirBuilder::new();
@@ -1084,7 +1084,10 @@ impl TrustStore {
         Ok(())
     }
 
-    fn validate_store_file(path: &Path, metadata: &fs::Metadata) -> Result<(), TrustError> {
+    pub(super) fn validate_store_file(
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<(), TrustError> {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(TrustError::UnsafePath {
                 path: path.to_path_buf(),

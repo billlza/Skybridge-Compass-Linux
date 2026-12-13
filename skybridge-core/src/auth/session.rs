@@ -117,6 +117,9 @@ pub struct AuthSession {
     pub token: SessionToken,
     /// Device ID this session is associated with
     pub device_id: Option<NebulaId>,
+    // Captured when the authentication service publishes a verified session.
+    // A standalone AuthSession::new has no authority over local account history.
+    pub(super) authority: Option<String>,
 }
 
 impl AuthSession {
@@ -127,7 +130,12 @@ impl AuthSession {
             user,
             token,
             device_id: None,
+            authority: None,
         }
+    }
+
+    pub(crate) fn authority(&self) -> Option<&str> {
+        self.authority.as_deref()
     }
 
     /// Associate a device with this session

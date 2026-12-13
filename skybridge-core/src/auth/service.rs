@@ -986,7 +986,8 @@ impl AuthenticationService {
         Ok(())
     }
 
-    fn install_session(&mut self, session: AuthSession) -> Result<&AuthSession, AuthError> {
+    fn install_session(&mut self, mut session: AuthSession) -> Result<&AuthSession, AuthError> {
+        session.authority = Some(self.session_authority()?);
         self.current_session = Some(session);
         if let Err(error) = self.persist_session() {
             self.current_session = None;
@@ -1112,6 +1113,7 @@ impl AuthenticationService {
                 expires_at,
             ),
         );
+        session.authority = Some(persisted.authority);
         if let Some(device_id) = device_id {
             session = session.with_device(device_id);
         }
@@ -2157,6 +2159,7 @@ mod tests {
         let restored = AuthenticationService::decode_persisted_session(&encoded, AUTHORITY)
             .expect("current schema should restore");
 
+        assert_eq!(restored.authority(), Some(AUTHORITY));
         assert_eq!(restored.session_id, original.session_id);
         assert_eq!(restored.user.user_id, original.user.user_id);
         assert_eq!(restored.user.nebula_id, original.user.nebula_id);
@@ -2169,6 +2172,59 @@ mod tests {
         assert_eq!(restored.device_id, original.device_id);
         assert_eq!(restored.token.access_token(), "access-token");
         assert_eq!(restored.token.refresh_token(), Some("refresh-token"));
+    }
+
+    #[test]
+    fn device_text_scope_tracks_verified_authority_subject_and_protected_tenant() {
+        use crate::p2p::device_text::{DeviceMessages, Error};
+        use base64::Engine;
+        let messages = DeviceMessages::new("local-device");
+        let sample = |origin: &str, tenant: &str, editable: &str| {
+            let mut s = test_session(UtcDateTime::now() + SignedDuration::hours(1));
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "sub": "user-123",
+                    "app_metadata": {"tenant_id": tenant},
+                    "user_metadata": {"tenant_id": editable},
+                }))
+                .unwrap(),
+            );
+            s.token = SessionToken::new(
+                format!("e30.{payload}.fixture"),
+                None,
+                "Bearer".into(),
+                UtcDateTime::now() + SignedDuration::hours(1),
+            );
+            let encoded =
+                serde_json::to_string(&PersistedSession::from_session(&s, origin.to_owned()))
+                    .unwrap();
+            AuthenticationService::decode_persisted_session(&encoded, origin).unwrap()
+        };
+        let guest = messages.mailbox();
+        messages
+            .set_account(Some(&sample(AUTHORITY, "tenant", "other")))
+            .unwrap();
+        assert!(!guest.is_current());
+        let current = messages.mailbox();
+        messages
+            .set_account(Some(&sample(AUTHORITY, "tenant", "edited")))
+            .unwrap();
+        assert!(current.is_current());
+        messages
+            .set_account(Some(&sample(AUTHORITY, "next", "edited")))
+            .unwrap();
+        assert!(!current.is_current());
+        let next = messages.mailbox();
+        messages
+            .set_account(Some(&sample("https://other.invalid", "next", "edited")))
+            .unwrap();
+        assert!(!next.is_current());
+        let published = messages.mailbox();
+        let unbound = test_session(UtcDateTime::now() + SignedDuration::hours(1));
+        assert_eq!(messages.set_account(Some(&unbound)), Err(Error::NotCurrent));
+        assert!(!published.is_current() && !messages.mailbox().is_current());
+        messages.set_account(None).unwrap();
+        assert!(messages.mailbox().is_current());
     }
 
     #[test]

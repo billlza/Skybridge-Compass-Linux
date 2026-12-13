@@ -18,6 +18,10 @@ license = "MIT"
 repository = "https://github.com/billlza/Skybridge-Compass-Linux"
 
 [workspace.dependencies]
+# A message and its current delivery attempt must share one durable transaction.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+unicode-segmentation = "1.14.0"
+
 # Async runtime
 tokio = { version = "1.54.1", features = ["full"] }
 async-trait = "0.1.92"

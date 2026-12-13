@@ -8,6 +8,7 @@ mod authenticated_route;
 mod business;
 mod connection;
 mod cross_network;
+pub mod device_text;
 mod driver;
 mod encoding;
 mod framing;

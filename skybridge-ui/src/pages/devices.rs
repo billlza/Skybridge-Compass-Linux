@@ -29,6 +29,8 @@ pub struct DevicesPage {
     lan_actions: [gtk::Button; 2],
     /// Installed only when an authenticated native receiver is available.
     pub audio_action: gtk::Button,
+    /// Messages to a paired signing identity, including an offline peer.
+    pub messages_action: gtk::Button,
     pub cloud: gtk::Box,
     /// Device list
     device_list: gtk::ListBox,
@@ -229,6 +231,13 @@ impl DevicesPage {
             .build();
         panel_header.append(&panel_title);
         panel_header.append(&panel_summary);
+        let messages_action = gtk::Button::with_label(utils::localized_text(
+            "设备消息",
+            "Device messages",
+            "デバイスメッセージ",
+        ));
+        messages_action.set_widget_name("paired-device-messages");
+        panel_header.append(&messages_action);
         panel.append(&panel_header);
 
         let list_frame = gtk::Frame::builder()
@@ -386,6 +395,7 @@ impl DevicesPage {
             qr,
             lan_actions,
             audio_action,
+            messages_action,
             cloud,
             device_list,
             devices,

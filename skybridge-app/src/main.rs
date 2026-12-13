@@ -20,6 +20,7 @@ mod account_profile;
 #[cfg(feature = "webrtc")]
 mod cloud_devices;
 mod decoder_worker;
+mod device_messages;
 #[cfg(feature = "webrtc")]
 mod outbound_transfer;
 #[cfg(all(test, feature = "webrtc"))]
@@ -8074,6 +8075,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     );
     tcp_control.set_inbound_admission_controller(inbound_admission);
     tcp_control.set_transfer_key_store(Arc::clone(&transfer_keys));
+    let device_text = skybridge_core::p2p::device_text::DeviceMessages::new(identity.device_id());
+    tcp_control.set_device_messages(device_text.clone());
+    device_messages::install(
+        window.upcast_ref(),
+        &devices_page.messages_action,
+        runtime.clone(),
+        device_text.clone(),
+    );
     #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
     tcp_control.set_playback_host(playback.clone());
     let tcp_decoder_workers: Arc<std::sync::Mutex<HashMap<String, TcpDecoderWorker>>> =
@@ -8998,8 +9007,13 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         }
     };
+    let close_messages = device_text.clone();
+    app.connect_shutdown(move |_| close_messages.close());
     settings_page.connect_account_changed(move |session| {
         profile_action.set_enabled(session.is_some());
+        if device_text.set_account(session.as_ref()).is_err() {
+            tracing::warn!("Device messages require a current account, authority and tenant");
+        }
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         audio_session(session.as_ref());
         let subject = session.as_ref().map(|s| s.user.user_id.clone());
