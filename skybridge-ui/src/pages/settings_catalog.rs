@@ -2,7 +2,9 @@
 use super::settings_editor::{ChangeHandler, check, preference_section, submit};
 use crate::{NetworkSettings, SettingsChange, utils::localized_text as tr};
 use gtk4::{self as gtk, gio, glib, prelude::*};
-use skybridge_core::discovery::{CatalogService, scan_catalog, service_type};
+use skybridge_core::discovery::{
+    CatalogService, ReceiverKind, scan_airplay, scan_catalog, service_type,
+};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -13,7 +15,12 @@ use std::{
     time::Duration,
 };
 
-type Selection = Rc<dyn Fn() -> Option<String>>;
+#[derive(PartialEq, Eq, Clone)]
+enum Query {
+    Service(String),
+    Receivers,
+}
+type Selection = Rc<dyn Fn() -> Option<Query>>;
 type Filter = Rc<dyn Fn(&CatalogService) -> bool>;
 struct Scan {
     cancel: RefCell<Option<Arc<AtomicBool>>>,
@@ -43,7 +50,12 @@ impl Scan {
                     "該当するデバイスは見つかりません",
                 ));
             } else {
-                self.text.set_text(&visible.join("\n"));
+                let title = tr("符合条件的名称", "Matching names", "一致する名前");
+                self.text.set_text(&format!(
+                    "{title} · {}\n{}",
+                    visible.len(),
+                    visible.join("\n")
+                ));
             }
             self.text.set_visible(true);
         }
@@ -95,7 +107,11 @@ fn browser(parent: &gtk::Box, selected: Selection, filter: Filter, seconds: u32)
             let request = kind.clone();
             let stop = cancel.clone();
             let outcome = gio::spawn_blocking(move || {
-                scan_catalog(&request, Duration::from_secs(u64::from(seconds)), &stop)
+                let budget = Duration::from_secs(u64::from(seconds));
+                match request {
+                    Query::Service(kind) => scan_catalog(&kind, budget, &stop),
+                    Query::Receivers => scan_airplay(budget, &stop),
+                }
             })
             .await;
             state.cancel.borrow_mut().take();
@@ -103,7 +119,7 @@ fn browser(parent: &gtk::Box, selected: Selection, filter: Filter, seconds: u32)
                 .button
                 .set_label(tr("开始扫描", "Start scanning", "スキャンを開始"));
             state.button.set_sensitive(selected().is_some());
-            if cancel.load(Ordering::Acquire) || selected().as_deref() != Some(&kind) {
+            if cancel.load(Ordering::Acquire) || selected().as_ref() != Some(&kind) {
                 state
                     .text
                     .set_text(tr("扫描已停止", "Scan stopped", "スキャンを停止しました"));
@@ -179,7 +195,7 @@ pub(super) fn custom(
             .selected_item()?
             .downcast::<gtk::StringObject>()
             .ok()
-            .map(|v| v.string().to_string())
+            .map(|v| Query::Service(v.string().to_string()))
     });
     let scan = browser(
         &panel,
@@ -212,7 +228,7 @@ pub(super) fn custom(
         let handler = handler.clone();
         let feedback = status.clone();
         move |_| {
-            if let Some(kind) = selected()
+            if let Some(Query::Service(kind)) = selected()
                 && submit(&handler, &feedback, SettingsChange::RemoveService(kind))
             {
                 model.remove(picker.selected());
@@ -245,6 +261,7 @@ pub(super) fn custom(
 }
 pub(super) fn airplay(
     page: &gtk::Box,
+    mdns: &libadwaita::SwitchRow,
     values: &NetworkSettings,
     handler: &ChangeHandler,
     status: &gtk::Label,
@@ -254,6 +271,17 @@ pub(super) fn airplay(
         tr("AirPlay 设备", "AirPlay devices", "AirPlayデバイス"),
         true,
     );
+    let detail = gtk::Label::builder()
+        .label(tr(
+            "仅显示本地网络公告的名称。不会建立连接或开始播放。",
+            "Shows advertised local names without connecting or starting playback.",
+            "ネットワーク上の公開名を表示します。接続や再生は開始しません。",
+        ))
+        .wrap(true)
+        .xalign(0.)
+        .build();
+    detail.add_css_class("dim-label");
+    panel.append(&detail);
     let auto = check(
         &panel,
         tr(
@@ -289,20 +317,21 @@ pub(super) fn airplay(
     let filter: Filter = Rc::new({
         let speakers = speakers.downgrade();
         let others = others.downgrade();
-        move |entry| {
-            let model = entry.model.as_deref().unwrap_or("").to_ascii_lowercase();
-            if model.starts_with("appletv") {
-                true
-            } else if model.starts_with("audioaccessory") || model.starts_with("homepod") {
-                speakers.upgrade().is_some_and(|v| v.is_active())
-            } else {
-                others.upgrade().is_some_and(|v| v.is_active())
-            }
+        move |entry| match entry.receiver_kind() {
+            ReceiverKind::AppleTv => true,
+            ReceiverKind::HomePod => speakers.upgrade().is_some_and(|v| v.is_active()),
+            ReceiverKind::Other => others.upgrade().is_some_and(|v| v.is_active()),
         }
     });
+    let allowed = mdns.downgrade();
     let scan = browser(
         &panel,
-        Rc::new(|| Some("_airplay._tcp.local.".into())),
+        Rc::new(move || {
+            allowed
+                .upgrade()
+                .filter(|row| row.is_active())
+                .map(|_| Query::Receivers)
+        }),
         filter,
         values.discovery_timeout_secs,
     );
@@ -310,8 +339,52 @@ pub(super) fn airplay(
         let state = scan.clone();
         toggle.connect_toggled(move |_| state.render());
     }
+    scan.button.set_widget_name("airplay-search");
+    scan.button.set_sensitive(mdns.is_active());
+    let disabled = gtk::Label::builder()
+        .label(tr(
+            "请在网络设置中开启同一网络设备发现。",
+            "Enable local discovery in Network settings.",
+            "ネットワーク設定でローカル検出を有効にしてください。",
+        ))
+        .wrap(true)
+        .xalign(0.)
+        .visible(!mdns.is_active())
+        .build();
+    panel.append(&disabled);
+    mdns.connect_active_notify({
+        let scan = Rc::downgrade(&scan);
+        let disabled = disabled.downgrade();
+        move |row| {
+            if let Some(note) = disabled.upgrade() {
+                note.set_visible(!row.is_active());
+            }
+            if let Some(scan) = scan.upgrade() {
+                if !row.is_active() {
+                    scan.cancel();
+                    scan.results.borrow_mut().take();
+                    scan.text.set_visible(false);
+                }
+                scan.button
+                    .set_sensitive(row.is_active() && scan.cancel.borrow().is_none());
+            }
+        }
+    });
+    auto.connect_toggled({
+        let scan = Rc::downgrade(&scan);
+        move |toggle| {
+            if toggle.is_active()
+                && toggle.is_mapped()
+                && let Some(scan) = scan.upgrade()
+                && scan.button.is_sensitive()
+                && scan.cancel.borrow().is_none()
+            {
+                scan.button.emit_clicked();
+            }
+        }
+    });
     panel.connect_map(move |_| {
-        if auto.is_active() && scan.cancel.borrow().is_none() {
+        if auto.is_active() && scan.button.is_sensitive() && scan.cancel.borrow().is_none() {
             scan.button.emit_clicked();
         }
     });

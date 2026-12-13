@@ -488,7 +488,7 @@ impl Controller {
     async fn decide(
         &self,
         entry: &Entry,
-        prompt: Prompt,
+        mut prompt: Prompt,
         peer: &str,
         id: &str,
         fp: &str,
@@ -497,14 +497,21 @@ impl Controller {
         let Some(parent) = self.0.parent.upgrade() else {
             return;
         };
-        let dialog = consent_dialog(&prompt, peer, id, fp);
+        let picker = prompt
+            .display
+            .take()
+            .map(crate::sharing_display::Picker::new);
+        let (dialog, sound) = consent_dialog(&prompt, peer, id, fp, picker.as_ref());
         let result = dialog.clone().choose_future(Some(&parent));
         tokio::pin!(result);
         loop {
             tokio::select! {
                 response=&mut result=>{
                     if !self.current_account(generation) || entry.closed.load(Ordering::Acquire) || *entry.local_departure.borrow(){return;}
-                    let decision=share_decision(&prompt, &dialog, response.as_str());
+                    let mut decision=share_decision(&prompt, sound.as_ref(), response.as_str());
+                    if decision!=Decision::Deny && !picker.is_none_or(crate::sharing_display::Picker::confirm) {
+                        decision=Decision::Deny;
+                    }
                     if prompt.reply.send(decision).is_err(){
                         entry.snapshot.lock().status=tr("请求已过期","Request expired","要求が期限切れになりました").into();
                     }
@@ -521,13 +528,8 @@ impl Controller {
     }
 }
 
-fn share_decision(prompt: &Prompt, dialog: &adw::AlertDialog, choice: &str) -> Decision {
-    if prompt.sound
-        && !dialog
-            .extra_child()
-            .and_downcast::<gtk::CheckButton>()
-            .is_some_and(|button| button.is_active())
-    {
+fn share_decision(prompt: &Prompt, sound: Option<&gtk::CheckButton>, choice: &str) -> Decision {
+    if prompt.sound && !sound.is_some_and(gtk::CheckButton::is_active) {
         return Decision::Deny;
     }
     match (choice, prompt.sound) {
@@ -539,11 +541,17 @@ fn share_decision(prompt: &Prompt, dialog: &adw::AlertDialog, choice: &str) -> D
     }
 }
 
-fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::AlertDialog {
+fn consent_dialog(
+    prompt: &Prompt,
+    peer: &str,
+    id: &str,
+    fp: &str,
+    picker: Option<&crate::sharing_display::Picker>,
+) -> (adw::AlertDialog, Option<gtk::CheckButton>) {
     let note = tr(
-        "该设备已通过身份验证。共享主屏幕会显示其他应用和通知。",
-        "This device has been verified. Sharing the primary screen also shows other apps and notifications.",
-        "この端末の本人確認が完了しました。メイン画面のアプリや通知も共有されます。",
+        "该设备已通过身份验证。共享所选屏幕会显示其他应用和通知。",
+        "This device has been verified. Sharing the selected screen also shows other apps and notifications.",
+        "この端末の本人確認が完了しました。選択した画面のアプリや通知も共有されます。",
     );
     let policy = tr(
         "第二台设备先以仅查看方式连接。只有你批准过控制的设备，才能在「管理观看设备」中接收控制权。",
@@ -579,7 +587,11 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
         dialog.add_response("control", allow);
         dialog.set_response_appearance("control", adw::ResponseAppearance::Destructive);
     }
-    if prompt.sound {
+    let controls = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    if let Some(picker) = picker {
+        controls.append(&picker.row);
+    }
+    let sound = if prompt.sound {
         // No default selection. The same explicit choice is required for
         // viewing and for controlling. Decline remains available throughout.
         let audio = gtk::CheckButton::with_label(tr(
@@ -587,7 +599,7 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
             "Also share system audio (excludes microphone)",
             "システム音声も共有する（マイクを除く）",
         ));
-        dialog.set_extra_child(Some(&audio));
+        controls.append(&audio);
         dialog.set_response_enabled("view", false);
         if prompt.allow_input {
             dialog.set_response_enabled("control", false);
@@ -601,35 +613,41 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
                 }
             }
         });
+        Some(audio)
+    } else {
+        None
+    };
+    if picker.is_some() || sound.is_some() {
+        dialog.set_extra_child(Some(&controls));
     }
     dialog.set_close_response("deny");
     dialog.set_default_response(Some("deny"));
-    dialog
+    (dialog, sound)
 }
 
 #[cfg(test)]
 pub(in crate::remote_session::lan) fn check_consent_dialog() {
+    crate::sharing_display::check_picker();
     for allow_input in [false, true] {
         let (reply, _rx) = oneshot::channel();
         let prompt = Prompt {
             sound: true,
             clipboard: false,
             allow_input,
+            display: None,
             reply,
         };
-        let dialog = consent_dialog(&prompt, "Guest", "paired-id", &"a".repeat(64));
-        let sound = dialog
-            .extra_child()
-            .and_downcast::<gtk::CheckButton>()
-            .unwrap();
+        let (dialog, sound) = consent_dialog(&prompt, "Guest", "paired-id", &"a".repeat(64), None);
+        let sound = sound.unwrap();
+        assert!(sound.is_ancestor(&dialog.extra_child().unwrap()));
         assert!(!sound.is_active() && !dialog.is_response_enabled("view"));
-        assert!(share_decision(&prompt, &dialog, "view") == Decision::Deny);
-        assert!(share_decision(&prompt, &dialog, "control") == Decision::Deny);
+        assert!(share_decision(&prompt, Some(&sound), "view") == Decision::Deny);
+        assert!(share_decision(&prompt, Some(&sound), "control") == Decision::Deny);
         sound.set_active(true);
         assert!(dialog.is_response_enabled("view"));
-        assert!(share_decision(&prompt, &dialog, "view") == Decision::ViewWithSound);
+        assert!(share_decision(&prompt, Some(&sound), "view") == Decision::ViewWithSound);
         assert!(
-            share_decision(&prompt, &dialog, "control")
+            share_decision(&prompt, Some(&sound), "control")
                 == if allow_input {
                     Decision::ControlWithSound
                 } else {
@@ -638,7 +656,7 @@ pub(in crate::remote_session::lan) fn check_consent_dialog() {
         );
         sound.set_active(false);
         assert!(!dialog.is_response_enabled("view") && dialog.is_response_enabled("deny"));
-        assert!(share_decision(&prompt, &dialog, "view") == Decision::Deny);
+        assert!(share_decision(&prompt, Some(&sound), "view") == Decision::Deny);
     }
     for (clipboard, allow_input) in [(false, false), (false, true), (true, false), (true, true)] {
         let (reply, _rx) = oneshot::channel();
@@ -646,10 +664,12 @@ pub(in crate::remote_session::lan) fn check_consent_dialog() {
             sound: false,
             clipboard,
             allow_input,
+            display: None,
             reply,
         };
         let fp = "d".repeat(64);
-        let dialog = consent_dialog(&prompt, "<b>Guest</b>", "paired-id", &fp);
+        let (dialog, sound) = consent_dialog(&prompt, "<b>Guest</b>", "paired-id", &fp, None);
+        assert!(sound.is_none() && dialog.extra_child().is_none());
         assert!(!dialog.is_body_use_markup());
         assert!(dialog.body().contains("<b>Guest</b>"));
         assert!(dialog.body().contains(fp.as_str()));

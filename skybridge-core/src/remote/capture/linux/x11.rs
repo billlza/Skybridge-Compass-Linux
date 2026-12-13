@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
-use x11rb::protocol::xproto::{ImageFormat, Screen};
+use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat, Screen};
 use x11rb::rust_connection::RustConnection;
 
 use crate::remote::capture::native_worker::{NativeCaptureWorker, NativeWorkerError};
@@ -22,6 +22,155 @@ use super::pixel_layout::PixelLayout;
 
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn display_error(error: impl std::fmt::Display) -> CaptureError {
+    CaptureError::X11(format!(
+        "Cannot verify the X11 display configuration: {error}"
+    ))
+}
+
+fn image_bounds(
+    region: Option<CaptureRegion>,
+    size: (u32, u32),
+) -> Result<(i16, i16, u16, u16), CaptureError> {
+    let r = region.unwrap_or(CaptureRegion {
+        x: 0,
+        y: 0,
+        width: size.0,
+        height: size.1,
+    });
+    let invalid = || CaptureError::X11("Capture rectangle is outside the X11 root window".into());
+    if r.x < 0
+        || r.y < 0
+        || r.width == 0
+        || r.height == 0
+        || u32::try_from(r.x)
+            .ok()
+            .and_then(|x| x.checked_add(r.width))
+            .is_none_or(|v| v > size.0)
+        || u32::try_from(r.y)
+            .ok()
+            .and_then(|y| y.checked_add(r.height))
+            .is_none_or(|v| v > size.1)
+    {
+        return Err(invalid());
+    }
+    Ok((
+        i16::try_from(r.x).map_err(|_| invalid())?,
+        i16::try_from(r.y).map_err(|_| invalid())?,
+        u16::try_from(r.width).map_err(|_| invalid())?,
+        u16::try_from(r.height).map_err(|_| invalid())?,
+    ))
+}
+
+fn selected_region(
+    screens: &[ScreenInfo],
+    id: u32,
+    approved: Option<CaptureRegion>,
+) -> Result<CaptureRegion, CaptureError> {
+    let mut matches = screens.iter().filter(|s| s.id == id);
+    let screen = matches
+        .next()
+        .ok_or_else(|| CaptureError::X11("The selected monitor was disconnected".into()))?;
+    let actual = CaptureRegion {
+        x: screen.x,
+        y: screen.y,
+        width: screen.width,
+        height: screen.height,
+    };
+    if matches.next().is_some() || approved.is_some_and(|region| region != actual) {
+        return Err(CaptureError::X11(
+            "The approved monitor changed before capture".into(),
+        ));
+    }
+    Ok(actual)
+}
+
+struct DisplayInventory {
+    screens: Vec<ScreenInfo>,
+    monitors: Option<Vec<randr::MonitorInfo>>,
+}
+
+struct BoundOutput {
+    region: Option<CaptureRegion>,
+    monitor: Option<randr::MonitorInfo>,
+}
+
+impl BoundOutput {
+    fn require_current(&self, now: &[randr::MonitorInfo]) -> Result<(), CaptureError> {
+        let Some(old) = &self.monitor else {
+            return Ok(());
+        };
+        let mut matches = now.iter().filter(|m| m.name == old.name);
+        if matches.next().is_none_or(|m| {
+            m.primary != old.primary
+                || m.automatic != old.automatic
+                || (m.x, m.y, m.width, m.height) != (old.x, old.y, old.width, old.height)
+                || m.outputs != old.outputs
+        }) || matches.next().is_some()
+        {
+            return Err(display_error(
+                "the selected logical monitor changed during capture",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn bind_output(
+    conn: &RustConnection,
+    root: u32,
+    screen_size: (u32, u32),
+    config: &CaptureConfig,
+) -> Result<BoundOutput, CaptureError> {
+    let Some(id) = config.screen_id else {
+        image_bounds(config.region, screen_size)?;
+        return Ok(BoundOutput {
+            region: config.region,
+            monitor: None,
+        });
+    };
+    let screen = conn
+        .setup()
+        .roots
+        .iter()
+        .find(|s| s.root == root)
+        .ok_or_else(|| CaptureError::X11("The display server changed before capture".into()))?;
+    if (
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    ) != screen_size
+    {
+        return Err(CaptureError::X11(
+            "The X11 root window changed before capture".into(),
+        ));
+    }
+    conn.randr_select_input(
+        root,
+        randr::NotifyMask::SCREEN_CHANGE
+            | randr::NotifyMask::OUTPUT_CHANGE
+            | randr::NotifyMask::CRTC_CHANGE,
+    )
+    .map_err(display_error)?
+    .check()
+    .map_err(display_error)?;
+    let outputs = X11Capture::get_screen_info_internal(conn, screen)?;
+    let region = selected_region(&outputs.screens, id, config.region)?;
+    image_bounds(Some(region), screen_size)?;
+    let monitor = outputs
+        .monitors
+        .map(|monitors| {
+            monitors
+                .into_iter()
+                .find(|m| m.name == id)
+                .ok_or_else(|| display_error("no matching logical monitor"))
+        })
+        .transpose()?;
+    Ok(BoundOutput {
+        region: Some(region),
+        monitor,
+    })
+}
 
 /// Shared memory segment for X11 capture
 struct ShmSegment {
@@ -176,80 +325,133 @@ impl X11Capture {
     fn get_screen_info_internal(
         conn: &RustConnection,
         screen: &Screen,
-    ) -> Result<Vec<ScreenInfo>, CaptureError> {
+    ) -> Result<DisplayInventory, CaptureError> {
         let mut screens = Vec::new();
 
-        // Try RandR first for multi-monitor support
-        if let Ok(randr_version) = conn.randr_query_version(1, 5)
-            && let Ok(version) = randr_version.reply()
-            && version.major_version >= 1
-            && version.minor_version >= 2
-            && let Ok(resources) = conn.randr_get_screen_resources(screen.root)
-            && let Ok(res) = resources.reply()
-        {
-            for (idx, output) in res.outputs.iter().enumerate() {
-                let Ok(output_info) = conn.randr_get_output_info(*output, res.config_timestamp)
-                else {
-                    continue;
-                };
-                let Ok(info) = output_info.reply() else {
-                    continue;
-                };
-                if info.connection != randr::Connection::CONNECTED || info.crtc == 0 {
-                    continue;
-                }
-                let Ok(crtc_info) = conn.randr_get_crtc_info(info.crtc, res.config_timestamp)
-                else {
-                    continue;
-                };
-                let Ok(crtc) = crtc_info.reply() else {
-                    continue;
-                };
-
-                let name = String::from_utf8_lossy(&info.name).to_string();
-                let refresh_rate = res
-                    .modes
-                    .iter()
-                    .find(|m| crtc.mode != 0 && m.id == crtc.mode)
-                    .map(|m| {
-                        if m.htotal > 0 && m.vtotal > 0 {
-                            m.dot_clock as f32 / (m.htotal as f32 * m.vtotal as f32)
-                        } else {
-                            60.0
-                        }
-                    })
-                    .unwrap_or(60.0);
-
-                screens.push(ScreenInfo {
-                    id: idx as u32,
-                    name,
-                    width: crtc.width as u32,
-                    height: crtc.height as u32,
-                    x: crtc.x as i32,
-                    y: crtc.y as i32,
-                    refresh_rate,
-                    scale: 1.0,
-                    is_primary: idx == 0,
-                });
-            }
+        // Output order is not primary status, and an index can be reused
+        // after a hotplug. Never replace a failed connector query with the
+        // entire root window: that could include other displays.
+        let version = conn
+            .randr_query_version(1, 5)
+            .map_err(display_error)?
+            .reply()
+            .map_err(display_error)?;
+        let version = (version.major_version, version.minor_version);
+        if version < (1, 2) {
+            return Err(CaptureError::X11(
+                "Monitor selection requires RandR 1.2 or later".into(),
+            ));
         }
+        let primary = if version >= (1, 3) {
+            Some(
+                conn.randr_get_output_primary(screen.root)
+                    .map_err(display_error)?
+                    .reply()
+                    .map_err(display_error)?
+                    .output,
+            )
+        } else {
+            None
+        };
+        let res = conn
+            .randr_get_screen_resources(screen.root)
+            .map_err(display_error)?
+            .reply()
+            .map_err(display_error)?;
+        for output in &res.outputs {
+            let info = conn
+                .randr_get_output_info(*output, res.config_timestamp)
+                .map_err(display_error)?
+                .reply()
+                .map_err(display_error)?;
+            if info.status != randr::SetConfig::SUCCESS {
+                return Err(CaptureError::X11(
+                    "Output list changed during display selection".into(),
+                ));
+            }
+            if info.connection != randr::Connection::CONNECTED || info.crtc == 0 {
+                continue;
+            }
+            let crtc = conn
+                .randr_get_crtc_info(info.crtc, res.config_timestamp)
+                .map_err(display_error)?
+                .reply()
+                .map_err(display_error)?;
+            if crtc.status != randr::SetConfig::SUCCESS || crtc.mode == 0 {
+                return Err(CaptureError::X11(
+                    "Display geometry changed during selection".into(),
+                ));
+            }
+            let name = String::from_utf8_lossy(&info.name).to_string();
+            let refresh_rate = res
+                .modes
+                .iter()
+                .find(|m| crtc.mode != 0 && m.id == crtc.mode)
+                .map(|m| {
+                    if m.htotal > 0 && m.vtotal > 0 {
+                        m.dot_clock as f32 / (m.htotal as f32 * m.vtotal as f32)
+                    } else {
+                        60.0
+                    }
+                })
+                .unwrap_or(60.0);
 
-        // Fallback to basic screen info
-        if screens.is_empty() {
             screens.push(ScreenInfo {
-                id: 0,
-                name: "X11 Display".to_string(),
-                width: screen.width_in_pixels as u32,
-                height: screen.height_in_pixels as u32,
-                x: 0,
-                y: 0,
-                refresh_rate: 60.0,
+                id: *output,
+                name,
+                width: crtc.width as u32,
+                height: crtc.height as u32,
+                x: crtc.x as i32,
+                y: crtc.y as i32,
+                refresh_rate,
                 scale: 1.0,
-                is_primary: true,
+                is_primary: primary == Some(*output),
             });
         }
-
-        Ok(screens)
+        // RandR 1.5 logical monitors may tile one physical output or span
+        // more than one connector. Approve exactly the visible rectangles.
+        let monitors = if version >= (1, 5) {
+            let logical = conn
+                .randr_get_monitors(screen.root, true)
+                .map_err(display_error)?
+                .reply()
+                .map_err(display_error)?
+                .monitors;
+            let outputs = std::mem::take(&mut screens);
+            for monitor in &logical {
+                let name = conn
+                    .get_atom_name(monitor.name)
+                    .map_err(display_error)?
+                    .reply()
+                    .map_err(display_error)?
+                    .name;
+                let output = outputs.iter().find(|s| monitor.outputs.contains(&s.id));
+                screens.push(ScreenInfo {
+                    id: monitor.name,
+                    name: String::from_utf8_lossy(&name).into_owned(),
+                    width: u32::from(monitor.width),
+                    height: u32::from(monitor.height),
+                    x: i32::from(monitor.x),
+                    y: i32::from(monitor.y),
+                    // A virtual monitor need not have a physical refresh clock.
+                    refresh_rate: output.map_or(0., |s| s.refresh_rate),
+                    scale: 1.,
+                    is_primary: monitor.primary,
+                });
+            }
+            Some(logical)
+        } else {
+            None
+        };
+        if screens.is_empty() {
+            return Err(CaptureError::X11(
+                "No active display is available for sharing".into(),
+            ));
+        }
+        if let [only] = screens.as_mut_slice() {
+            only.is_primary = true;
+        }
+        Ok(DisplayInventory { screens, monitors })
     }
 
     /// Capture a single frame using SHM
@@ -257,7 +459,7 @@ impl X11Capture {
         conn: &RustConnection,
         root: u32,
         segment: &ShmSegment,
-        region: Option<CaptureRegion>,
+        output: &BoundOutput,
         screen_size: (u32, u32),
         layout: PixelLayout,
         frame_number: u64,
@@ -265,10 +467,7 @@ impl X11Capture {
         let start = Instant::now();
         let (width, height) = screen_size;
 
-        let (x, y, w, h) = match region {
-            Some(r) => (r.x as i16, r.y as i16, r.width as u16, r.height as u16),
-            None => (0, 0, width as u16, height as u16),
-        };
+        let (x, y, w, h) = image_bounds(output.region, (width, height))?;
 
         // Use SHM GetImage for efficient capture
         let cookie = conn
@@ -285,9 +484,21 @@ impl X11Capture {
             )
             .map_err(|e| CaptureError::X11(e.to_string()))?;
 
+        // Some servers change logical monitors without an output or CRTC
+        // event. Queue GetMonitors after GetImage before waiting for either
+        // reply, so a removed tile is rejected before publication.
+        let check = output
+            .monitor
+            .as_ref()
+            .map(|_| conn.randr_get_monitors(root, true))
+            .transpose()
+            .map_err(display_error)?;
         let reply = cookie
             .reply()
             .map_err(|e| CaptureError::X11(e.to_string()))?;
+        if let Some(request) = check {
+            output.require_current(&request.reply().map_err(display_error)?.monitors)?;
+        }
 
         let capture_latency = start.elapsed().as_micros() as u64;
 
@@ -376,6 +587,13 @@ fn run_x11_capture_loop(
         }
     };
 
+    let output = match bind_output(&conn, root, screen_size, &config) {
+        Ok(region) => region,
+        Err(error) => {
+            notify_startup(&mut ready_tx, Err(error));
+            return Ok(());
+        }
+    };
     let buffer_size = layout.buffer_size(screen_size.0, screen_size.1)?;
     let segment = match ShmSegment::new(&conn, buffer_size) {
         Ok(segment) => segment,
@@ -418,12 +636,26 @@ fn run_x11_capture_loop(
             &conn,
             root,
             &segment,
-            config.region,
+            &output,
             screen_size,
             layout,
             frame_number,
         ) {
             Ok(frame) => {
+                // This connection subscribes only to RandR changes. The
+                // GetImage reply orders all preceding output events. Drop
+                // that frame as well and require a new local selection.
+                if config.screen_id.is_some() {
+                    match conn.poll_for_event() {
+                        Ok(None) => {}
+                        Ok(Some(_)) => {
+                            break Err(display_error(
+                                "the display configuration changed during capture",
+                            ));
+                        }
+                        Err(error) => break Err(display_error(error)),
+                    }
+                }
                 permit.send(frame);
                 frame_number += 1;
             }
@@ -540,7 +772,7 @@ impl CaptureBackend for X11Capture {
         let setup = conn.setup();
         let screen = &setup.roots[self.screen_num];
 
-        Self::get_screen_info_internal(conn, screen)
+        Self::get_screen_info_internal(conn, screen).map(|inventory| inventory.screens)
     }
 
     async fn start(
@@ -672,6 +904,49 @@ impl CaptureBackend for X11Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_monitor_cannot_expand_to_a_different_output_or_the_root() {
+        let monitor = ScreenInfo {
+            id: 90,
+            name: "DP-2".into(),
+            width: 1280,
+            height: 720,
+            x: 1920,
+            y: 0,
+            refresh_rate: 60.,
+            scale: 1.,
+            is_primary: false,
+        };
+        let region = CaptureRegion {
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let list = std::slice::from_ref(&monitor);
+        assert_eq!(selected_region(list, 90, None).unwrap(), region);
+        assert_eq!(selected_region(list, 90, Some(region)).unwrap(), region);
+        assert!(selected_region(list, 80, None).is_err());
+        assert!(selected_region(list, 90, Some(CaptureRegion { x: 0, ..region })).is_err());
+        assert!(selected_region(&[monitor.clone(), monitor], 90, Some(region)).is_err());
+        assert_eq!(
+            image_bounds(Some(region), (3200, 1080)).unwrap(),
+            (1920, 0, 1280, 720)
+        );
+        assert!(image_bounds(Some(region), (3199, 1080)).is_err());
+        for bad in [
+            CaptureRegion { x: -1, ..region },
+            CaptureRegion { x: 32768, ..region },
+            CaptureRegion { width: 0, ..region },
+            CaptureRegion {
+                height: u32::MAX,
+                ..region
+            },
+        ] {
+            assert!(image_bounds(Some(bad), (100000, 100000)).is_err());
+        }
+    }
 
     #[test]
     fn test_x11_capture_creation() {

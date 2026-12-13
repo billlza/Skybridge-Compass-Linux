@@ -1074,12 +1074,14 @@ mod audio_reception;
 mod autostart_linux;
 mod desktop_data;
 mod desktop_palette;
+mod desktop_pointer;
 mod desktop_preferences;
 mod desktop_weather;
 mod monitor_actions;
 mod network_log;
 mod pairing_code;
 mod performance_hud;
+mod sharing_display;
 mod sidebar_menu;
 mod transfer_activity;
 mod transfer_history;
@@ -1960,6 +1962,7 @@ enum UiEvent {
     },
     ScreenSharingPrompt {
         connection_id: String,
+        display: Option<sharing_display::Review>,
         system_audio: bool,
         sender_device_id: String,
         decision_tx: tokio::sync::oneshot::Sender<bool>,
@@ -2002,6 +2005,7 @@ struct PendingPeerTrust {
 }
 
 struct PendingScreenSharing {
+    display: Option<sharing_display::Picker>,
     sender_device_id: String,
     system_audio: bool,
     decision_tx: tokio::sync::oneshot::Sender<bool>,
@@ -3905,7 +3909,8 @@ fn finalize_screen_sharing_decision(
 ) {
     if let Some(entry) = pending.borrow_mut().remove(connection_id) {
         app.withdraw_notification(&entry.notification_id);
-        let _ = entry.decision_tx.send(allow);
+        let approved = allow && entry.display.is_none_or(sharing_display::Picker::confirm);
+        let _ = entry.decision_tx.send(approved);
     }
 }
 
@@ -4173,11 +4178,14 @@ fn present_screen_sharing_dialog(
     prompt_overlay: Rc<PromptOverlay>,
     active_prompt: Rc<RefCell<ActivePrompt>>,
 ) {
-    let sender = pending
-        .borrow()
-        .get(&connection_id)
-        .map(|entry| (entry.sender_device_id.clone(), entry.system_audio));
-    let Some((sender, system_audio)) = sender else {
+    let sender = pending.borrow().get(&connection_id).map(|entry| {
+        (
+            entry.sender_device_id.clone(),
+            entry.system_audio,
+            entry.display.as_ref().map(|picker| picker.row.clone()),
+        )
+    });
+    let Some((sender, system_audio, display)) = sender else {
         return;
     };
     use skybridge_ui::utils::localized_text as tr;
@@ -4185,6 +4193,10 @@ fn present_screen_sharing_dialog(
     parent.present();
     *active_prompt.borrow_mut() = ActivePrompt::ScreenShareReview { connection_id };
     prompt_overlay.configure(title, &body, tr("拒绝", "Decline", "拒否"), grant, false);
+    if let Some(display) = display {
+        prompt_overlay.display.append(&display);
+        prompt_overlay.display.set_visible(true);
+    }
     prompt_overlay.show();
 }
 
@@ -6955,6 +6967,7 @@ enum ActivePrompt {
 
 struct PromptOverlay {
     widget: gtk::Overlay,
+    display: gtk::Box,
     title_label: gtk::Label,
     body_label: gtk::Label,
     remember: gtk::CheckButton,
@@ -6971,6 +6984,7 @@ impl PromptOverlay {
         primary_label: &str,
         primary_destructive: bool,
     ) {
+        self.clear_display();
         self.remember.set_visible(false);
         self.remember.set_active(false);
         self.title_label.set_text(title);
@@ -6993,8 +7007,16 @@ impl PromptOverlay {
         self.primary_button.grab_focus();
     }
 
+    fn clear_display(&self) {
+        self.display.set_visible(false);
+        if let Some(row) = self.display.first_child() {
+            self.display.remove(&row);
+        }
+    }
+
     fn hide(&self) {
         self.widget.set_visible(false);
+        self.clear_display();
     }
 }
 
@@ -7416,6 +7438,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         &window,
         &remote_page,
         &settings_page,
+        Rc::new({
+            let source = runtime_settings.clone();
+            move || {
+                source.inspect_current(|settings| {
+                    desktop_pointer::PointerSettings::from(&settings.remote_desktop)
+                })
+            }
+        }),
         runtime.clone(),
     );
     let close_advanced = advanced.clone();
@@ -10145,6 +10175,11 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     app_overlay.set_child(Some(&root_stack));
 
     let prompt_card = build_prompt_card(ShellVariant::Runtime, "", "");
+    let display = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    display.set_visible(false);
+    prompt_card
+        .widget
+        .insert_child_after(&display, Some(&prompt_card.body_label));
     let secondary_button = gtk::Button::builder()
         .label("Decline")
         .css_classes(vec![
@@ -10179,6 +10214,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
     let prompt_overlay = Rc::new(PromptOverlay {
         widget: prompt_layer,
+        display,
         title_label: prompt_card.title_label,
         body_label: prompt_card.body_label,
         remember,
@@ -10918,6 +10954,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     }
                     UiEvent::ScreenSharingPrompt {
                         connection_id,
+                        display,
                         system_audio,
                         sender_device_id,
                         decision_tx,
@@ -10935,6 +10972,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         pending_screen_sharing.borrow_mut().insert(
                             connection_id.clone(),
                             PendingScreenSharing {
+                                display:display.map(sharing_display::Picker::new),
                                 sender_device_id,
                                 system_audio,
                                 decision_tx,
@@ -13231,6 +13269,7 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 if stream_ui_tx
                     .try_send(UiEvent::ScreenSharingPrompt {
                         connection_id: request.connection_id.clone(),
+                        display: None,
                         system_audio: false,
                         sender_device_id: sender_device_id.clone(),
                         decision_tx,

@@ -50,11 +50,23 @@ and ALAC libraries. A source checkout without those libraries still supports
 WAVE and PCM. The signed FFmpeg archive and the Xiph archive can be supplied
 offline by setting `SKYBRIDGE_AUDIO_SOURCE_DIR` to the source kit's inputs folder.
 
+### Nearby media receivers
+
+Open **Settings → Devices → AirPlay** and start a search. Enable network discovery first. Automatic searching on page entry is opt-in. HomePod and other receiver filters apply to the current results. Moving away from the page cancels the search. A result is a local DNS-SD name, which can be advertised by more than one service or device. These names never grant pairing, access to a screen or media playback.
+
+### Video and pointer settings
+
+In **Settings → Remote Desktop**, choose the frame rate, key frame interval and low-latency mode before connecting. The viewer requests a refresh period in frames, a jitter buffer of one frame in low-latency mode or two otherwise, and the corresponding recovery policy. The Apple Silicon option is a request to a compatible host. The host still determines the encoder, performance budget and actual delivery rate.
+
+Pointer and scroll sensitivity range from 0.1 to 5.0. Acceleration depends on movement in frame pixels. You can turn off right-click menus or wheel and trackpad scrolling while retaining normal pointer motion. These choices apply in the built-in LAN, WebRTC and VNC viewers. For a paired LAN session the client also sends the double-click count, with an interval of 200–1,000 ms. The system RDP client uses its own input settings.
+
 ### Desktop connections
+
+Choose the display locally before sharing. When X11 reports several monitors, review the selection in the LAN or WebRTC permission dialog. This requires confirmation even if you usually allow screen sharing automatically. Changes to the selected output or its bounds stop capture. A Wayland share stays bound to the output authorized through the desktop portal.
 
 For **LAN desktop**, sign in, pair the host on the Nearby page and verify the same code on both devices. Choose the host’s dedicated desktop address, then request its screen. The host decides whether to allow viewing or control. Clipboard sharing is off unless requested for this session and a controller grant is active. Only newly copied text and images can be shared. If two sessions are eligible, clipboard forwarding pauses. Stop the session with **End LAN session**. An observer never receives keyboard or pointer control.
 
-This viewer uses a separate authenticated connection to the selected desktop service. It accepts H.264 with versioned input grants. A host that acknowledges session termination can distinguish stopping, withdrawing permission and losing its capture device. Peers that omit this optional acknowledgement can still stream video. Desktop audio is available on the separate WebRTC path.
+This viewer uses a separate authenticated connection to the selected desktop service. It accepts H.264 with versioned input grants. A host that acknowledges session termination can distinguish stopping, withdrawing permission and losing its capture device. Peers that omit this optional acknowledgement can still stream video. LAN and WebRTC both support desktop sound when the build includes audio, UDP is enabled and the host explicitly approves system sound. You can withdraw sound permission from Remote Desktop settings.
 
 On the sharing device, **Manage viewers** lets you invite a second paired LAN viewer. Each invitation requires separate approval. A second viewer starts with view-only access. To transfer control, select a viewer approved for control. The previous device releases held keys and mouse buttons before the next one receives a fresh grant. Reclaim control, stop one selected viewer, or stop all sharing from the host. Closing the controller never promotes another viewer automatically.
 

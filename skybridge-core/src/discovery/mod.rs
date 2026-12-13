@@ -7,7 +7,7 @@ mod manager;
 mod mdns;
 mod service_catalog;
 mod types;
-pub use service_catalog::{CatalogService, scan_catalog, service_type};
+pub use service_catalog::{CatalogService, ReceiverKind, scan_airplay, scan_catalog, service_type};
 
 pub use manager::{DeviceDiscoveryManager, DiscoveryConfig};
 #[cfg(target_os = "linux")]

@@ -67,6 +67,12 @@ preference_group!(Video, RemoteDesktopSettings, {
     trackpad_gestures: bool,
     mouse_sensitivity_tenths: u8,
 });
+preference_group!(Pointer, RemoteDesktopSettings, {
+    scroll_sensitivity_tenths: u8,
+    mouse_acceleration: bool,
+    context_menu: bool,
+    double_click_interval_ms: u16,
+});
 preference_group!(Monitor, MonitorSettings, {
     realtime: bool,
     show_trends: bool,
@@ -119,6 +125,10 @@ struct DesktopDocument {
     files: Files,
     chunk_size_kib: u32,
     video: Video,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_frame_interval: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pointer: Option<Pointer>,
     monitor: Monitor,
     performance: Performance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +159,8 @@ impl PortablePreferences {
             files: Files::capture(&s.transfer),
             chunk_size_kib: (s.transfer.chunk_size_bytes() / 1024) as u32,
             video: Video::capture(&s.remote_desktop),
+            key_frame_interval: Some(s.remote_desktop.key_frame_interval),
+            pointer: Some(Pointer::capture(&s.remote_desktop)),
             monitor: Monitor::capture(&s.monitoring),
             performance: Performance::capture(&s.developer),
             background_performance: Some(s.appearance.performance_mode),
@@ -168,6 +180,12 @@ impl PortablePreferences {
                 doc.files.apply(&mut next.transfer);
                 next.transfer.set_chunk_size_kib(doc.chunk_size_kib)?;
                 doc.video.apply(&mut next.remote_desktop);
+                if let Some(k) = doc.key_frame_interval {
+                    next.remote_desktop.key_frame_interval = k;
+                }
+                if let Some(pointer) = &doc.pointer {
+                    pointer.apply(&mut next.remote_desktop);
+                }
                 doc.monitor.apply(&mut next.monitoring);
                 doc.performance.apply(&mut next.developer);
                 if let Some(mode) = doc.background_performance {
@@ -211,11 +229,47 @@ mod tests {
         assert!(serde_json::from_value::<PortablePreferences>(json).is_err());
     }
     #[test]
+    fn desktop_pointer_settings_roundtrip_preserves_legacy_choices_and_local_permissions() {
+        let mut source = AppSettings::default();
+        source.remote_desktop.mouse_sensitivity_tenths = 50;
+        source.remote_desktop.scroll_sensitivity_tenths = 1;
+        source.remote_desktop.context_menu = false;
+        source.remote_desktop.mouse_acceleration = false;
+        source.remote_desktop.double_click_interval_ms = 350;
+        source.remote_desktop.allow_control = true;
+        let mut json = serde_json::to_value(PortablePreferences::capture(&source)).unwrap();
+        let mut local = AppSettings::default();
+        let imported: PortablePreferences = serde_json::from_value(json.clone()).unwrap();
+        imported.apply(&mut local).unwrap();
+        let saved = &local.remote_desktop;
+        assert_eq!(
+            (
+                saved.mouse_sensitivity_tenths,
+                saved.scroll_sensitivity_tenths,
+                saved.double_click_interval_ms
+            ),
+            (50, 1, 350)
+        );
+        assert!(!saved.allow_control && !saved.context_menu && !saved.mouse_acceleration);
+        json["pointer"]["double_click_interval_ms"] = 199.into();
+        let invalid: PortablePreferences = serde_json::from_value(json.clone()).unwrap();
+        let original = serde_json::to_value(&local).unwrap();
+        assert!(invalid.apply(&mut local).is_err());
+        assert_eq!(original, serde_json::to_value(&local).unwrap());
+        json.as_object_mut().unwrap().remove("pointer").unwrap();
+        local.remote_desktop.scroll_sensitivity_tenths = 25;
+        let legacy: PortablePreferences = serde_json::from_value(json).unwrap();
+        legacy.apply(&mut local).unwrap();
+        assert_eq!(local.remote_desktop.scroll_sensitivity_tenths, 25);
+    }
+
+    #[test]
     fn portable_groups_roundtrip_without_credentials_permissions_scan_or_trust_policy() {
         let mut source = AppSettings::default();
         source.monitoring.max_points = 127;
         source.transfer.set_chunk_size_kib(128).unwrap();
         source.remote_desktop.mouse_sensitivity_tenths = 17;
+        source.remote_desktop.key_frame_interval = 150;
         let exported = serde_json::to_value(PortablePreferences::capture(&source)).unwrap();
         let mut target = AppSettings::default();
         target.security.allow_classic_only = false;
@@ -226,6 +280,7 @@ mod tests {
         expected.monitoring.max_points = 127;
         expected.transfer.set_chunk_size_kib(128).unwrap();
         expected.remote_desktop.mouse_sensitivity_tenths = 17;
+        expected.remote_desktop.key_frame_interval = 150;
         let ro = serde_json::to_string(&PortablePreferences::capture(&target)).unwrap();
         assert!(!ro.contains("local-only-test-marker"));
         serde_json::from_value::<PortablePreferences>(exported.clone())

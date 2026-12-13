@@ -20,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod access;
 mod chooser;
+mod clicks;
 mod sound;
 use sound::Sound;
 #[cfg(target_os = "linux")]
@@ -109,7 +110,6 @@ fn request(
     config.screen_data_channel_enabled = None;
     config.screen_channel_wire_format = None;
     config.supported_video_formats = vec!["h264".into()];
-    config.refresh_strategy = None;
     config.native_audio_track_enabled = None;
     config.native_video_track_ready = None;
     config.audio_sample_rate = None;
@@ -132,7 +132,8 @@ struct Viewer {
     keys: BTreeMap<u32, HidKey>,
     buttons: BTreeSet<u8>,
     point: (f64, f64),
-    last_pointer: Option<(f64, f64)>,
+    pointer: PointerState,
+    clicks: clicks::Clicks,
 }
 
 impl Backend {
@@ -315,7 +316,8 @@ impl Viewer {
             keys: BTreeMap::new(),
             buttons: BTreeSet::new(),
             point: (0.0, 0.0),
-            last_pointer: None,
+            pointer: PointerState::default(),
+            clicks: clicks::Clicks::default(),
         }
     }
 
@@ -455,7 +457,8 @@ impl Viewer {
     fn grant_changed(&mut self, revision: u64) -> Result<(), String> {
         self.keys.clear();
         self.buttons.clear();
-        self.last_pointer = None;
+        self.pointer.reset();
+        self.clicks = clicks::Clicks::default();
         self.publish_access(revision)
     }
 
@@ -563,15 +566,10 @@ impl Viewer {
         socket: &mut PairedDesktop,
         command: Command,
     ) -> Result<(), String> {
-        let (trackpad, sensitivity) = self.backend.current(
+        let prefs = self.backend.current(
             &self.owner,
             self.request.clipboard_sync_enabled,
-            |settings| {
-                (
-                    settings.remote_desktop.trackpad_gestures,
-                    settings.remote_desktop.mouse_sensitivity_tenths,
-                )
-            },
+            |settings| PointerSettings::from(&settings.remote_desktop),
         )?;
         if self.geometry.is_none() || self.access.lease().is_err() {
             return Ok(());
@@ -611,23 +609,30 @@ impl Viewer {
                 }
             }
             Command::Mouse {
-                mut event,
-                touchpad,
+                mut event, ticks, ..
             } => {
-                if touchpad && !trackpad {
-                    return Ok(());
-                }
                 let Some((width, height)) = self.geometry else {
                     return Ok(());
                 };
-                let point = (event.x, event.y);
-                if event.event_type == MouseEventTypeWire::MouseMoved {
-                    (event.x, event.y) = adjusted_pointer(self.last_pointer, point, sensitivity);
+                let count = pointer::prepare(
+                    &mut self.pointer,
+                    prefs,
+                    (u32::from(width), u32::from(height)),
+                    &mut event,
+                    ticks,
+                    self.buttons.contains(&3),
+                )?;
+                if count == 0 {
+                    return Ok(());
                 }
-                self.last_pointer = Some(point);
                 (event.x, event.y) = desktop_point((event.x, event.y), width, height)?;
-                self.input(socket, RemoteMessageTypeWire::MouseEvent, &event)
-                    .await?;
+                let payload =
+                    self.clicks
+                        .classify(&event, (width, height), prefs.click_interval_ms);
+                for _ in 0..count {
+                    self.input(socket, RemoteMessageTypeWire::MouseEvent, &payload)
+                        .await?;
+                }
                 self.point = (event.x, event.y);
                 match event.event_type {
                     MouseEventTypeWire::LeftMouseDown => {
@@ -650,23 +655,25 @@ impl Viewer {
                     self.key(socket, key, false).await?;
                 }
                 for button in std::mem::take(&mut self.buttons) {
-                    self.input(
-                        socket,
-                        RemoteMessageTypeWire::MouseEvent,
-                        &MouseEventWire {
-                            event_type: if button == 1 {
-                                MouseEventTypeWire::LeftMouseUp
-                            } else {
-                                MouseEventTypeWire::RightMouseUp
-                            },
-                            x: self.point.0,
-                            y: self.point.1,
-                            timestamp: now()?,
+                    let event = MouseEventWire {
+                        event_type: if button == 1 {
+                            MouseEventTypeWire::LeftMouseUp
+                        } else {
+                            MouseEventTypeWire::RightMouseUp
                         },
-                    )
-                    .await?;
+                        x: self.point.0,
+                        y: self.point.1,
+                        timestamp: now()?,
+                    };
+                    let size = self
+                        .geometry
+                        .ok_or("missing desktop geometry for release")?;
+                    let payload = self.clicks.classify(&event, size, prefs.click_interval_ms);
+                    self.input(socket, RemoteMessageTypeWire::MouseEvent, &payload)
+                        .await?;
                 }
-                self.last_pointer = None;
+                self.pointer.reset();
+                self.clicks = clicks::Clicks::default();
             }
             Command::Start { .. } | Command::Stop => {
                 return Err("a LAN desktop requires a fresh viewing request".into());

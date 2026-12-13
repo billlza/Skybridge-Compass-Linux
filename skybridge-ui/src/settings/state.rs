@@ -1033,10 +1033,18 @@ pub struct RemoteDesktopSettings {
     pub adaptive_bitrate: bool,
     #[serde(default)]
     pub adaptive_bandwidth: bool,
-    #[serde(default = "default_trackpad_gestures")]
+    #[serde(default = "default_pointer_switch")]
     pub trackpad_gestures: bool,
     #[serde(default = "default_mouse_sensitivity")]
     pub mouse_sensitivity_tenths: u8,
+    #[serde(default = "default_mouse_sensitivity")]
+    pub scroll_sensitivity_tenths: u8,
+    #[serde(default = "default_pointer_switch")]
+    pub mouse_acceleration: bool,
+    #[serde(default = "default_pointer_switch")]
+    pub context_menu: bool,
+    #[serde(default = "default_click_interval")]
+    pub double_click_interval_ms: u16,
     #[serde(default)]
     pub resolution: VideoResolution,
     #[serde(default)]
@@ -1056,6 +1064,9 @@ pub struct RemoteDesktopSettings {
     pub bitrate_mbps: u32,
     /// Target framerate
     pub framerate: u32,
+    /// Requested H.264 refresh period in frames, independent of frame rate.
+    #[serde(default = "default_key_frame_interval")]
+    pub key_frame_interval: u32,
     /// Quality level (1-51, lower = better)
     pub quality: u8,
     /// Enable low latency mode
@@ -1097,8 +1108,14 @@ fn remote_files_enabled_by_default() -> bool {
     true
 }
 
-fn default_trackpad_gestures() -> bool {
+fn default_pointer_switch() -> bool {
     true
+}
+fn default_key_frame_interval() -> u32 {
+    60
+}
+fn default_click_interval() -> u16 {
+    500
 }
 fn default_mouse_sensitivity() -> u8 {
     10
@@ -1111,19 +1128,24 @@ impl Default for RemoteDesktopSettings {
             bandwidth_limit_mbps: 0,
             adaptive_bitrate: false,
             adaptive_bandwidth: false,
-            trackpad_gestures: default_trackpad_gestures(),
+            trackpad_gestures: default_pointer_switch(),
             enable_file_transfer: remote_files_enabled_by_default(),
             mouse_sensitivity_tenths: default_mouse_sensitivity(),
+            scroll_sensitivity_tenths: default_mouse_sensitivity(),
+            mouse_acceleration: default_pointer_switch(),
+            context_menu: default_pointer_switch(),
+            double_click_interval_ms: default_click_interval(),
             resolution: VideoResolution::Native,
             fullscreen_preview: false,
-            prefer_apple_encoder: false,
+            prefer_apple_encoder: true,
             codec: VideoCodec::H264,
             hardware_encoder: HardwareEncoder::Auto,
             preset: EncoderPreset::Fast,
             bitrate_mbps: 8,
             framerate: 30,
+            key_frame_interval: default_key_frame_interval(),
             quality: 23,
-            low_latency: true,
+            low_latency: false,
             tune_screen: true,
             show_cursor: true,
             capture_audio: false,
@@ -1161,12 +1183,12 @@ impl RemoteDesktopSettings {
         self.resolution = resolution;
         self.framerate = framerate;
         self.preset = preset;
+        self.low_latency = profile == "latency";
         self.quality = quality;
         self.adaptive_bitrate = adaptive;
         if self.hardware_encoder == HardwareEncoder::Software {
             self.hardware_encoder = HardwareEncoder::Auto;
         }
-        self.prefer_apple_encoder = true;
         Ok(())
     }
 
@@ -1196,10 +1218,12 @@ impl RemoteDesktopSettings {
     fn validate(&self) -> Result<(), std::io::Error> {
         if self.display_compression_percent.is_some_and(|n| n > 100)
             || self.bandwidth_limit_mbps > 1000
-            || !(1..=30).contains(&self.mouse_sensitivity_tenths)
+            || !(1..=50).contains(&self.mouse_sensitivity_tenths)
+            || !(1..=50).contains(&self.scroll_sensitivity_tenths)
+            || !(200..=1000).contains(&self.double_click_interval_ms)
         {
             return Err(invalid_settings_data(
-                "invalid remote display compression, bandwidth limit or pointer sensitivity",
+                "invalid remote display compression, bandwidth limit or pointer settings",
             ));
         }
         let bitrate = self
@@ -1217,6 +1241,13 @@ impl RemoteDesktopSettings {
         self.framerate
             .checked_mul(2)
             .ok_or_else(|| invalid_settings_data("remote_desktop keyframe interval overflows"))?;
+        if !(30..=240).contains(&self.key_frame_interval)
+            || !self.key_frame_interval.is_multiple_of(30)
+        {
+            return Err(invalid_settings_data(
+                "remote_desktop.key_frame_interval must be a multiple of 30 in 30..=240",
+            ));
+        }
         if !(1..=MAX_REMOTE_FRAMERATE).contains(&self.framerate) {
             return Err(invalid_settings_data(
                 "remote_desktop.framerate must be between 1 and 120",
@@ -1968,7 +1999,10 @@ mod tests {
             ("performance", Some((5120, 2880)), 120, true),
             ("latency", Some((1920, 1080)), 60, true),
         ] {
+            prefs.prefer_apple_encoder = false;
             prefs.apply_video_profile(id).unwrap();
+            assert_eq!(prefs.low_latency, id == "latency");
+            assert!(!prefs.prefer_apple_encoder);
             assert_eq!(
                 (
                     prefs.resolution.size(),
@@ -1987,6 +2021,82 @@ mod tests {
         let old = serde_json::to_value(&prefs).unwrap();
         assert!(prefs.apply_video_profile("unknown").is_err());
         assert_eq!(old, serde_json::to_value(prefs).unwrap());
+    }
+    #[test]
+    fn key_frame_choices_keep_existing_latency_and_encoder_preferences_on_upgrade() {
+        let current = RemoteDesktopSettings::default();
+        assert_eq!(current.key_frame_interval, 60);
+        assert!(!current.low_latency && current.prefer_apple_encoder);
+        let mut old = serde_json::to_value(&current).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("key_frame_interval")
+            .unwrap();
+        old["low_latency"] = true.into();
+        old["prefer_apple_encoder"] = false.into();
+        let mut stored: RemoteDesktopSettings = serde_json::from_value(old).unwrap();
+        assert!(stored.low_latency && !stored.prefer_apple_encoder);
+        assert_eq!(stored.key_frame_interval, 60);
+        for k in [0, 29, 31, 60, 180, 240, 270, u32::MAX] {
+            stored.key_frame_interval = k;
+            assert_eq!(stored.validate().is_ok(), matches!(k, 60 | 180 | 240));
+        }
+    }
+    #[test]
+    fn desktop_pointer_accepts_the_mac_interaction_range() {
+        for gain in [1, 10, 30, 31, 50] {
+            let settings = RemoteDesktopSettings {
+                mouse_sensitivity_tenths: gain,
+                ..Default::default()
+            };
+            assert!(
+                settings.validate().is_ok(),
+                "rejected pointer gain {gain}/10"
+            );
+        }
+        for gain in [0, 51, u8::MAX] {
+            let settings = RemoteDesktopSettings {
+                mouse_sensitivity_tenths: gain,
+                ..Default::default()
+            };
+            assert!(settings.validate().is_err());
+        }
+    }
+    #[test]
+    fn legacy_pointer_defaults_and_invalid_controls() {
+        let mut json = serde_json::to_value(RemoteDesktopSettings::default()).unwrap();
+        for key in [
+            "mouse_acceleration",
+            "context_menu",
+            "scroll_sensitivity_tenths",
+            "double_click_interval_ms",
+        ] {
+            json.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let mut saved: RemoteDesktopSettings = serde_json::from_value(json).unwrap();
+        assert!(saved.mouse_acceleration && saved.context_menu && saved.trackpad_gestures);
+        assert_eq!(
+            (
+                saved.scroll_sensitivity_tenths,
+                saved.double_click_interval_ms
+            ),
+            (10, 500)
+        );
+        for (scroll, interval) in [
+            (1, 200),
+            (50, 1000),
+            (0, 200),
+            (51, 900),
+            (10, 199),
+            (50, 1001),
+        ] {
+            saved.scroll_sensitivity_tenths = scroll;
+            saved.double_click_interval_ms = interval;
+            assert_eq!(
+                saved.validate().is_ok(),
+                matches!((scroll, interval), (1, 200) | (50, 1000))
+            );
+        }
     }
     #[test]
     fn remote_compression_matches_apple_rate_scale_and_never_exceeds_the_local_cap() {

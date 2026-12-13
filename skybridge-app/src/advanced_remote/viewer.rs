@@ -1,4 +1,5 @@
 use super::Mode;
+use crate::desktop_pointer::{PointerSettings, PointerState, notches};
 use glib::translate::IntoGlib;
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use skybridge_desktop_remote::{Control, Display, Input, PictureStats};
@@ -27,11 +28,18 @@ pub(super) struct Viewer {
     sampler: Cell<Option<glib::SourceId>>,
     keys: RefCell<BTreeSet<u32>>,
     mouse: Cell<(u16, u16, u8)>,
+    pointer: RefCell<PointerState>,
+    settings: super::PointerReader,
     application_cursor: Cell<bool>,
     failure: RefCell<Option<String>>,
 }
 impl Viewer {
-    pub fn new(parent: &libadwaita::ApplicationWindow, title: &str, mode: Mode) -> Rc<Self> {
+    pub fn new(
+        parent: &libadwaita::ApplicationWindow,
+        title: &str,
+        mode: Mode,
+        settings: super::PointerReader,
+    ) -> Rc<Self> {
         let window = gtk::Window::builder()
             .title(title)
             .transient_for(parent)
@@ -129,6 +137,8 @@ impl Viewer {
             sampler: Cell::default(),
             keys: RefCell::default(),
             mouse: Cell::default(),
+            pointer: RefCell::default(),
+            settings,
             application_cursor: Cell::new(false),
             failure: RefCell::default(),
         });
@@ -387,6 +397,16 @@ impl Viewer {
     pub fn failure(&self) -> Option<String> {
         self.failure.take()
     }
+    fn pointer_options(&self) -> Option<PointerSettings> {
+        match (self.settings)() {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.failure.replace(Some(e));
+                self.cancel();
+                None
+            }
+        }
+    }
     fn pointer(&self, x: f64, y: f64, button: Option<(u32, bool)>) {
         let (w, h) = self.frame_size.get();
         if w == 0 || h == 0 {
@@ -405,15 +425,25 @@ impl Viewer {
             (x - (a - fw * scale) * 0.5) / scale,
             (y - (b - fh * scale) * 0.5) / scale,
         );
+        if !fx.is_finite() || !fy.is_finite() {
+            return;
+        }
         let mut mask = self.mouse.get().2;
         if mask == 0 && (fx < 0.0 || fy < 0.0 || fx >= fw || fy >= fh) {
+            self.pointer.borrow_mut().reset();
             return;
+        }
+        let Some(options) = self.pointer_options() else {
+            return;
+        };
+        if !options.context_menu {
+            mask &= !4;
         }
         if let Some((key, down)) = button {
             let bit = match key {
                 1 => 1,
                 2 => 2,
-                3 => 4,
+                3 if !down || options.context_menu => 4,
                 _ => return,
             };
             if down {
@@ -422,14 +452,19 @@ impl Viewer {
                 mask &= !bit;
             }
         }
-        let (x, y) = (
-            fx.clamp(0.0, fw - 1.0) as u16,
-            fy.clamp(0.0, fh - 1.0) as u16,
-        );
+        let (max_x, max_y) = ((fw - 1.).max(1.), (fh - 1.).max(1.));
+        let point = (fx.clamp(0., fw - 1.) / max_x, fy.clamp(0., fh - 1.) / max_y);
+        let (x, y) = self
+            .pointer
+            .borrow_mut()
+            .frame(options, (w, h))
+            .position(point);
+        let (x, y) = ((x * max_x).round() as u16, (y * max_y).round() as u16);
         self.mouse.set((x, y, mask));
         self.send(Input::Pointer { x, y, mask });
     }
     fn release(&self) {
+        self.pointer.borrow_mut().reset();
         for keysym in self.keys.take() {
             self.send(Input::Key {
                 down: false,
@@ -485,21 +520,29 @@ impl Viewer {
         scroll.connect_scroll(move |_, dx, dy| {
             if let Some(view) = weak.upgrade().filter(|v| v.screen.has_focus()) {
                 let (x, y, mask) = view.mouse.get();
-                let bit = if dy < 0.0 {
-                    8
-                } else if dy > 0.0 {
-                    16
-                } else if dx < 0.0 {
-                    32
-                } else {
-                    64
+                let Some(options) = view.pointer_options() else {
+                    return glib::Propagation::Stop;
                 };
-                view.send(Input::Pointer {
-                    x,
-                    y,
-                    mask: mask | bit,
-                });
-                view.send(Input::Pointer { x, y, mask });
+                let horizontal = dy == 0.;
+                let steps = view
+                    .pointer
+                    .borrow_mut()
+                    .frame(options, view.frame_size.get())
+                    .scroll(notches(if horizontal { dx } else { dy }), horizontal);
+                let bit = match (horizontal, steps.is_negative()) {
+                    (false, true) => 8,
+                    (false, false) => 16,
+                    (true, true) => 32,
+                    (true, false) => 64,
+                };
+                for _ in 0..steps.unsigned_abs() {
+                    view.send(Input::Pointer {
+                        x,
+                        y,
+                        mask: mask | bit,
+                    });
+                    view.send(Input::Pointer { x, y, mask });
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed

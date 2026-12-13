@@ -28,6 +28,7 @@ pub(super) struct Prompt {
     pub clipboard: bool,
     pub sound: bool,
     pub allow_input: bool,
+    pub display: Option<crate::sharing_display::Review>,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -135,7 +136,7 @@ impl Request {
             || !c.sent_at.is_finite()
             || c.sent_at <= 0.
         {
-            return Err("this desktop requires managed access, a valid transaction and H.264 video on the primary display".into());
+            return Err("this desktop requires managed access, a valid transaction and H.264 video on a locally selected display".into());
         }
         if c.native_audio_track_enabled == Some(true)
             || c.compatibility_audio_fallback_enabled == Some(true)
@@ -362,7 +363,7 @@ impl Sharing {
                     .refuse(
                         &mut socket,
                         "unsupported-configuration",
-                        "Check the primary display, H.264 and both devices’ desktop audio permissions.",
+                        "Check the selected display, H.264 and both devices’ desktop audio permissions.",
                     )
                     .await,
             );
@@ -384,6 +385,7 @@ impl Sharing {
                 );
             }
         };
+        let (pending, display) = crate::sharing_display::Pending::enumerate().await?;
         let (tx, mut rx) = oneshot::channel();
         let clipboard = request.stream.clipboard_sync_enabled;
         let allow_input = self
@@ -399,6 +401,7 @@ impl Sharing {
                 clipboard,
                 sound: requested_sound,
                 allow_input,
+                display,
                 reply: tx,
             })
             .map_err(|_| "desktop approval window was closed")?;
@@ -442,13 +445,14 @@ impl Sharing {
         if approved && (!allow_input || !can_control(&settings, clipboard)) {
             return Err("the requested control permission is no longer available".into());
         }
-        // A host can only offer its primary screen. No remote metadata is
+        // The host selects the display locally. No remote metadata is
         // accepted as the source of an operating system permission.
         // Native permission for a later handoff is prepared only after
         // explicit approval. A second viewer initially receives no lease.
+        let display = pending.approved()?;
         let lease = ticket.approve(approved, clipboard)?.then(Uuid::new_v4);
         let grant = request.receipt(lease)?;
-        let media = DesktopMedia::open(&request.stream, &settings, approved).await;
+        let media = DesktopMedia::open(&request.stream, &settings, approved, &display).await;
         let mut media = match media {
             Ok(media) => media,
             Err(error) => {

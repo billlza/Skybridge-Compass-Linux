@@ -4,6 +4,8 @@ mod advanced_remote;
 #[cfg(all(target_os = "linux", feature = "webrtc", feature = "audio"))]
 #[path = "../src/audio_reception/mod.rs"]
 mod audio_reception;
+#[path = "../src/desktop_pointer.rs"]
+mod desktop_pointer;
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use skybridge_ui::{desktop::DesktopWindow, pages::UsbDeviceSummary};
@@ -58,11 +60,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_height(772)
         .build();
     window.add_css_class("main-window");
-    let ui = DesktopWindow::new(&window, &skybridge_ui::AppSettings::default())?;
+    let settings = skybridge_ui::AppSettings::default();
+    let ui = DesktopWindow::new(&window, &settings)?;
     let controller = advanced_remote::Controller::install(
         &window,
         &ui.remote_page,
         &ui.settings_page,
+        Rc::new(move || {
+            Ok(desktop_pointer::PointerSettings::from(
+                &settings.remote_desktop,
+            ))
+        }),
         Arc::new(tokio::runtime::Runtime::new()?),
     );
     window.set_content(Some(&ui.main_paned));

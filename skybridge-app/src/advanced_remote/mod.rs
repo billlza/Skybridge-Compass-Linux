@@ -40,12 +40,15 @@ struct Target {
     name: String,
     plaintext: bool,
 }
+type PointerReader = Rc<dyn Fn() -> Result<crate::desktop_pointer::PointerSettings, String>>;
+
 #[derive(Clone)]
 pub(super) struct Controller(Rc<Owners>);
 struct Owners {
     parent: glib::WeakRef<adw::ApplicationWindow>,
     page: Weak<RemotePage>,
     settings: Weak<SettingsPage>,
+    pointer_settings: PointerReader,
     runtime: Arc<Runtime>,
     form: RefCell<glib::WeakRef<gtk::Window>>,
     sessions: RefCell<BTreeMap<String, Active>>,
@@ -61,12 +64,14 @@ impl Controller {
         parent: &adw::ApplicationWindow,
         page: &Rc<RemotePage>,
         settings: &Rc<SettingsPage>,
+        pointer_settings: PointerReader,
         runtime: Arc<Runtime>,
     ) -> Self {
         let controller = Self(Rc::new(Owners {
             parent: parent.downgrade(),
             page: Rc::downgrade(page),
             settings: Rc::downgrade(settings),
+            pointer_settings,
             runtime,
             form: Default::default(),
             sessions: Default::default(),
@@ -201,7 +206,12 @@ impl Controller {
             )
             .into());
         }
-        let viewer = Viewer::new(&parent, &title, target.mode);
+        let viewer = Viewer::new(
+            &parent,
+            &title,
+            target.mode,
+            self.0.pointer_settings.clone(),
+        );
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let focus = gtk::Button::builder()
             .hexpand(true)

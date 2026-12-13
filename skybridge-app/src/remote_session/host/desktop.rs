@@ -15,13 +15,14 @@ impl DesktopMedia {
         config: &StreamConfigurationWire,
         settings: &crate::AppSettings,
         control: bool,
+        approved: &crate::sharing_display::Target,
     ) -> Result<Self, String> {
         if !settings.remote_desktop.allow_screen_sharing
             || (control && !settings.remote_desktop.allow_control)
         {
             return Err("screen control settings no longer authorize sharing".into());
         }
-        let (resources, first) = prepare_capture(config, settings, control).await?;
+        let (resources, first) = prepare_capture(config, settings, control, approved).await?;
         Ok(Self {
             resources,
             first: Some(first),

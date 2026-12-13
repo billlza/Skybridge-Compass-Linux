@@ -82,6 +82,10 @@ pub enum SettingsChange {
     TrackpadGestures(bool),
     RemoteFileTransfer(bool),
     PointerSensitivity(u32),
+    ScrollSensitivity(u32),
+    MouseAcceleration(bool),
+    ContextMenu(bool),
+    DoubleClickInterval(u32),
     PreferAppleEncoder(bool),
     RemotePreset(skybridge_core::remote::EncoderPreset),
     VideoProfile(String),
@@ -133,6 +137,8 @@ pub enum SettingsChange {
     ParallelTransfers(usize),
     VideoBitrate(u32),
     VideoFramerate(u32),
+    KeyFrameInterval(u32),
+    LowLatency(bool),
     ClipboardSync(bool),
     AudioRedirection(bool),
     DesktopUdpTransport(bool),
@@ -260,6 +266,16 @@ impl SettingsChange {
                 settings.remote_desktop.enable_file_transfer = *value
             }
             Self::TrackpadGestures(value) => settings.remote_desktop.trackpad_gestures = *value,
+            Self::MouseAcceleration(value) => settings.remote_desktop.mouse_acceleration = *value,
+            Self::ContextMenu(value) => settings.remote_desktop.context_menu = *value,
+            Self::ScrollSensitivity(value) => {
+                settings.remote_desktop.scroll_sensitivity_tenths =
+                    u8::try_from(*value).map_err(|_| "invalid scroll sensitivity")?
+            }
+            Self::DoubleClickInterval(value) => {
+                settings.remote_desktop.double_click_interval_ms =
+                    u16::try_from(*value).map_err(|_| "invalid double click interval")?
+            }
             Self::PointerSensitivity(value) => {
                 settings.remote_desktop.mouse_sensitivity_tenths =
                     u8::try_from(*value).map_err(|_| "invalid pointer sensitivity")?
@@ -430,6 +446,8 @@ impl SettingsChange {
             Self::ParallelTransfers(v) => settings.transfer.max_concurrent = *v,
             Self::VideoBitrate(v) => settings.remote_desktop.bitrate_mbps = *v,
             Self::VideoFramerate(v) => settings.remote_desktop.framerate = *v,
+            Self::KeyFrameInterval(v) => settings.remote_desktop.key_frame_interval = *v,
+            Self::LowLatency(v) => settings.remote_desktop.low_latency = *v,
             Self::AudioRedirection(v) => settings.remote_desktop.audio_redirection = *v,
             Self::DesktopUdpTransport(v) => settings.remote_desktop.enable_udp_transport = *v,
             Self::RemoteAudioMode(v) => settings.remote_desktop.audio_mode = *v,
@@ -1608,7 +1626,7 @@ pub(super) fn build(
         &network,
         tr("发现与连接", "Discovery and connections", "検出と接続"),
     );
-    toggle(
+    let mdns = toggle(
         &g,
         tr(
             "发现同一网络中的设备",
@@ -1726,7 +1744,7 @@ pub(super) fn build(
         handler,
         &status,
     );
-    super::settings_catalog::airplay(&device, &settings.network, handler, &status);
+    super::settings_catalog::airplay(&device, &mdns, &settings.network, handler, &status);
     let filters = preference_section(
         &device,
         tr("设备过滤", "Device filters", "デバイスの絞り込み"),
@@ -2069,6 +2087,35 @@ pub(super) fn build(
         handler,
         &status,
     );
+    let key_label = tr(
+        "关键帧间隔（帧）",
+        "Key frame interval (frames)",
+        "キーフレーム間隔（フレーム）",
+    );
+    let keys = preference_picker(
+        key_label,
+        settings.remote_desktop.key_frame_interval,
+        (30..=240).step_by(30).map(|n| (n, n.to_string())).collect(),
+        SettingsChange::KeyFrameInterval,
+        handler,
+        &status,
+    );
+    keys.set_widget_name("desktop-key-frame-interval");
+    let key_row = adw::ActionRow::builder().title(key_label).build();
+    key_row.add_suffix(&keys);
+    g.add(&key_row);
+    toggle(
+        &g,
+        tr(
+            "请求低延迟视频",
+            "Request low-latency video",
+            "低遅延映像を要求",
+        ),
+        settings.remote_desktop.low_latency,
+        SettingsChange::LowLatency,
+        handler,
+        &status,
+    );
     number(
         &g,
         tr(
@@ -2127,9 +2174,9 @@ pub(super) fn build(
     toggle(
         &g,
         tr(
-            "启用触控板手势",
-            "Enable trackpad gestures",
-            "タッチパッドジェスチャー",
+            "滚轮与触控板滚动",
+            "Wheel and trackpad scrolling",
+            "ホイールとトラックパッドのスクロール",
         ),
         settings.remote_desktop.trackpad_gestures,
         SettingsChange::TrackpadGestures,
@@ -2153,10 +2200,54 @@ pub(super) fn build(
     slider(
         &g,
         tr("鼠标灵敏度", "Pointer sensitivity", "ポインター感度"),
-        1..=30,
+        1..=50,
         u32::from(settings.remote_desktop.mouse_sensitivity_tenths),
         10,
         move |v| submit(&save, &message, SettingsChange::PointerSensitivity(v)),
+    );
+    let save = handler.clone();
+    let message = status.clone();
+    slider(
+        &g,
+        tr("滚动灵敏度", "Scroll sensitivity", "スクロールの感度"),
+        1..=50,
+        u32::from(settings.remote_desktop.scroll_sensitivity_tenths),
+        10,
+        move |v| submit(&save, &message, SettingsChange::ScrollSensitivity(v)),
+    );
+    toggle(
+        &g,
+        tr("鼠标加速", "Mouse acceleration", "マウスの加速"),
+        settings.remote_desktop.mouse_acceleration,
+        SettingsChange::MouseAcceleration,
+        handler,
+        &status,
+    );
+    toggle(
+        &g,
+        tr(
+            "允许右键菜单",
+            "Allow right-click menus",
+            "右クリックメニューを許可",
+        ),
+        settings.remote_desktop.context_menu,
+        SettingsChange::ContextMenu,
+        handler,
+        &status,
+    );
+    let save = handler.clone();
+    let message = status.clone();
+    slider(
+        &g,
+        tr(
+            "双击间隔（毫秒）",
+            "Double-click interval (ms)",
+            "ダブルクリックの間隔（ミリ秒）",
+        ),
+        200..=1000,
+        u32::from(settings.remote_desktop.double_click_interval_ms),
+        1,
+        move |v| submit(&save, &message, SettingsChange::DoubleClickInterval(v)),
     );
     toggle(
         &g,

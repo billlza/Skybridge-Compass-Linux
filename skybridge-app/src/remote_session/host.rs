@@ -717,6 +717,7 @@ fn requires_confirmation(settings: &crate::AppSettings, config: &StreamConfigura
 }
 
 async fn approve(
+    mut display: Option<crate::sharing_display::Review>,
     config: &StreamConfigurationWire,
     state: &super::super::WebRtcSessionState,
     handle: &Arc<WebRtcCrossNetworkHandle>,
@@ -725,7 +726,7 @@ async fn approve(
     let peer = super::super::exact_trusted_webrtc_peer(handle, state).await?;
     let settings = state.runtime_settings.require_current()?;
     let input = can_control(&settings, config);
-    if !requires_confirmation(&settings, config) {
+    if display.is_none() && !requires_confirmation(&settings, config) {
         return Ok(if input {
             ScreenApproval::Control
         } else {
@@ -746,6 +747,7 @@ async fn approve(
             .ui_tx
             .try_send(super::super::UiEvent::ScreenSharingPrompt {
                 connection_id: id.clone(),
+                display: display.take(),
                 system_audio,
                 sender_device_id: peer.device_id.clone(),
                 decision_tx,
@@ -812,8 +814,14 @@ async fn run_host(
     mut control: WorkerControl,
     #[cfg(feature = "audio")] media: MediaAccess,
 ) -> Result<(), String> {
-    let approval = match approve(&config, &state, &handle, &mut control.stopped).await {
-        Ok(ScreenApproval::Declined) => {
+    let review = async {
+        let (pending, display) = crate::sharing_display::Pending::enumerate().await?;
+        let decision = approve(display, &config, &state, &handle, &mut control.stopped).await?;
+        Ok::<_, String>((decision, pending))
+    }
+    .await;
+    let (approval, pending) = match review {
+        Ok((ScreenApproval::Declined, _)) => {
             if let Some(ready) = control.ready.take() {
                 let _ = ready.send(Ok(ScreenApproval::Declined));
             }
@@ -832,7 +840,7 @@ async fn run_host(
         &handle,
         &state,
         &mut control.stopped,
-        approval,
+        (approval, pending),
         #[cfg(feature = "audio")]
         (media, control.invitation.audio.clone()),
     )
@@ -867,7 +875,7 @@ async fn prepare(
     handle: &Arc<WebRtcCrossNetworkHandle>,
     state: &super::super::WebRtcSessionState,
     stopped: &mut watch::Receiver<bool>,
-    approval: ScreenApproval,
+    (approval, pending): (ScreenApproval, crate::sharing_display::Pending),
     #[cfg(feature = "audio")] media: (MediaAccess, Option<watch::Receiver<()>>),
 ) -> Result<(Resources, CapturedFrame), String> {
     super::super::exact_trusted_webrtc_peer(handle, state).await?;
@@ -879,7 +887,8 @@ async fn prepare(
     {
         return Err("screen sharing permission was revoked".into());
     }
-    let (resources, first) = prepare_capture(config, &settings, input_allowed).await?;
+    let approved = pending.approved()?;
+    let (resources, first) = prepare_capture(config, &settings, input_allowed, &approved).await?;
     #[cfg(feature = "audio")]
     let mut resources = resources;
     #[cfg(feature = "audio")]
@@ -941,6 +950,7 @@ async fn prepare_capture(
     config: &StreamConfigurationWire,
     settings: &crate::AppSettings,
     input_allowed: bool,
+    approved: &crate::sharing_display::Target,
 ) -> Result<(Resources, CapturedFrame), String> {
     if !config
         .supported_video_formats
@@ -971,15 +981,11 @@ async fn prepare_capture(
         None
     };
     let screens = capturer.get_screens().await.map_err(|e| e.to_string())?;
-    let screen = if let Some(id) = config.capture_display_id {
-        screens.iter().find(|screen| screen.id == id)
-    } else {
-        screens
-            .iter()
-            .find(|screen| screen.is_primary)
-            .or_else(|| screens.first())
-    }
-    .ok_or("requested capture display is unavailable")?;
+    let screen = approved.resolve(
+        capturer.display_server(),
+        &screens,
+        config.capture_display_id,
+    )?;
     #[cfg(target_os = "linux")]
     if let Some(grant) = output
         && (screen.id, screen.width, screen.height)

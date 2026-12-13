@@ -586,22 +586,26 @@ pub(crate) fn install_input(
         }
     });
     picture.add_controller(key);
+    let position = Rc::new(Cell::new(None));
     let focus = gtk::EventControllerFocus::new();
     focus.connect_leave({
+        let position = position.clone();
         let target = target.clone();
         move |_| {
+            position.set(None);
             release(&target);
         }
     });
     picture.add_controller(focus);
     picture.connect_unmap({
+        let position = position.clone();
         let target = target.clone();
         move |_| {
+            position.set(None);
             release(&target);
         }
     });
     let motion = gtk::EventControllerMotion::new();
-    let position = Rc::new(Cell::new((0.5, 0.5)));
     motion.connect_motion({
         let picture = picture.downgrade();
         let target = target.clone();
@@ -611,10 +615,10 @@ pub(crate) fn install_input(
             let Some(picture) = picture.upgrade().filter(|picture| picture.has_focus()) else {
                 return;
             };
-            let Some(point) = normalized_point(&picture, x, y) else {
+            let Some(point) = normalized_point(&picture, x, y, target()) else {
                 return;
             };
-            position.set(point);
+            position.set(Some(point));
             if last.get().elapsed() < Duration::from_millis(16) {
                 return;
             }
@@ -633,11 +637,11 @@ pub(crate) fn install_input(
             let Some(picture) = picture.upgrade() else {
                 return;
             };
-            let Some(point) = normalized_point(&picture, x, y) else {
+            let Some(point) = normalized_point(&picture, x, y, target()) else {
                 return;
             };
             picture.grab_focus();
-            position.set(point);
+            position.set(Some(point));
             match gesture.current_button() {
                 1 => pointer(&target, MouseEventTypeWire::LeftMouseDown, point),
                 3 => pointer(&target, MouseEventTypeWire::RightMouseDown, point),
@@ -648,33 +652,38 @@ pub(crate) fn install_input(
     click.connect_released({
         let target = target.clone();
         let position = position.clone();
-        move |gesture, _, _, _| match gesture.current_button() {
-            1 => pointer(&target, MouseEventTypeWire::LeftMouseUp, position.get()),
-            3 => pointer(&target, MouseEventTypeWire::RightMouseUp, position.get()),
-            _ => {}
+        move |gesture, _, _, _| {
+            let Some(point) = position.get() else {
+                return;
+            };
+            match gesture.current_button() {
+                1 => pointer(&target, MouseEventTypeWire::LeftMouseUp, point),
+                3 => pointer(&target, MouseEventTypeWire::RightMouseUp, point),
+                _ => {}
+            }
         }
     });
     picture.add_controller(click);
     let scroll = gtk::EventControllerScroll::new(
         gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
     );
-    scroll.connect_scroll(move |controller, _, dy| {
+    scroll.connect_scroll(move |_, _, dy| {
         if !target().is_some_and(|entry| entry.snapshot.lock().keyboard) {
             return glib::Propagation::Proceed;
         }
-        if dy.is_finite() && dy != 0.0 {
-            let touchpad = controller
-                .current_event_device()
-                .is_some_and(|device| device.source() == gdk::InputSource::Touchpad);
+        let ticks = crate::desktop_pointer::notches(dy);
+        if ticks != 0
+            && let Some(point) = position.get()
+        {
             pointer_from(
                 &target,
-                if dy < 0.0 {
+                if ticks < 0 {
                     MouseEventTypeWire::ScrollUp
                 } else {
                     MouseEventTypeWire::ScrollDown
                 },
-                position.get(),
-                touchpad,
+                point,
+                ticks.unsigned_abs() as u8,
             );
         }
         glib::Propagation::Stop
@@ -688,43 +697,70 @@ fn release(target: &Rc<dyn Fn() -> Option<Arc<Entry>>>) {
         entry.snapshot.lock().status = error;
     }
 }
+#[derive(Clone, Copy)]
+struct PointerSample {
+    owner: uuid::Uuid,
+    generation: u64,
+    position: (f64, f64),
+    frame: (u32, u32),
+}
 fn pointer(
     target: &Rc<dyn Fn() -> Option<Arc<Entry>>>,
     kind: MouseEventTypeWire,
-    point: (f64, f64),
+    point: PointerSample,
 ) {
-    pointer_from(target, kind, point, false);
+    pointer_from(target, kind, point, 1);
 }
 fn pointer_from(
     target: &Rc<dyn Fn() -> Option<Arc<Entry>>>,
     kind: MouseEventTypeWire,
-    point: (f64, f64),
-    touchpad: bool,
+    point: PointerSample,
+    ticks: u8,
 ) {
-    if let Some(entry) = target().filter(|entry| entry.snapshot.lock().keyboard) {
+    if let Some(entry) = target().filter(|entry| {
+        let current = entry.snapshot.lock();
+        entry.token == point.owner && current.generation == point.generation && current.keyboard
+    }) {
         let result = now().and_then(|timestamp| {
-            entry.send(Command::Mouse {
-                event: MouseEventWire {
-                    event_type: kind,
-                    x: point.0,
-                    y: point.1,
-                    timestamp,
+            entry.send_for(
+                point.generation,
+                Command::Mouse {
+                    event: MouseEventWire {
+                        event_type: kind,
+                        x: point.position.0,
+                        y: point.position.1,
+                        timestamp,
+                    },
+                    frame: point.frame,
+                    ticks,
                 },
-                touchpad,
-            })
+            )
         });
         if let Err(error) = result {
             entry.snapshot.lock().status = error;
         }
     }
 }
-fn normalized_point(picture: &gtk::Picture, x: f64, y: f64) -> Option<(f64, f64)> {
+fn normalized_point(
+    picture: &gtk::Picture,
+    x: f64,
+    y: f64,
+    entry: Option<Arc<Entry>>,
+) -> Option<PointerSample> {
+    let entry = entry?;
+    let generation = {
+        let status = entry.snapshot.lock();
+        if !status.keyboard {
+            return None;
+        }
+        status.generation
+    };
     let paint = picture.paintable()?;
     let (width, height) = (
         f64::from(paint.intrinsic_width()),
         f64::from(paint.intrinsic_height()),
     );
-    if width <= 0.0 || height <= 0.0 {
+    if width < 2.0 || height < 2.0 {
         return None;
     }
     let scale = (f64::from(picture.width()) / width).min(f64::from(picture.height()) / height);
@@ -736,12 +772,48 @@ fn normalized_point(picture: &gtk::Picture, x: f64, y: f64) -> Option<(f64, f64)
         (x - (f64::from(picture.width()) - draw_width) / 2.0) / draw_width,
         (y - (f64::from(picture.height()) - draw_height) / 2.0) / draw_height,
     );
-    ((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)).then_some(point)
+    ((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)).then_some(PointerSample {
+        owner: entry.token,
+        generation,
+        position: point,
+        frame: (width as u32, height as u32),
+    })
 }
 
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[test]
+    fn cached_pointer_samples_never_move_to_a_replaced_owner_or_grant() {
+        let (entry, mut events) = Entry::new("same", Arc::new(AtomicBool::new(false)), true, "");
+        entry.snapshot.lock().keyboard = true;
+        let (other, _) = Entry::new("same", Arc::new(AtomicBool::new(false)), true, "");
+        let target: Rc<dyn Fn() -> Option<Arc<Entry>>> = Rc::new({
+            let entry = entry.clone();
+            move || Some(entry.clone())
+        });
+        let mut sample = PointerSample {
+            owner: other.token,
+            generation: 0,
+            position: (0.5, 0.5),
+            frame: (320, 192),
+        };
+        pointer(&target, MouseEventTypeWire::LeftMouseUp, sample);
+        sample.owner = entry.token;
+        entry.snapshot.lock().generation = 1;
+        pointer(&target, MouseEventTypeWire::ScrollDown, sample);
+        assert!(matches!(
+            events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        sample.generation = 1;
+        pointer(&target, MouseEventTypeWire::ScrollDown, sample);
+        assert!(matches!(
+            events.try_recv(),
+            Ok((1, Command::Mouse { ticks: 1, .. }))
+        ));
+    }
 
     #[test]
     fn screen_choices_are_scoped_to_the_selected_owner_and_the_live_audio_permission() {

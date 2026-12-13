@@ -1,5 +1,6 @@
 //! Session-owned remote viewing, clipboard and physical input. GTK objects stay
 //! on the main context; authenticated protocol operations stay in the router.
+use crate::desktop_pointer::{PointerSettings, PointerState};
 use parking_lot::Mutex;
 use skybridge_core::{
     p2p::TrustStore,
@@ -47,7 +48,8 @@ pub(super) enum Command {
     },
     Mouse {
         event: MouseEventWire,
-        touchpad: bool,
+        frame: (u32, u32),
+        ticks: u8,
     },
     ReleaseInput,
     Clipboard(RemoteClipboardWire),
@@ -268,7 +270,7 @@ pub(super) struct SessionRemote {
     keys: BTreeMap<u32, HidKey>,
     buttons: BTreeSet<u8>,
     last_pointer: (f64, f64),
-    last_source_pointer: Option<(f64, f64)>,
+    pointer: PointerState,
     presentation_closed: Arc<AtomicBool>,
     host: Option<host::Host>,
     host_configuration: skybridge_core::webrtc::StreamConfigurationNegotiator,
@@ -306,7 +308,7 @@ impl SessionRemote {
                 keys: BTreeMap::new(),
                 buttons: BTreeSet::new(),
                 last_pointer: (0.5, 0.5),
-                last_source_pointer: None,
+                pointer: PointerState::default(),
                 presentation_closed: Arc::new(AtomicBool::new(true)),
                 host: None,
                 host_configuration: skybridge_core::webrtc::StreamConfigurationNegotiator::new(),
@@ -445,30 +447,26 @@ impl SessionRemote {
             }
             Command::Mouse {
                 mut event,
-                touchpad,
+                frame,
+                ticks,
             } => {
                 self.require_input()?;
-                if touchpad && !settings.remote_desktop.trackpad_gestures {
+                let count = pointer::prepare(
+                    &mut self.pointer,
+                    PointerSettings::from(&settings.remote_desktop),
+                    frame,
+                    &mut event,
+                    ticks,
+                    self.buttons.contains(&3),
+                )?;
+                if count == 0 {
                     return Ok(());
                 }
-                if !event.x.is_finite()
-                    || !event.y.is_finite()
-                    || !(0.0..=1.0).contains(&event.x)
-                    || !(0.0..=1.0).contains(&event.y)
-                {
-                    return Err("pointer is outside the displayed remote frame".into());
-                }
-                let point = (event.x, event.y);
-                if event.event_type == MouseEventTypeWire::MouseMoved {
-                    (event.x, event.y) = adjusted_pointer(
-                        self.last_source_pointer,
-                        point,
-                        settings.remote_desktop.mouse_sensitivity_tenths,
-                    );
-                }
-                self.last_source_pointer = Some(point);
                 self.last_pointer = (event.x, event.y);
-                send(handle, RemoteMessageTypeWire::MouseEvent, &event).await?;
+                for _ in 0..count {
+                    self.require_input()?;
+                    send(handle, RemoteMessageTypeWire::MouseEvent, &event).await?;
+                }
                 match event.event_type {
                     MouseEventTypeWire::LeftMouseDown => {
                         self.buttons.insert(1);
@@ -630,6 +628,7 @@ impl SessionRemote {
             send(handle, RemoteMessageTypeWire::MouseEvent, &event).await?;
         }
         self.buttons.clear();
+        self.pointer.reset();
         Ok(())
     }
     async fn stop(&mut self, handle: &Arc<WebRtcCrossNetworkHandle>) -> Result<(), String> {
@@ -641,7 +640,7 @@ impl SessionRemote {
         send_screen_stop(handle).await
     }
     fn retire(&mut self) {
-        self.last_source_pointer = None;
+        self.pointer.reset();
         self.presentation_closed.store(true, Ordering::Release);
         for config in [
             self.pending.take().map(|(config, _)| config),
@@ -715,26 +714,19 @@ fn viewer_configuration(
         .remote_desktop
         .display_compression_percent
         .map(i32::from);
+    let fast = settings.remote_desktop.low_latency;
+    config.key_frame_interval = i32::try_from(settings.remote_desktop.key_frame_interval)
+        .map_err(|_| "invalid key frame interval")?;
+    config.low_latency_mode = fast;
+    config.refresh_strategy = Some(if fast { "instant" } else { "balanced" }.into());
+    config.loss_recovery_mode = Some(if fast { "fast-retransmit" } else { "balanced" }.into());
+    config.jitter_buffer_frames = Some(if fast { 1 } else { 2 });
     config.enable_apple_silicon_optimization = settings.remote_desktop.prefer_apple_encoder;
     config.enable_hardware_acceleration = settings.remote_desktop.hardware_encoder
         != skybridge_core::remote::HardwareEncoder::Software;
     Ok(config)
 }
 
-fn adjusted_pointer(
-    previous: Option<(f64, f64)>,
-    point: (f64, f64),
-    sensitivity: u8,
-) -> (f64, f64) {
-    let Some(previous) = previous.filter(|_| sensitivity != 10) else {
-        return point;
-    };
-    let scale = f64::from(sensitivity) / 10.0;
-    (
-        (previous.0 + (point.0 - previous.0) * scale).clamp(0.0, 1.0),
-        (previous.1 + (point.1 - previous.1) * scale).clamp(0.0, 1.0),
-    )
-}
 fn now() -> Result<f64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -776,6 +768,7 @@ async fn send_counted<T: serde::Serialize>(
 }
 
 pub(super) mod lan;
+mod pointer;
 mod ui;
 use ui::run_clipboard_bridge;
 pub(super) use ui::{install_input, install_ui};
@@ -788,24 +781,3 @@ pub(super) use audio::MediaAccess;
 mod host;
 #[cfg(target_os = "linux")]
 mod host_access;
-
-#[cfg(test)]
-mod pointer_sensitivity_tests {
-    use super::adjusted_pointer;
-    #[test]
-    fn absolute_input_stays_bounded_and_a_new_view_has_no_previous_device_delta() {
-        assert_eq!(adjusted_pointer(None, (0.8, 0.2), 30), (0.8, 0.2));
-        assert_eq!(
-            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 10),
-            (0.75, 0.25)
-        );
-        assert_eq!(
-            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 30),
-            (1., 0.)
-        );
-        assert_eq!(
-            adjusted_pointer(Some((0.5, 0.5)), (0.75, 0.25), 5),
-            (0.625, 0.375)
-        );
-    }
-}

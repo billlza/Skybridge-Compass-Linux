@@ -61,6 +61,40 @@ fn receipt(
 }
 
 #[test]
+fn both_viewers_request_the_selected_video_controls_without_enabling_sound() {
+    let selection = selection();
+    for fast in [false, true] {
+        let mut settings = AppSettings::default();
+        settings.remote_desktop.low_latency = fast;
+        settings.remote_desktop.key_frame_interval = 210;
+        settings.remote_desktop.prefer_apple_encoder = !fast;
+        settings.remote_desktop.framerate = 75;
+        settings.validate().unwrap();
+        for stream in [
+            viewer_configuration(&settings, false).unwrap(),
+            request(&settings, &selection).unwrap(),
+        ] {
+            assert_eq!(
+                (stream.target_frame_rate, stream.key_frame_interval),
+                (75, 210)
+            );
+            assert_eq!(stream.low_latency_mode, fast);
+            assert_eq!(stream.enable_apple_silicon_optimization, !fast);
+            assert_eq!(
+                stream.refresh_strategy.as_deref(),
+                Some(if fast { "instant" } else { "balanced" })
+            );
+            assert_eq!(stream.jitter_buffer_frames, Some(if fast { 1 } else { 2 }));
+            assert_eq!(
+                stream.loss_recovery_mode.as_deref(),
+                Some(if fast { "fast-retransmit" } else { "balanced" })
+            );
+            assert_eq!(stream.audio_redirection_enabled, Some(false));
+        }
+    }
+}
+
+#[test]
 fn desktop_configuration_offers_only_implemented_channels_and_scopes_all_input() {
     let selected = selection();
     let cfg = request(&AppSettings::default(), &selected).unwrap();
