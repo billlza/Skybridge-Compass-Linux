@@ -17684,6 +17684,7 @@ mod discovery_schedule_tests {
             search.emit_by_name::<()>("search-changed", &[]);
             list.row_at_index(0).filter(|r| r.is_child_visible())
         };
+        let original = list.row_at_index(0).unwrap();
         assert!(
             query("Tablet").is_none(),
             "the hidden advertisement matched another device's row"
@@ -17697,8 +17698,34 @@ mod discovery_schedule_tests {
                 .emit_clicked();
         }
         assert!(query("192.0.2.37").is_none());
-        assert!(query("").is_some());
+        assert_eq!(query(""), Some(original));
         assert_eq!(*selection.borrow(), ["exact", "exact", "exact"]);
+        let many = (0..125)
+            .map(|i| {
+                let mut peer = DiscoveredDevice::new(
+                    format!("peer-{i}"),
+                    format!("Machine {i}"),
+                    "c".repeat(64),
+                    Platform::Linux,
+                );
+                peer.addresses.push("192.0.2.100:4200".parse().unwrap());
+                peer
+            })
+            .collect::<Vec<_>>();
+        page.set_memory_optimization(true);
+        page.update_devices(&many);
+        assert!(list.row_at_index(119).is_some() && list.row_at_index(120).is_none());
+        query("Machine 124")
+            .unwrap()
+            .child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert_eq!(selection.borrow().last().unwrap(), "peer-124");
+        assert!(list.row_at_index(1).is_none());
+        assert!(query("").is_some());
+        assert!(list.row_at_index(119).is_some() && list.row_at_index(120).is_none());
         println!("{MARKER}");
     }
 

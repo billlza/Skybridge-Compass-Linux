@@ -378,7 +378,7 @@ impl DevicesPage {
         let weak = Rc::downgrade(&nearby);
         nearby.search.connect_search_changed(move |_| {
             if let Some(list) = weak.upgrade() {
-                list.render();
+                list.apply_search();
             }
         });
 
@@ -539,7 +539,7 @@ impl DevicesPage {
                 self.nearby.stack.set_visible_child_name("empty");
             }
         } else if !self.nearby.search.text().trim().is_empty() {
-            self.nearby.render();
+            self.nearby.apply_search();
         } else if self.nearby.device_list.first_child().is_none() {
             self.nearby
                 .set_nearby_status(utils::text(if self.nearby.discovery_enabled.get() {
@@ -560,31 +560,59 @@ impl NearbyList {
     }
 
     fn render(&self) {
+        self.refresh(true);
+    }
+
+    fn apply_search(&self) {
+        self.refresh(false);
+    }
+
+    fn refresh(&self, observations_changed: bool) {
+        const ROW_LIMIT: usize = 120;
         let query = self.search.text().trim().to_lowercase();
         let devices = self.devices.borrow();
-        // Clear existing
-        while let Some(child) = self.device_list.first_child() {
-            self.device_list.remove(&child);
-        }
-
-        let callback = self.on_device_activated.borrow().clone();
-        let visible: Vec<_> = devices
+        let bounded = self.optimize_memory.get() && devices.len() > ROW_LIMIT;
+        // Apply the presentation policy before indexing rows. For a capped
+        // list, search all observations before taking the first page of hits.
+        let rows: Vec<_> = devices
             .iter()
             .filter(|peer| !self.hide_offline.get() || peer.is_online)
             .filter(|peer| !self.connectable_only.get() || peer.has_control_endpoint())
-            .filter(|peer| matches_device_query(peer, &query))
-            .take(if self.optimize_memory.get() {
-                120
-            } else {
-                usize::MAX
-            })
+            .map(|peer| (peer, matches_device_query(peer, &query)))
+            .filter(|(_, matches)| !bounded || *matches)
+            .take(if bounded { ROW_LIMIT } else { usize::MAX })
             .collect();
-        if visible.is_empty() && !query.is_empty() {
-            self.set_nearby_status(utils::text("No matching devices"));
-            self.panel_summary
-                .set_text(&format!("0 {}", utils::text("devices")));
-            self.stack.set_visible_child_name("list");
-        } else if visible.is_empty() {
+
+        // Ordinary typing only updates GTK visibility, preserving the same
+        // buttons, their focus and the connection bound to each button.
+        if observations_changed || bounded {
+            while let Some(child) = self.device_list.first_child() {
+                self.device_list.remove(&child);
+            }
+            let callback = self.on_device_activated.borrow().clone();
+            for &(device, _) in &rows {
+                let card = DeviceCard::with_presentation(
+                    device,
+                    self.show_details.get(),
+                    self.show_icons.get(),
+                );
+                if let Some(cb) = callback.as_ref() {
+                    let device = device.clone();
+                    let cb = cb.clone();
+                    card.connect_activated(move || cb(device.clone()));
+                }
+                self.device_list.append(&card.widget);
+            }
+        }
+
+        let matches: Vec<_> = rows.iter().map(|(_, matched)| *matched).collect();
+        let count = matches.iter().filter(|matched| **matched).count();
+        self.device_list.set_filter_func(move |row| {
+            usize::try_from(row.index())
+                .ok()
+                .is_some_and(|i| matches.get(i) == Some(&true))
+        });
+        if count == 0 && query.is_empty() {
             self.set_nearby_status(utils::text(if self.discovery_enabled.get() {
                 "No peers discovered"
             } else {
@@ -593,24 +621,14 @@ impl NearbyList {
             self.panel_summary.set_text(utils::text("Empty"));
             self.stack.set_visible_child_name("empty");
         } else {
-            self.set_nearby_status(utils::text("Nearby peers available"));
+            self.set_nearby_status(utils::text(if count == 0 {
+                "No matching devices"
+            } else {
+                "Nearby peers available"
+            }));
             self.panel_summary
-                .set_text(&format!("{} {}", visible.len(), utils::text("devices")));
+                .set_text(&format!("{count} {}", utils::text("devices")));
             self.stack.set_visible_child_name("list");
-
-            for device in visible {
-                let card = DeviceCard::with_presentation(
-                    device,
-                    self.show_details.get(),
-                    self.show_icons.get(),
-                );
-                if let Some(cb) = callback.as_ref() {
-                    let device_clone = device.clone();
-                    let cb = cb.clone();
-                    card.connect_activated(move || cb(device_clone.clone()));
-                }
-                self.device_list.append(&card.widget);
-            }
         }
     }
 }
