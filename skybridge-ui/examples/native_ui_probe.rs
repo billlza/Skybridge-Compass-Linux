@@ -431,6 +431,121 @@ fn check_window_controls(with_manager: bool) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+fn check_sign_in_layout() {
+    use skybridge_ui::{LoginPage, utils::localized_text as tr};
+    let page = LoginPage::new();
+    let tree = descendants(page.widget.upcast_ref());
+    let tagged = |class: &str| {
+        let widgets: Vec<_> = tree.iter().filter(|w| w.has_css_class(class)).collect();
+        assert_eq!(
+            widgets.len(),
+            1,
+            "expected one {class} in the real sign-in page"
+        );
+        widgets[0].clone()
+    };
+    assert!(
+        tree.iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>())
+            .any(|label| label.text()
+                == tr(
+                    "跨网无感，安全即达。",
+                    "Seamless across networks, secure by default.",
+                    "ネットワークを越えて、自然に安全へ。",
+                )),
+        "missing Mac sign-in headline"
+    );
+    assert_eq!(
+        tree.iter()
+            .filter(|w| w.has_css_class("auth-benefit"))
+            .count(),
+        3
+    );
+    let tabs = ["auth-apple", "auth-nebula", "auth-phone", "auth-email"]
+        .map(|name| tagged(name).downcast::<gtk::ToggleButton>().unwrap());
+    let deck = tagged("auth-forms").downcast::<gtk::Stack>().unwrap();
+    let current = |slot: usize, name: &str| {
+        assert_eq!(deck.visible_child_name().as_deref(), Some(name));
+        for (i, tab) in tabs.iter().enumerate() {
+            assert_eq!(tab.is_active(), i == slot);
+            let mark = descendants(tab.upcast_ref())
+                .into_iter()
+                .find(|w| w.has_css_class("auth-check"))
+                .unwrap();
+            assert_eq!(mark.is_visible(), i == slot);
+        }
+    };
+    current(0, "apple");
+    assert!(!tabs[1].is_sensitive());
+    assert!(!tagged("auth-guest").is_sensitive());
+    tabs[2].emit_clicked();
+    current(2, "phone");
+    tabs[3].emit_clicked();
+    current(3, "email");
+    let toggle = tagged("auth-sign-up")
+        .downcast::<gtk::ToggleButton>()
+        .unwrap();
+    let register = tagged("auth-register").downcast::<gtk::Button>().unwrap();
+    let login = tagged("auth-submit-email")
+        .downcast::<gtk::Button>()
+        .unwrap();
+    let original_label = login.label().unwrap();
+    assert_eq!(
+        original_label,
+        tr("邮箱登录", "Sign in with Email", "メールでログイン")
+    );
+    let registrations = Rc::new(Cell::new(0u8));
+    let called = registrations.clone();
+    page.connect_register(move |_, _| called.set(called.get() + 1));
+    let sign_ins = Rc::new(Cell::new(0u8));
+    let called = sign_ins.clone();
+    page.connect_login(move |_, _| called.set(called.get() + 1));
+    let fields: Vec<_> = tree
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::PasswordEntry>())
+        .collect();
+    let [password, confirm] = fields.as_slice() else {
+        panic!("expected separate password and confirmation fields");
+    };
+    password.set_text("sample");
+    password.emit_activate();
+    assert_eq!((sign_ins.get(), registrations.get()), (1, 0));
+    toggle.emit_clicked();
+    assert!(register.is_visible() && !login.is_visible());
+    assert_eq!(
+        registrations.get(),
+        0,
+        "changing the form must never submit it"
+    );
+    password.emit_activate();
+    confirm.set_text("mismatch");
+    confirm.emit_activate();
+    assert!(tagged("login-status").is_visible());
+    assert_eq!((sign_ins.get(), registrations.get()), (1, 0));
+    confirm.set_text("sample");
+    confirm.emit_activate();
+    assert_eq!((sign_ins.get(), registrations.get()), (1, 1));
+    page.clear_private_fields();
+    assert!(password.text().is_empty() && confirm.text().is_empty());
+    assert!(!toggle.is_active() && !tagged("login-status").is_visible());
+    assert!(!register.is_visible() && login.is_visible());
+    page.set_loading(true);
+    assert!(tabs.iter().all(|tab| !tab.is_sensitive()));
+    assert!(!login.is_sensitive());
+    password.emit_activate();
+    assert_eq!((sign_ins.get(), registrations.get()), (1, 1));
+    page.set_loading(false);
+    assert_eq!(login.label().unwrap(), original_label);
+    assert!(tabs[3].is_sensitive() && !tabs[1].is_sensitive());
+    page.show_error("test status");
+    assert!(tagged("login-status").is_visible());
+    page.clear_status();
+    assert!(!tagged("login-status").is_visible());
+    println!(
+        "SIGN_IN_LAYOUT_VERIFIED: header, methods, registration, busy state and localized controls"
+    );
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         std::env::var("SKYBRIDGE_ISOLATED_DISPLAY").as_deref(),
@@ -440,6 +555,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--window-manager") {
         return check_window_controls(true);
     }
+    check_sign_in_layout();
     let page = DevicesPage::new();
     page.qr.start_scan("old-room");
     page.qr.start_scan("current-room");

@@ -1009,7 +1009,7 @@ mod usb_inventory;
 /// Authentication events for UI updates
 enum AuthUiEvent {
     LoggedIn(Box<AuthSession>),
-    PendingVerification(String),
+    PendingVerification,
     Info(String),
     Error(String),
 }
@@ -7215,7 +7215,12 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         });
     }
-    let weather_scene = Rc::new(skybridge_ui::weather::scene::WeatherScene::new(&main_paned));
+    // Share the dashboard backdrop. Only successful authentication reveals the desktop.
+    let root_stack = gtk::Stack::builder().build();
+    root_stack.add_named(&login_page.widget, Some("login"));
+    root_stack.add_named(&main_paned, Some("main"));
+    root_stack.set_visible_child_name("login");
+    let weather_scene = Rc::new(skybridge_ui::weather::scene::WeatherScene::new(&root_stack));
     let desktop_data = desktop_data::Controller::new(
         runtime.clone(),
         &dashboard_page,
@@ -9873,11 +9878,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     // Set dashboard as default
     view_stack.set_visible_child_name("dashboard");
 
-    let root_stack = gtk::Stack::builder().build();
-    root_stack.add_named(&login_page.widget, Some("login"));
-    root_stack.add_named(&weather_scene.widget, Some("main"));
-    root_stack.set_visible_child_name("login");
-
     let pending_incoming: Rc<RefCell<HashMap<String, PendingIncomingTransfer>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let pending_remote: Rc<RefCell<HashMap<String, PendingRemoteControl>>> =
@@ -9956,7 +9956,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     }
 
     let app_overlay = gtk::Overlay::new();
-    app_overlay.set_child(Some(&root_stack));
+    app_overlay.set_child(Some(&weather_scene.widget));
 
     let prompt_card = build_prompt_card(ShellVariant::Runtime, "", "");
     let secondary_button = gtk::Button::builder()
@@ -11169,6 +11169,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     let user_id = nebula_id.unwrap_or(user_id);
                     sidebar_rx.user_name.set_label(&display_name);
                     sidebar_rx.user_id.set_label(&format!("ID: {}", user_id));
+                    login_page_rx.clear_private_fields();
                     root_stack_rx.set_visible_child_name("main");
                     login_page_rx.clear_status();
                     settings_page_rx.set_account_session(Some(*session));
@@ -11187,14 +11188,16 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         });
                     }
                 }
-                AuthUiEvent::PendingVerification(email) => {
-                    login_page_rx.show_error(&format!(
-                        "Registration successful. Verify {} and then sign in.",
-                        email
+                AuthUiEvent::PendingVerification => {
+                    login_page_rx.clear_private_fields();
+                    login_page_rx.show_info(skybridge_ui::utils::localized_text(
+                        "请在邮箱中完成验证，然后登录。",
+                        "Verify your email, then sign in.",
+                        "メールアドレスを確認してからサインインしてください。",
                     ));
                 }
                 AuthUiEvent::Info(message) => {
-                    login_page_rx.show_error(&message);
+                    login_page_rx.show_info(&message);
                 }
                 AuthUiEvent::Error(message) => {
                     login_page_rx.show_error(&message);
@@ -11213,7 +11216,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
         let auth_tx_login = auth_tx_login.clone();
         let auth_login = auth_login.clone();
-        let email_clone = email.clone();
         runtime_login.spawn(async move {
             let mut auth = auth_login.lock().await;
             let result = auth.login_email(&email, &password).await;
@@ -11223,7 +11225,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         auth_tx_login.try_send(AuthUiEvent::LoggedIn(Box::new(session.clone())));
                 }
                 Err(AuthError::EmailVerificationRequired) => {
-                    let _ = auth_tx_login.try_send(AuthUiEvent::PendingVerification(email_clone));
+                    let _ = auth_tx_login.try_send(AuthUiEvent::PendingVerification);
                 }
                 Err(err) => {
                     let _ = auth_tx_login.try_send(AuthUiEvent::Error(auth_error_message(err)));
@@ -11242,7 +11244,6 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
 
         let auth_tx_register = auth_tx_register.clone();
         let auth_register = auth_register.clone();
-        let email_clone = email.clone();
         runtime_register.spawn(async move {
             let mut auth = auth_register.lock().await;
             let result = auth.register(Some(&email), None, &password, None).await;
@@ -11252,8 +11253,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         auth_tx_register.try_send(AuthUiEvent::LoggedIn(Box::new(session.clone())));
                 }
                 Err(AuthError::EmailVerificationRequired) => {
-                    let _ =
-                        auth_tx_register.try_send(AuthUiEvent::PendingVerification(email_clone));
+                    let _ = auth_tx_register.try_send(AuthUiEvent::PendingVerification);
                 }
                 Err(err) => {
                     let _ = auth_tx_register.try_send(AuthUiEvent::Error(auth_error_message(err)));
@@ -11277,7 +11277,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             let result = auth.send_phone_code(&phone).await;
             match result {
                 Ok(()) => {
-                    let _ = auth_tx_phone.try_send(AuthUiEvent::Info("SMS code sent.".to_string()));
+                    let _ = auth_tx_phone.try_send(AuthUiEvent::Info(
+                        skybridge_ui::utils::localized_text(
+                            "验证码已发送。",
+                            "Verification code sent.",
+                            "確認コードを送信しました。",
+                        )
+                        .to_string(),
+                    ));
                 }
                 Err(err) => {
                     let _ = auth_tx_phone.try_send(AuthUiEvent::Error(auth_error_message(err)));
@@ -11411,6 +11418,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let auth_tx_restore = auth_tx.clone();
     let auth_restore = auth.clone();
     runtime.spawn(async move {
+        use skybridge_ui::utils::localized_text as tr;
         let mut auth = auth_restore.lock().await;
         match auth.restore_session().await {
             Ok(Some(session)) => {
@@ -11421,12 +11429,22 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             Ok(None) => {}
             Err(AuthError::PersistedSessionRejected { reason }) => {
                 let _ = auth_tx_restore.try_send(AuthUiEvent::Info(format!(
-                    "Stored session was rejected and cleared: {reason}"
+                    "{} {reason}",
+                    tr(
+                        "已保存的登录状态未通过验证，已清除。请重新登录。",
+                        "The saved session was rejected and cleared. Please sign in again.",
+                        "保存したセッションは無効のため削除されました。もう一度サインインしてください。"
+                    )
                 )));
             }
             Err(error) => {
                 let _ = auth_tx_restore.try_send(AuthUiEvent::Error(format!(
-                    "Session restore failed; stored credentials were retained: {}",
+                    "{} {}",
+                    tr(
+                        "未能恢复登录，已保留原有凭据。",
+                        "Session restore failed. Saved credentials were retained.",
+                        "セッションを復元できませんでした。保存済みの認証情報は保持されています。"
+                    ),
                     auth_error_message(error)
                 )));
                 return;
@@ -11449,7 +11467,8 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                 }
                 Err(err) => {
                     let _ = auth_tx_restore.try_send(AuthUiEvent::Error(format!(
-                        "Automation login failed: {}",
+                        "{} {}",
+                        tr("自动登录失败。", "Automatic sign-in failed.", "自動サインインに失敗しました。"),
                         auth_error_message(err)
                     )));
                 }
@@ -11482,19 +11501,74 @@ fn summarize_session(session: &AuthSession, fallback_email: Option<&str>) -> Use
 }
 
 fn auth_error_message(error: AuthError) -> String {
+    use skybridge_ui::utils::localized_text as tr;
     match error {
-        AuthError::SupabaseConfigMissing => {
-            "Supabase not configured. Open Settings to set SUPABASE_URL and SUPABASE_ANON_KEY."
-                .to_string()
+        AuthError::Network(error) => if error.is_timeout() {
+            tr(
+                "登录请求超时，请重试。",
+                "Sign-in timed out. Please try again.",
+                "サインインがタイムアウトしました。もう一度お試しください。",
+            )
+        } else {
+            tr(
+                "网络请求失败，请检查连接。",
+                "Network request failed. Check your connection.",
+                "通信に失敗しました。接続を確認してください。",
+            )
         }
+        .to_string(),
+        AuthError::Server { status, message } => format!(
+            "{} (HTTP {status}) {message}",
+            tr(
+                "服务拒绝了请求。",
+                "The server rejected the request.",
+                "サーバーがリクエストを拒否しました。"
+            )
+        ),
+        AuthError::ProfileSync { status, class } => format!(
+            "{} (HTTP {status}) {class}",
+            tr(
+                "账号资料同步失败。",
+                "Profile sync failed.",
+                "プロフィールの同期に失敗しました。"
+            )
+        ),
+        AuthError::SupabaseConfigMissing => tr(
+            "未配置 Supabase 登录服务。",
+            "Supabase sign-in is not configured.",
+            "Supabase サインインが設定されていません。",
+        )
+        .to_string(),
         AuthError::SupabaseConfigInvalid(message) => {
-            format!("Supabase config invalid: {}", message)
+            format!(
+                "{} {message}",
+                tr(
+                    "Supabase 配置无效。",
+                    "Invalid Supabase configuration.",
+                    "Supabase の設定が無効です。"
+                )
+            )
         }
-        AuthError::EmailVerificationRequired => {
-            "Registration successful. Please verify your email, then sign in.".to_string()
-        }
-        AuthError::OAuth(message) => format!("Apple login failed: {}", message),
-        AuthError::InvalidCredentials => "Invalid credentials".to_string(),
+        AuthError::EmailVerificationRequired => tr(
+            "请先验证邮箱再登录。",
+            "Verify your email before signing in.",
+            "メールアドレスを確認してからサインインしてください。",
+        )
+        .to_string(),
+        AuthError::OAuth(message) => format!(
+            "{} {message}",
+            tr(
+                "Apple 登录失败。",
+                "Apple sign-in failed.",
+                "Apple サインインに失敗しました。"
+            )
+        ),
+        AuthError::InvalidCredentials => tr(
+            "账号或登录凭据不正确。",
+            "Invalid credentials",
+            "サインイン情報が正しくありません。",
+        )
+        .to_string(),
         other => other.to_string(),
     }
 }
