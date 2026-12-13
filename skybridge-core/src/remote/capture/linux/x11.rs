@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrExt};
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
 use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat, Screen};
@@ -22,6 +23,8 @@ use super::pixel_layout::PixelLayout;
 
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+// Bound the work before each frame even if an input device keeps changing.
+const MAX_INPUT_NOTICES_PER_FRAME: usize = 64;
 
 fn display_error(error: impl std::fmt::Display) -> CaptureError {
     CaptureError::X11(format!(
@@ -61,6 +64,32 @@ fn image_bounds(
         u16::try_from(r.width).map_err(|_| invalid())?,
         u16::try_from(r.height).map_err(|_| invalid())?,
     ))
+}
+
+// MappingNotify is delivered to X11 clients even when they requested only
+// RandR events. A keyboard or button mapping update cannot change the approved
+// capture rectangle. Drain it before checking for a monitor removal behind it.
+fn require_stable_output_events(
+    mut poll: impl FnMut() -> Result<Option<Event>, CaptureError>,
+) -> Result<(), CaptureError> {
+    let mut remaining = MAX_INPUT_NOTICES_PER_FRAME;
+    loop {
+        match poll()? {
+            None => return Ok(()),
+            Some(Event::MappingNotify(_)) if remaining != 0 => remaining -= 1,
+            Some(Event::MappingNotify(_)) => {
+                return Err(display_error(
+                    "too many input mapping notices before the next frame",
+                ));
+            }
+            Some(Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_)) => {
+                return Err(display_error(
+                    "the display configuration changed during capture",
+                ));
+            }
+            Some(_) => return Err(display_error("unexpected X11 capture event")),
+        }
+    }
 }
 
 fn selected_region(
@@ -642,19 +671,14 @@ fn run_x11_capture_loop(
             frame_number,
         ) {
             Ok(frame) => {
-                // This connection subscribes only to RandR changes. The
-                // GetImage reply orders all preceding output events. Drop
-                // that frame as well and require a new local selection.
-                if config.screen_id.is_some() {
-                    match conn.poll_for_event() {
-                        Ok(None) => {}
-                        Ok(Some(_)) => {
-                            break Err(display_error(
-                                "the display configuration changed during capture",
-                            ));
-                        }
-                        Err(error) => break Err(display_error(error)),
-                    }
+                // GetImage orders all preceding output events. Never
+                // publish this frame if the display may have changed.
+                if config.screen_id.is_some()
+                    && let Err(error) = require_stable_output_events(|| {
+                        conn.poll_for_event().map_err(display_error)
+                    })
+                {
+                    break Err(error);
                 }
                 permit.send(frame);
                 frame_number += 1;
@@ -904,6 +928,39 @@ impl CaptureBackend for X11Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_mapping_notices_do_not_mask_monitor_changes_or_capture_errors() {
+        let keymap = || Event::MappingNotify(Default::default());
+        let mut input = [keymap(), keymap()].into_iter();
+        require_stable_output_events(|| Ok(input.next())).unwrap();
+
+        let mut mixed = [
+            keymap(),
+            Event::RandrScreenChangeNotify(Default::default()),
+            keymap(),
+        ]
+        .into_iter();
+        let error = require_stable_output_events(|| Ok(mixed.next())).unwrap_err();
+        assert!(error.to_string().contains("display configuration changed"));
+        assert_eq!(mixed.len(), 1);
+        let disconnected =
+            require_stable_output_events(|| Err(display_error("worker disconnected")));
+        assert!(
+            disconnected
+                .unwrap_err()
+                .to_string()
+                .contains("worker disconnected")
+        );
+
+        let mut count = 0;
+        let flood = require_stable_output_events(|| {
+            count += 1;
+            Ok(Some(keymap()))
+        });
+        assert!(flood.unwrap_err().to_string().contains("too many input"));
+        assert_eq!(count, MAX_INPUT_NOTICES_PER_FRAME + 1);
+    }
 
     #[test]
     fn selected_monitor_cannot_expand_to_a_different_output_or_the_root() {
