@@ -736,12 +736,21 @@ pub struct DeviceSettings {
     pub public_key_fingerprint: String,
     /// Enabled capabilities
     pub capabilities: Vec<DeviceCapability>,
+    /// Respect explicit per-signer background connection choices.
+    #[serde(default = "paired_auto_connect_default")]
+    pub auto_connect_paired_devices: bool,
     /// Start on login
     pub start_on_login: bool,
     /// Show in system tray
     pub show_tray_icon: bool,
     /// Minimize to tray on close
     pub minimize_to_tray: bool,
+}
+
+fn paired_auto_connect_default() -> bool {
+    // Existing profiles have no signed per-device grant. This master switch
+    // alone never initiates a connection or enables clipboard sharing.
+    true
 }
 
 impl Default for DeviceSettings {
@@ -756,6 +765,7 @@ impl Default for DeviceSettings {
                 DeviceCapability::FileTransfer,
                 DeviceCapability::RemoteDesktopView,
             ],
+            auto_connect_paired_devices: paired_auto_connect_default(),
             start_on_login: false,
             show_tray_icon: true,
             minimize_to_tray: true,

@@ -718,6 +718,7 @@ pub struct TcpControlService {
     max_frame_size: usize,
     transfer_keys: Option<Arc<TransferKeyStore>>,
     messages: Option<super::device_text::DeviceMessages>,
+    automatic: Option<super::device_text::FollowApproval>,
     inbound_admission: Arc<InboundWorkAdmissionController>,
     callback: Option<TcpControlCallback>,
 }
@@ -748,6 +749,7 @@ impl TcpControlService {
             playback: None,
             transfer_keys: None,
             messages: None,
+            automatic: None,
             inbound_admission: Arc::new(InboundWorkAdmissionController::new()),
             callback: None,
         }
@@ -929,6 +931,7 @@ impl TcpControlService {
                         playback,
                         transfer_keys,
                         messages,
+                        automatic: None,
                         callback: cb.clone(),
                         app_rx: None,
                         peer_device_id_hint: None,
@@ -1157,6 +1160,7 @@ impl TcpControlService {
         let playback = self.playback.clone();
         let transfer_keys = self.transfer_keys.clone();
         let messages = self.messages.clone();
+        let automatic = self.automatic.clone();
         let inbound_admission = Arc::clone(&self.inbound_admission);
         let cb = self.callback.clone();
         let peer_device_id = peer_device_id.map(|s| s.to_string());
@@ -1205,6 +1209,7 @@ impl TcpControlService {
                 playback,
                 transfer_keys,
                 messages,
+                automatic,
                 callback: cb.clone(),
                 app_rx: Some(app_rx),
                 peer_device_id_hint: peer_device_id,
@@ -1393,6 +1398,7 @@ struct TcpControlConnectionTaskParams {
     max_frame_size: usize,
     transfer_keys: Option<Arc<TransferKeyStore>>,
     messages: Option<super::device_text::DeviceMessages>,
+    automatic: Option<super::device_text::FollowApproval>,
     callback: Option<TcpControlCallback>,
     app_rx: Option<mpsc::Receiver<BufferedTcpAppPayload>>,
     peer_device_id_hint: Option<String>,
@@ -1888,6 +1894,7 @@ async fn drive_tcp_control_connection(
         max_frame_size,
         transfer_keys,
         messages,
+        automatic,
         callback,
         mut app_rx,
         peer_device_id_hint,
@@ -2063,7 +2070,7 @@ async fn drive_tcp_control_connection(
         }
         if authorized && !channel.rekey_in_progress() {
             if let (Some(id), Some(signer)) = (peer_device_id.as_deref(), channel.peer_identity()) {
-                text_link.bind(id, signer);
+                text_link.bind(id, signer, peer_addr.is_some());
             }
             #[cfg(unix)]
             let file_changed = if let Some(store) = transfer_keys.as_ref() {
@@ -2181,7 +2188,12 @@ async fn drive_tcp_control_connection(
             }, if rekey_deadline.is_some() => {
                 channel.expire_rekey_if_due()?;
             }
+            _ = async {
+                if let Some(approval) = &automatic { approval.revoked().await; }
+                else { std::future::pending::<()>().await; }
+            } => break,
             packet = text_link.next(), if authorized && !channel.rekey_in_progress() => {
+                if automatic.as_ref().is_some_and(|a| !a.is_current()) { break; }
                 if let Some(payload) = packet {
                     let sealed = channel.encrypt_app_payload(&payload)?;
                     send_raw_frame(&mut writer, &sealed, max_frame_size).await?;
@@ -2403,6 +2415,9 @@ async fn drive_tcp_control_connection(
                             if peer_addr.is_none() {
                                 usb::require_authority(&peer_identity,peer_device_id_hint.as_deref(), expected_peer_fingerprint_hint.as_deref(),keys.suite_id,persistently_trusted)?;
                             }
+                            if automatic.as_ref().is_some_and(|a| !persistently_trusted || !a.matches(&peer_identity)) {
+                                return Err(P2PError::TrustPolicyViolation("Background connection no longer matches the approved signer".to_owned()));
+                            }
                             established = true;
                             authorized = persistently_trusted;
                             last_authenticated_rx = tokio::time::Instant::now();
@@ -2513,7 +2528,8 @@ async fn drive_tcp_control_connection(
                             if peer_addr.is_none() {
                                 usb::require_authority(&rekey_identity,peer_device_id_hint.as_deref(),expected_peer_fingerprint_hint.as_deref(),keys.suite_id,rekey_is_persistently_trusted)?;
                             }
-                            if !authorized || !rekey_is_persistently_trusted {
+                            if !authorized || !rekey_is_persistently_trusted ||
+                                automatic.as_ref().is_some_and(|a|!a.matches(&rekey_identity)) {
                                 return Err(P2PError::TrustPolicyViolation(
                                     "TCP rekey authority is not persistently trusted"
                                         .to_string(),
@@ -2802,10 +2818,12 @@ async fn drive_tcp_control_connection(
                                         }
                                     }
                                     AppMessage::Clipboard(_) => {
-                                        return Err(P2PError::InvalidMessage(
-                                            "authenticated TCP clipboard sync is not supported"
-                                                .to_string(),
-                                        ));
+                                        if !authorized || channel.rekey_in_progress() {
+                                            return Err(P2PError::TrustPolicyViolation("Clipboard outside an authenticated epoch".to_owned()));
+                                        }
+                                        if let Err(error) = text_link.clipboard(&plaintext) {
+                                            tracing::debug!(?error,"Declined direct clipboard update");
+                                        }
                                     }
                                     AppMessage::AuthenticatedRouteBinding(_) => {
                                         return Err(P2PError::InvalidMessage(

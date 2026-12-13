@@ -160,6 +160,14 @@ impl Registry {
     }
     // A clipboard belongs to one generation of one live session. Re-evaluate
     // exclusivity at the effect, not just on the UI's periodic refresh.
+    pub(super) fn direct_clipboard_available(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && !self.entries.lock().values().any(|entry| {
+                let generation = entry.snapshot.lock().generation;
+                entry.clipboard_owner(generation)
+            })
+    }
+
     fn only_clipboard_owner(&self) -> Option<(Arc<Entry>, u64)> {
         if self.stopped.load(Ordering::Acquire) {
             return None;

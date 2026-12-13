@@ -15,27 +15,7 @@ fn digest(payload: &RemoteClipboardWire) -> [u8; 32] {
     hash.update(&payload.data);
     hash.finalize().into()
 }
-fn validate_image(payload: &RemoteClipboardWire) -> Result<(), String> {
-    if payload.mime_type.starts_with("text/") {
-        return Ok(());
-    }
-    let format = match payload.mime_type.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/tiff" => image::ImageFormat::Tiff,
-        _ => return Err("unsupported clipboard image".into()),
-    };
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&payload.data), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    reader
-        .decode()
-        .map_err(|_| "clipboard image is invalid or exceeds its decoded memory budget")?;
-    Ok(())
-}
+use crate::native_clipboard;
 
 pub(super) async fn run_clipboard_bridge(
     registry: Arc<Registry>,
@@ -93,49 +73,16 @@ pub(super) async fn run_clipboard_bridge(
                     return;
                 } // A clipboard without an implemented format is not a transport failure.
                 let read = async {
-                    let (stream, mime) = clipboard
-                        .read_future(&accepted, glib::Priority::DEFAULT)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let content = async {
-                        let mut data = Vec::new();
-                        loop {
-                            let next = stream
-                                .read_bytes_future(
-                                    (MAX_CLIPBOARD_BYTES + 1 - data.len()).min(64 * 1024),
-                                    glib::Priority::DEFAULT,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            if next.is_empty() {
-                                break;
-                            }
-                            data.extend_from_slice(&next);
-                            if data.len() > MAX_CLIPBOARD_BYTES {
-                                return Err("剪贴板内容超过 8 MB".to_string());
-                            }
-                        }
-                        let payload = RemoteClipboardWire {
-                            mime_type: mime.to_string(),
-                            data,
-                            sent_at: now()?,
-                        };
-                        payload.validate().map_err(str::to_string)?;
-                        validate_image(&payload)?;
-                        Ok::<_, String>(payload)
-                    }
-                    .await;
-                    let cleanup = stream
-                        .close_future(glib::Priority::DEFAULT)
-                        .await
-                        .map_err(|e| e.to_string());
-                    match (content, cleanup) {
-                        (Ok(payload), Ok(())) => Ok(payload),
-                        (Err(reason), Ok(())) | (Ok(_), Err(reason)) => Err(reason),
-                        (Err(reason), Err(cleanup)) => {
-                            Err(format!("{reason}; clipboard cleanup failed: {cleanup}"))
-                        }
-                    }
+                    let (mime_type, data) =
+                        native_clipboard::read(&clipboard, &accepted, MAX_CLIPBOARD_BYTES).await?;
+                    let payload = RemoteClipboardWire {
+                        mime_type,
+                        data,
+                        sent_at: now()?,
+                    };
+                    payload.validate().map_err(str::to_string)?;
+                    native_clipboard::validate_image(&payload.mime_type, &payload.data)?;
+                    Ok::<_, String>(payload)
                 };
                 let result = glib::future_with_timeout(Duration::from_secs(3), read).await;
                 if serial.get() != next || !registry.owns_clipboard(&entry, generation) {
@@ -192,20 +139,8 @@ pub(super) async fn run_clipboard_bridge(
                 return Err("clipboard owner was revoked or is ambiguous".to_string());
             }
             request.payload.validate().map_err(str::to_string)?;
-            validate_image(&request.payload)?;
-            // "text/plain" alone lets GDK assume the locale's legacy encoding.
-            // A typed string gives GTK and other X11/Wayland clients an explicit
-            // UTF-8 representation. URI lists remain inert plain text.
-            let content = if request.payload.mime_type.starts_with("text/") {
-                let text = std::str::from_utf8(&request.payload.data)
-                    .map_err(|_| "clipboard text is not UTF-8")?;
-                gdk::ContentProvider::for_value(&text.to_value())
-            } else {
-                gdk::ContentProvider::for_bytes(
-                    &request.payload.mime_type,
-                    &glib::Bytes::from_owned(request.payload.data.clone()),
-                )
-            };
+            let content =
+                native_clipboard::provider(&request.payload.mime_type, &request.payload.data)?;
             let hash = digest(&request.payload);
             if request.reply.is_closed()
                 || !registry.owns_clipboard(&request.entry, request.generation)

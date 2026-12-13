@@ -1,5 +1,5 @@
 //! Private, transactional history. The account key is not stored in SQLite.
-use super::{Conversation, Delivery, Error, Letter, Peer, Receipt, Row, normalize};
+use super::{Conversation, Delivery, Error, FollowMode, Letter, Peer, Receipt, Row, normalize};
 use crate::crypto::aead::{AeadProvider, AesGcmProvider, EncryptedData};
 use crate::p2p::{TrustStore, persistence_lock::acquire_exclusive_persistence_lock};
 use rand::RngExt;
@@ -230,6 +230,55 @@ impl History<'_> {
         Ok(())
     }
 
+    pub(super) fn mode(&self) -> Result<FollowMode, Error> {
+        let proof: Option<Vec<u8>> = self
+            .tx
+            .query_row(
+                "SELECT proof FROM grants WHERE peer=?1",
+                [self.peer],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(sealed) = proof else {
+            return Ok(FollowMode::Manual);
+        };
+        let data = EncryptedData::from_bytes(&sealed, 12).ok_or(Error::Storage)?;
+        let context = format!("paired-follow/v1/{}/{}", self.owner, self.peer);
+        let raw = AesGcmProvider::new()
+            .decrypt(self.key, &data, context.as_bytes())
+            .map_err(|_| Error::Storage)?;
+        match raw.as_slice() {
+            [1] => Ok(FollowMode::Connect),
+            [2] => Ok(FollowMode::ConnectWithClipboard),
+            _ => Err(Error::Storage),
+        }
+    }
+
+    pub(super) fn set_mode(&self, mode: FollowMode) -> Result<(), Error> {
+        if mode == FollowMode::Manual {
+            self.tx
+                .execute("DELETE FROM grants WHERE peer=?1", [self.peer])?;
+        } else {
+            let context = format!("paired-follow/v1/{}/{}", self.owner, self.peer);
+            let proof = AesGcmProvider::new()
+                .encrypt(self.key, &[mode as u8], context.as_bytes())
+                .map_err(|_| Error::Storage)?
+                .to_bytes();
+            self.tx.execute(
+                "INSERT OR REPLACE INTO grants(peer,proof) VALUES(?1,?2)",
+                params![self.peer, proof],
+            )?;
+        }
+        if self
+            .tx
+            .execute("UPDATE changes SET revision=revision+1", [])?
+            != 1
+        {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
     pub(super) fn read(&self, after: Option<i64>) -> Result<Option<Conversation>, Error> {
         let revision = self
             .tx
@@ -258,7 +307,11 @@ impl History<'_> {
                 state,
             });
         }
-        Ok(Some(Conversation { revision, items }))
+        Ok(Some(Conversation {
+            revision,
+            items,
+            follow: self.mode()?,
+        }))
     }
 
     pub(super) fn enqueue(&self, text: &str) -> Result<Uuid, Error> {

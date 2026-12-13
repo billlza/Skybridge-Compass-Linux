@@ -20,7 +20,10 @@ mod account_profile;
 #[cfg(feature = "webrtc")]
 mod cloud_devices;
 mod decoder_worker;
+mod device_clipboard;
+mod device_follow;
 mod device_messages;
+mod native_clipboard;
 #[cfg(feature = "webrtc")]
 mod outbound_transfer;
 #[cfg(all(test, feature = "webrtc"))]
@@ -284,6 +287,7 @@ struct RuntimeSettings {
 }
 
 struct RuntimeSettingsState {
+    device_messages: Option<skybridge_core::p2p::device_text::DeviceMessages>,
     // Every revocation invalidates pending approvals as well as active audio.
     #[cfg(feature = "webrtc")]
     desktop_audio_revoked: tokio::sync::watch::Sender<()>,
@@ -316,6 +320,7 @@ impl RuntimeSettings {
             diagnostics,
             log_filter,
             state: Arc::new(RwLock::new(RuntimeSettingsState {
+                device_messages: None,
                 #[cfg(feature = "webrtc")]
                 desktop_audio_revoked: tokio::sync::watch::channel(()).0,
                 #[cfg(feature = "webrtc")]
@@ -325,6 +330,23 @@ impl RuntimeSettings {
             })),
             validation,
         }
+    }
+
+    fn bind_messages(
+        &self,
+        messages: &skybridge_core::p2p::device_text::DeviceMessages,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| "runtime settings state was poisoned")?;
+        state.device_messages = Some(messages.clone());
+        if state.validation_error.is_some() {
+            messages.set_follow_policy(false, false);
+        } else {
+            device_follow::configure(messages, &state.last_valid);
+        }
+        Ok(())
     }
 
     fn require_current(&self) -> Result<AppSettings, String> {
@@ -421,6 +443,9 @@ impl RuntimeSettings {
         if !settings.remote_desktop.allows_webrtc_screen() {
             state.webrtc_screen_revoked.send_replace(());
         }
+        if let Some(messages) = &state.device_messages {
+            device_follow::configure(messages, &settings);
+        }
         state.last_valid = settings;
         state.validation_error = None;
         drop(state);
@@ -439,6 +464,9 @@ impl RuntimeSettings {
         state.desktop_audio_revoked.send_replace(());
         #[cfg(feature = "webrtc")]
         state.webrtc_screen_revoked.send_replace(());
+        if let Some(messages) = &state.device_messages {
+            messages.set_follow_policy(false, false);
+        }
         state.validation_error = Some(message.clone());
         drop(state);
         if changed {
@@ -8077,6 +8105,15 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     tcp_control.set_transfer_key_store(Arc::clone(&transfer_keys));
     let device_text = skybridge_core::p2p::device_text::DeviceMessages::new(identity.device_id());
     tcp_control.set_device_messages(device_text.clone());
+    runtime_settings.bind_messages(&device_text)?;
+    #[cfg(feature = "webrtc")]
+    let free_port = {
+        let registry = remote_registry.clone();
+        move || registry.direct_clipboard_available()
+    };
+    #[cfg(not(feature = "webrtc"))]
+    let free_port = || true;
+    device_clipboard::install(app, device_text.clone(), free_port)?;
     device_messages::install(
         window.upcast_ref(),
         &devices_page.messages_action,
@@ -8933,6 +8970,20 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         _ => {}
     });
     let tcp_control = Arc::new(tcp_control);
+    let (stop_follow, follow_shutdown) = tokio::sync::oneshot::channel();
+    let stop_follow = std::cell::RefCell::new(Some(stop_follow));
+    app.connect_shutdown(move |_| {
+        if let Some(stop) = stop_follow.take() {
+            let _ = stop.send(());
+        }
+    });
+    runtime.spawn(device_follow::run(
+        tcp_control.clone(),
+        device_text.clone(),
+        runtime_settings.clone(),
+        devices_snapshot_rx.clone(),
+        follow_shutdown,
+    ));
     let usb_controller = usb_connections::Controller::install(
         &usb_page,
         &window,
@@ -9008,11 +9059,15 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         }
     };
     let close_messages = device_text.clone();
+    let follow_settings = runtime_settings.clone();
     app.connect_shutdown(move |_| close_messages.close());
     settings_page.connect_account_changed(move |session| {
         profile_action.set_enabled(session.is_some());
         if device_text.set_account(session.as_ref()).is_err() {
             tracing::warn!("Device messages require a current account, authority and tenant");
+        } else if let Err(error) = follow_settings.bind_messages(&device_text) {
+            device_text.set_follow_policy(false, false);
+            tracing::warn!(%error,"Background connections disabled");
         }
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         audio_session(session.as_ref());

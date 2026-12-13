@@ -27,6 +27,7 @@ pub enum SettingsChange {
     Glass(bool),
     BackgroundImage(PathBuf),
     DeviceName(String),
+    AutoConnectPairedDevices(bool),
     StartOnLogin(bool),
     ShowTray(bool),
     MinimizeToTray(bool),
@@ -301,6 +302,7 @@ impl SettingsChange {
                 settings.appearance.wallpaper = crate::settings::WallpaperTheme::Custom;
             }
             Self::DeviceName(v) => settings.device.name = v.clone(),
+            Self::AutoConnectPairedDevices(v) => settings.device.auto_connect_paired_devices = *v,
             Self::StartOnLogin(v) => settings.device.start_on_login = *v,
             Self::ShowTray(v) => settings.device.show_tray_icon = *v,
             Self::MinimizeToTray(v) => settings.device.minimize_to_tray = *v,
@@ -1856,6 +1858,18 @@ pub(super) fn build(
         ),
         settings.device.minimize_to_tray,
         SettingsChange::MinimizeToTray,
+        handler,
+        &status,
+    );
+    toggle(
+        &g,
+        tr(
+            "自动连接已在设备消息中允许的设备",
+            "Auto-connect devices approved in Device messages",
+            "デバイスメッセージで許可した機器に自動接続",
+        ),
+        settings.device.auto_connect_paired_devices,
+        SettingsChange::AutoConnectPairedDevices,
         handler,
         &status,
     );

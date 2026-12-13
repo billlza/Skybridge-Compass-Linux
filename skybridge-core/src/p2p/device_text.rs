@@ -17,7 +17,11 @@ use tokio::sync::{mpsc, watch};
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
+mod follow;
 mod store;
+pub use follow::{
+    ClipboardEvent, ClipboardTargets, FollowApproval, FollowMode, INLINE_CLIPBOARD_BYTES,
+};
 #[cfg(test)]
 mod tests;
 
@@ -84,6 +88,8 @@ pub struct Row {
 pub struct Conversation {
     /// Pass this back when polling an open window.
     pub revision: i64,
+    /// Explicit connection and clipboard choice for this paired signer.
+    pub follow: FollowMode,
     /// Ascending local commit order.
     pub items: Vec<Row>,
 }
@@ -256,9 +262,10 @@ struct Owner {
     live: AtomicBool,
     db: Mutex<DatabaseSlot>,
     wake: watch::Sender<()>,
+    follow: follow::Registry,
 }
 impl Owner {
-    fn new(device: &str, account: Option<(&str, &str, &str)>) -> Self {
+    fn new(device: &str, account: Option<(&str, &str, &str)>, events: follow::Events) -> Self {
         let scope = match account {
             Some((authority, subject, tenant)) => digest(&[
                 "device-text/account/1",
@@ -275,6 +282,7 @@ impl Owner {
             live: AtomicBool::new(true),
             db: Mutex::default(),
             wake: watch::channel(()).0,
+            follow: follow::Registry::new(events),
         }
     }
 }
@@ -284,13 +292,20 @@ impl Owner {
 pub struct DeviceMessages {
     local: String,
     current: Arc<RwLock<Arc<Owner>>>,
+    events: follow::Events,
 }
 impl DeviceMessages {
     /// Prepare a local scope without opening storage or contacting a peer.
     pub fn new(local_id: &str) -> Self {
+        let events = follow::Events::new();
         Self {
             local: local_id.to_owned(),
-            current: Arc::new(RwLock::new(Arc::new(Owner::new(local_id, None)))),
+            current: Arc::new(RwLock::new(Arc::new(Owner::new(
+                local_id,
+                None,
+                events.clone(),
+            )))),
+            events,
         }
     }
     /// Retire all prior conversation and session capabilities when the account changes.
@@ -314,14 +329,16 @@ impl DeviceMessages {
     pub fn close(&self) {
         let owner = self.current.read();
         owner.live.store(false, Ordering::Release);
+        owner.follow.invalidate();
         owner.wake.send_replace(());
     }
 
     fn switch(&self, account: Option<(&str, &str, &str)>) {
-        let updated = Owner::new(&self.local, account);
+        let updated = Owner::new(&self.local, account, self.events.clone());
         let mut current = self.current.write();
         if current.scope != updated.scope || !current.live.load(Ordering::Acquire) {
             current.live.store(false, Ordering::Release);
+            current.follow.invalidate();
             current.wake.send_replace(());
             *current = Arc::new(updated);
         }
@@ -363,7 +380,9 @@ impl Mailbox {
             match store::Store::open(&path, &self.0.scope) {
                 Ok(store) => {
                     slot.store = Some(store);
-                    slot.blocked = None;
+                    if slot.blocked.take().is_some() {
+                        self.0.follow.wake_after_recovery();
+                    }
                 }
                 Err(error) => {
                     slot.blocked = Some(error);
@@ -422,6 +441,7 @@ impl Mailbox {
 
 struct Active {
     peer: Peer,
+    route: follow::Registration,
     incoming: mpsc::Sender<Frame>,
     outgoing: mpsc::Receiver<(u64, Vec<u8>)>,
     worker: tokio::task::JoinHandle<()>,
@@ -444,7 +464,7 @@ impl Link {
             active: None,
         }
     }
-    pub(super) fn bind(&mut self, id: &str, identity: &PeerIdentity) {
+    pub(super) fn bind(&mut self, id: &str, identity: &PeerIdentity, direct: bool) {
         let Some(owner) = self.owner.as_ref() else {
             return;
         };
@@ -480,11 +500,20 @@ impl Link {
         let (writer, outgoing) = mpsc::channel(8);
         let worker = tokio::spawn(deliver(owner.clone(), peer.clone(), rx, writer));
         self.active = Some(Active {
+            route: owner.register(peer.clone(), direct),
             peer,
             incoming: tx,
             outgoing,
             worker,
         });
+    }
+
+    pub(super) fn clipboard(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.active
+            .as_ref()
+            .ok_or(Error::NotCurrent)?
+            .route
+            .offer(follow::parse_clipboard(bytes)?)
     }
 
     pub(super) fn offer(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -500,7 +529,10 @@ impl Link {
         let Some(active) = &mut self.active else {
             return std::future::pending().await;
         };
-        let reply = active.outgoing.recv().await;
+        let reply = tokio::select! {
+            message = active.outgoing.recv() => message,
+            update = active.route.next() => return update,
+        };
         match reply {
             Some((revision, bytes))
                 if self.owner.as_ref().is_some_and(Mailbox::is_current)

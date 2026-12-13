@@ -325,7 +325,7 @@ impl<'de> Deserialize<'de> for AppMessage {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 /// Clipboard content carried inside an authenticated application message.
 pub struct ClipboardPayload {
     /// MIME type describing the decoded clipboard bytes.

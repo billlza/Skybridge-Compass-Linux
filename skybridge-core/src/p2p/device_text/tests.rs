@@ -349,3 +349,59 @@ fn initialization_never_overwrites_empty_or_existing_histories() {
     assert_eq!(snapshot.items[0].text, "first");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn encrypted_follow_decisions_bind_owner_signer_and_persisted_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = peer('a');
+    let b = peer('b');
+    let mut record = db(tmp.path(), true);
+    assert_eq!(
+        record.write(&a, 10, || Ok(()), |h| h.mode()),
+        Ok(FollowMode::Manual)
+    );
+    record
+        .write(
+            &a,
+            11,
+            || Ok(()),
+            |h| h.set_mode(FollowMode::ConnectWithClipboard),
+        )
+        .unwrap();
+    drop(record);
+    let mut record = db(tmp.path(), false);
+    assert_eq!(
+        record.write(&a, 12, || Ok(()), |h| h.mode()),
+        Ok(FollowMode::ConnectWithClipboard)
+    );
+    assert_eq!(
+        record.write(&b, 12, || Ok(()), |h| h.mode()),
+        Ok(FollowMode::Manual)
+    );
+    let mut other = store::Store::database(
+        &tmp.path().join("messages.db"),
+        "different",
+        Zeroizing::new(vec![0x78; 32]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        other.write(&a, 13, || Ok(()), |h| h.mode()),
+        Err(Error::Storage)
+    );
+    drop(other);
+    let sql = rusqlite::Connection::open(tmp.path().join("messages.db")).unwrap();
+    sql.execute("UPDATE grants SET peer=?1", [&b.digest])
+        .unwrap();
+    assert_eq!(
+        record.write(&b, 14, || Ok(()), |h| h.mode()),
+        Err(Error::Storage)
+    );
+    record
+        .write(&b, 15, || Ok(()), |h| h.set_mode(FollowMode::Manual))
+        .unwrap();
+    assert_eq!(
+        record.write(&b, 16, || Ok(()), |h| h.mode()),
+        Ok(FollowMode::Manual)
+    );
+}

@@ -65,6 +65,56 @@ impl Endpoint {
 }
 
 impl TcpControlService {
+    /// Dial a still-discovered, opted-in peer using the ordinary handshake.
+    /// Background connections have no pairing presenter, media, file listener,
+    /// remote-control handler, or route fallback.
+    pub async fn connect_automatic(
+        &self,
+        approval: &crate::p2p::device_text::FollowApproval,
+        device: &DiscoveredDevice,
+        preferred_ipv6: bool,
+        dial_timeout: Duration,
+    ) -> Result<super::super::TcpControlHandle> {
+        let messages = self
+            .messages
+            .as_ref()
+            .ok_or_else(|| invalid("no registered message owner"))?;
+        if !approval.belongs(messages)
+            || !approval.trusted()
+            || !device.is_online
+            || device.last_seen.elapsed() > Duration::from_secs(120)
+            || device.device_id != approval.peer().device_id()
+            || !device
+                .public_key_fingerprint
+                .eq_ignore_ascii_case(approval.peer().fingerprint())
+            || messages.mailbox().connected(approval.peer())
+        {
+            return Err(invalid("no active device permission for this route"));
+        }
+        let address = device
+            .control_endpoint(false, preferred_ipv6)
+            .copied()
+            .filter(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
+            .ok_or_else(|| invalid("no resolved TCP control route"))?;
+        let mut background =
+            Self::new_with_policy_publisher(self.identity.clone(), self.security_policy.clone());
+        background.automatic = Some(approval.clone());
+        background.messages = self.messages.clone();
+        background.max_frame_size = self.max_frame_size;
+        background.inbound_admission = self.inbound_admission.clone();
+        let prepared = tokio::select! {
+            _ = approval.revoked() => return Err(invalid("device permission revoked")),
+            result = background.prepare_discovered_connection(device,address,0,dial_timeout) => result?,
+        };
+        if !approval.belongs(messages)
+            || !approval.trusted()
+            || messages.mailbox().connected(approval.peer())
+        {
+            return Err(invalid("device authorization changed while connecting"));
+        }
+        prepared.activate()
+    }
+
     /// Prepare the exact foreground discovery target. The normal connection
     /// timeout bounds dials, not the separately bounded human comparison.
     pub async fn prepare_discovered_connection(
@@ -127,6 +177,9 @@ impl TcpControlService {
         };
         let strict = strict_policy(policy)?;
         if !preflight(target, pin, policy)? {
+            if self.automatic.is_some() {
+                return Err(invalid("automatic connection cannot pair a new signer"));
+            }
             self.bind_selected_peer(&endpoint, target, pin, policy)
                 .await?;
         }

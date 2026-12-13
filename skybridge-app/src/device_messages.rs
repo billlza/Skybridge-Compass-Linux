@@ -1,7 +1,7 @@
 //! Text conversations are addressed by an approved device and its protocol signer.
 use gtk4::{self as gtk, glib, prelude::*};
 use skybridge_core::p2p::device_text::{
-    Conversation, Delivery, DeviceMessages, Error, Mailbox, Peer,
+    Conversation, Delivery, DeviceMessages, Error, FollowMode, Mailbox, Peer,
 };
 use skybridge_ui::utils::localized_text as tr;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -70,6 +70,8 @@ struct WindowState {
     mailbox: Mailbox,
     peers: Vec<Peer>,
     selector: gtk::DropDown,
+    follow: gtk::DropDown,
+    projecting: Cell<bool>,
     signer: gtk::Label,
     history: gtk::Box,
     input: gtk::TextView,
@@ -92,6 +94,8 @@ impl WindowState {
         let dirty = self.input.buffer().char_count() != 0;
         self.selector
             .set_sensitive(writable && !dirty && self.peers.len() > 1);
+        self.follow
+            .set_sensitive(writable && self.revision.get().is_some() && !self.blocked.get());
         self.input.set_editable(writable && !self.blocked.get());
         self.send
             .set_sensitive(writable && dirty && !self.blocked.get());
@@ -114,6 +118,9 @@ impl WindowState {
     }
     fn render(&self, data: Conversation) {
         self.revision.set(Some(data.revision));
+        self.projecting.set(true);
+        self.follow.set_selected(data.follow as u32);
+        self.projecting.set(false);
         self.clear();
         let mut last = None;
         for row in data.items {
@@ -170,7 +177,11 @@ impl WindowState {
         ));
     }
     fn refresh(self: &Rc<Self>) {
-        if self.closed.get() || self.blocked.get() || self.loading.replace(true) {
+        if self.closed.get()
+            || self.sending.get()
+            || self.blocked.get()
+            || self.loading.replace(true)
+        {
             return;
         }
         let selection = self.selector.selected();
@@ -195,7 +206,7 @@ impl WindowState {
                 state.error(Error::NotCurrent);
                 return;
             }
-            if state.selector.selected() != selection {
+            if state.selector.selected() != selection || state.revision.get() != revision {
                 state.refresh();
                 return;
             }
@@ -225,6 +236,55 @@ impl WindowState {
         self.refresh();
         self.update();
     }
+    fn change_follow(self: &Rc<Self>) {
+        if self.projecting.get()
+            || self.sending.get()
+            || self.closed.get()
+            || self.blocked.get()
+            || self.revision.get().is_none()
+        {
+            return;
+        }
+        let mode = match self.follow.selected() {
+            0 => FollowMode::Manual,
+            1 => FollowMode::Connect,
+            2 => FollowMode::ConnectWithClipboard,
+            _ => {
+                self.error(Error::Storage);
+                return;
+            }
+        };
+        let Some(peer) = self.peers.get(self.selector.selected() as usize).cloned() else {
+            self.error(Error::NotCurrent);
+            return;
+        };
+        self.sending.set(true);
+        self.revision.set(None);
+        self.update();
+        let mailbox = self.mailbox.clone();
+        let worker = self
+            .runtime
+            .spawn_blocking(move || mailbox.set_follow(&peer, mode));
+        let state = self.clone();
+        glib::spawn_future_local(async move {
+            let result = worker.await;
+            state.sending.set(false);
+            if state.closed.get() {
+                return;
+            }
+            if !state.mailbox.is_current() {
+                state.error(Error::NotCurrent);
+                return;
+            }
+            match result {
+                Ok(Ok(())) => state.refresh(),
+                Ok(Err(e)) => state.error(e),
+                Err(_) => state.error(Error::Storage),
+            }
+            state.update();
+        });
+    }
+
     fn submit(self: &Rc<Self>) {
         if self.closed.get() || self.sending.get() || self.blocked.get() {
             return;
@@ -271,7 +331,7 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         .modal(true)
         .destroy_with_parent(true)
         .default_width(464)
-        .default_height(540)
+        .default_height(610)
         .build();
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
     box_.set_margin_start(18);
@@ -296,6 +356,27 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         .xalign(0.0)
         .build();
     signer.add_css_class("dim-label");
+    let follow = gtk::DropDown::from_strings(&[
+        tr("仅手动连接", "Connect manually", "手動で接続"),
+        tr("自动连接此设备", "Connect automatically", "自動で接続"),
+        tr(
+            "自动连接并共享剪贴板",
+            "Auto-connect and share clipboard",
+            "自動接続してクリップボードを共有",
+        ),
+    ]);
+    follow.update_property(&[gtk::accessible::Property::Label(tr(
+        "随航自动连接",
+        "Follow-along connection",
+        "フォロー自動接続",
+    ))]);
+    let hint = gtk::Label::builder().label(tr(
+        "仅在设备可发现时连接，不打开远程桌面。共享会同步新复制的文字和图片。设备和剪贴板总开关仍然有效。",
+        "Only discovered devices connect. Sharing syncs new text and images in both directions. Device and clipboard settings still apply.",
+        "検出中の機器のみに接続します。共有すると新しくコピーしたテキストと画像を双方向で同期します。全体設定も適用されます。",
+    )).xalign(0.0).wrap(true).max_width_chars(52).build();
+    hint.add_css_class("caption");
+    hint.add_css_class("dim-label");
     let history = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let scroll = gtk::ScrolledWindow::builder()
         .child(&history)
@@ -329,6 +410,8 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
     send.add_css_class("suggested-action");
     box_.append(&selector);
     box_.append(&signer);
+    box_.append(&follow);
+    box_.append(&hint);
     box_.append(&scroll);
     box_.append(&status);
     box_.append(&entry);
@@ -339,6 +422,8 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         mailbox,
         peers,
         selector,
+        follow,
+        projecting: Cell::new(false),
         signer,
         history,
         input,
@@ -349,6 +434,12 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         sending: Cell::new(false),
         blocked: Cell::new(false),
         closed: Cell::new(false),
+    });
+    let weak = Rc::downgrade(&view);
+    view.follow.connect_selected_notify(move |_| {
+        if let Some(view) = weak.upgrade() {
+            view.change_follow();
+        }
     });
     let weak = Rc::downgrade(&view);
     view.selector.connect_selected_notify(move |_| {
@@ -463,6 +554,8 @@ mod tests {
             mailbox: owner.mailbox(),
             peers: vec![],
             selector: gtk::DropDown::from_strings(&[]),
+            follow: gtk::DropDown::from_strings(&["manual", "connect", "clipboard"]),
+            projecting: Cell::new(false),
             signer: gtk::Label::new(None),
             history: gtk::Box::new(gtk::Orientation::Vertical, 4),
             input: gtk::TextView::new(),
@@ -478,6 +571,7 @@ mod tests {
         window.present();
         view.render(Conversation {
             revision: 5,
+            follow: FollowMode::Connect,
             items: vec![
                 Row {
                     text: "signed inbound".to_owned(),
@@ -521,11 +615,13 @@ mod tests {
                 caption(status, 1_750_000_000).unwrap()
             );
         }
+        assert_eq!(view.follow.selected(), 1);
         view.input.buffer().set_text("pending draft");
         owner.close();
         view.error(Error::NotCurrent);
         assert!(
             !view.send.is_sensitive()
+                && !view.follow.is_sensitive()
                 && !view.input.is_editable()
                 && view.draft().is_empty()
                 && view.history.first_child().is_none()
