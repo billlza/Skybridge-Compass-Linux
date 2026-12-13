@@ -173,16 +173,29 @@ impl<P> JitterBuffer<P> {
     // Only its playback deadline benefits from that lead. A missing sequence
     // still has the entire reorder grace period on the real receive clock.
     pub(super) fn pop_for_playback(&mut self, now: Duration, queued: Duration) -> JitterPop<P> {
+        self.pop_for_device(now, queued, Duration::ZERO)
+    }
+
+    pub(super) fn pop_for_device(
+        &mut self,
+        now: Duration,
+        queued: Duration,
+        committed: Duration,
+    ) -> JitterPop<P> {
+        // Software frames follow the last block handed to the device. A
+        // native clock can account for a second packet of actual output
+        // time. Without such a clock the one-packet limit is unchanged.
+        let lead = queued
+            .min(self.packet_duration)
+            .saturating_add(committed)
+            .min(self.packet_duration * 2);
         let Some(min_sequence) = self.frames.keys().next().copied() else {
             return JitterPop::Wait;
         };
         let expected = *self.next_expected_sequence.get_or_insert(min_sequence);
 
         if let Some(frame) = self.frames.get(&expected)
-            && now.saturating_sub(frame.inserted_at)
-                >= self
-                    .target_delay
-                    .saturating_sub(queued.min(self.packet_duration))
+            && now.saturating_sub(frame.inserted_at) >= self.target_delay.saturating_sub(lead)
         {
             self.missing_sequence_first_seen_at = None;
             return match self.pop(expected) {

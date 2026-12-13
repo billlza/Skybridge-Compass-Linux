@@ -278,6 +278,7 @@ pub struct AudioReceiver {
     expected_session_id_hash: u64,
     replay: MediaReplayWindow,
     retired_through: Option<u64>,
+    played_at_route_start: u64,
     jitter: JitterBuffer<Vec<u8>>,
     telemetry: MediaTelemetry,
     observed_mode: Option<AudioMode>,
@@ -298,6 +299,7 @@ impl AudioReceiver {
             expected_session_id_hash: super::keys::session_id_hash(session_id),
             replay: MediaReplayWindow::default(),
             retired_through: None,
+            played_at_route_start: 0,
             jitter: JitterBuffer::new(
                 profile.jitter_target_ms,
                 profile.jitter_max_ms,
@@ -333,6 +335,7 @@ impl AudioReceiver {
     pub(super) fn retire_playback(&mut self) -> Result<(), AudioSessionError> {
         self.jitter.reset();
         self.retired_through = self.replay.highest_sequence();
+        self.played_at_route_start = self.telemetry.played_packets;
         self.decoder = AudioDecoder::with_profile(self.profile)?;
         Ok(())
     }
@@ -417,18 +420,21 @@ impl AudioReceiver {
         let available = free_samples / packet;
         // Before the first callback, all previously submitted packets are
         // still queued. Do not use the startup pre-roll as a running clock.
-        let lead = if self.telemetry.played_packets > (queued_samples / packet) as u64 {
+        let played = self.telemetry.played_packets - self.played_at_route_start;
+        let (software, committed) = if played > (queued_samples / packet) as u64 {
             let samples_per_second =
                 u64::from(self.profile.channels) * u64::from(self.profile.sample_rate);
-            Duration::from_micros(
-                1_000_000 * queued_samples.min(packet) as u64 / samples_per_second,
+            (
+                Duration::from_micros(
+                    1_000_000 * queued_samples.min(packet) as u64 / samples_per_second,
+                ),
+                device_tail,
             )
-            .saturating_add(device_tail)
         } else {
-            Duration::ZERO
+            (Duration::ZERO, Duration::ZERO)
         };
         while frames.len() < available {
-            match self.jitter.pop_for_playback(now, lead) {
+            match self.jitter.pop_for_device(now, software, committed) {
                 JitterPop::Frame(frame) => {
                     let pcm = self.decoder.decode(&frame.payload)?;
                     self.telemetry.decoded_packets += 1;
@@ -653,6 +659,98 @@ mod tests {
         assert_eq!(receiver.telemetry().decoded_packets, 3);
         assert_eq!(receiver.telemetry().plc_frames, 0);
         assert_eq!(receiver.observed_mode(), Some(mode));
+    }
+
+    #[test]
+    fn callback_tail_covers_a_short_refill_without_shortening_reorder_grace() {
+        for mode in [AudioMode::LowLatency, AudioMode::HighFidelity] {
+            let profile = AudioProfile::for_mode(mode);
+            let target = u64::from(profile.jitter_target_ms);
+            let mut sender = AudioSender::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Initiator).send,
+            )
+            .unwrap();
+            let mut receiver = AudioReceiver::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Responder).receive,
+            )
+            .unwrap();
+            sender.push_pcm(&pcm_frames(&profile, 4));
+            let packets = sender.drain_datagrams().unwrap();
+            receiver.accept_datagram(&packets[0], ms(0)).unwrap();
+            assert_eq!(receiver.drain_pcm(ms(target)).unwrap().len(), 1);
+            receiver.accept_datagram(&packets[1], ms(200)).unwrap();
+            // A 1024-frame callback left 192 stereo frames (4 ms) in
+            // software. The next packet still needs 23 ms before output.
+            let now = ms(200 + target - 23);
+            for tail in [0, 18] {
+                assert!(
+                    receiver
+                        .drain_for_device(now, 9216, 384, ms(tail))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            // The captured device period has 62 ms outstanding. Capping
+            // the *combined* lead at 20 ms leaves only 192 frames ready.
+            let refill = receiver.drain_for_device(now, 9216, 384, ms(62)).unwrap();
+            assert_eq!(
+                refill.len(),
+                1,
+                "a ready packet was withheld from a short period"
+            );
+            assert!(192 + refill[0].len() / 2 >= 1024);
+            receiver.accept_datagram(&packets[3], ms(400)).unwrap();
+            for tick in [400, 400 + target - 1] {
+                assert!(
+                    receiver
+                        .drain_for_device(ms(tick), 9216, 384, ms(62))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert_eq!(receiver.telemetry().plc_frames, 0);
+        }
+    }
+
+    #[test]
+    fn new_focus_requires_its_own_output_callback_before_reading_ahead() {
+        let mode = AudioMode::LowLatency;
+        let profile = AudioProfile::for_mode(mode);
+        let mut sender = AudioSender::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Initiator).send,
+        )
+        .unwrap();
+        let mut receiver = AudioReceiver::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Responder).receive,
+        )
+        .unwrap();
+        sender.push_pcm(&pcm_frames(&profile, 3));
+        let packets = sender.drain_datagrams().unwrap();
+        receiver.accept_datagram(&packets[0], ms(0)).unwrap();
+        assert_eq!(receiver.drain_pcm(ms(40)).unwrap().len(), 1);
+        receiver.retire_playback().unwrap();
+        receiver.accept_datagram(&packets[1], ms(100)).unwrap();
+        receiver.accept_datagram(&packets[2], ms(120)).unwrap();
+        assert_eq!(receiver.drain_pcm(ms(140)).unwrap().len(), 1);
+        assert_eq!(receiver.telemetry().played_packets, 2);
+        // The packet on this route is still in software. The prior
+        // route's cumulative counters cannot authorize early playback.
+        assert!(
+            receiver
+                .drain_for_device(ms(145), 7680, 1920, Duration::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(receiver.drain_pcm(ms(160)).unwrap().len(), 1);
+        assert_eq!(receiver.telemetry().played_packets, 3);
     }
 
     #[test]
