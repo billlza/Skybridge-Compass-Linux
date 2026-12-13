@@ -336,6 +336,8 @@ impl std::fmt::Debug for AudioCaptureStream {
 /// pops fixed-size stereo frames and writes the device buffer; it never allocates.
 pub struct AudioPlaybackStream {
     queue: Arc<ArrayQueue<[i16; 2]>>,
+    // Serializes producers only. The native callback is always lock-free.
+    submitter: Mutex<()>,
     device_name: String,
     underruns: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
@@ -348,7 +350,10 @@ impl AudioPlaybackStream {
     /// Open the actual default output on an owned native thread, with a bounded
     /// readiness wait. An absent or incompatible output is an explicit failure.
     pub async fn open_default(profile: AudioProfile) -> Result<Self, AudioDeviceError> {
-        if profile.channels != 2 || profile.sample_rate != 48_000 {
+        if profile.channels != 2
+            || profile.sample_rate != 48_000
+            || !(1..=PLAYBACK_QUEUE_FRAMES).contains(&profile.samples_per_channel())
+        {
             return Err(playback_error("unsupported playback profile"));
         }
         let queue = Arc::new(ArrayQueue::new(PLAYBACK_QUEUE_FRAMES));
@@ -380,6 +385,7 @@ impl AudioPlaybackStream {
             .map_err(|error| playback_error(&format!("worker start failed: {error}")))?;
         let mut stream = Self {
             queue,
+            submitter: Mutex::new(()),
             device_name: String::new(),
             underruns,
             dropped_frames,
@@ -437,16 +443,30 @@ impl AudioPlaybackStream {
         }
         Ok(())
     }
-    /// Queue complete stereo frames; malformed PCM is not partially applied.
+    /// Number of complete interleaved stereo samples that currently fit.
+    pub(crate) fn remaining_samples(&self) -> usize {
+        (self.queue.capacity() - self.queue.len()) * 2
+    }
+
+    /// A producer either submits a complete block or gets a backpressure
+    /// error. The callback can only make more space during this operation.
     pub fn submit(&self, pcm: &[i16]) -> Result<(), AudioDeviceError> {
         self.check_health()?;
         if !pcm.len().is_multiple_of(2) {
             return Err(playback_error("unaligned stereo PCM"));
         }
+        let _producer = self.submitter.lock();
+        if pcm.len() > self.remaining_samples() {
+            self.dropped_frames
+                .fetch_add((pcm.len() / 2) as u64, Ordering::Relaxed);
+            return Err(playback_error(
+                "PCM block exceeds the available output queue",
+            ));
+        }
         for frame in pcm.as_chunks::<2>().0 {
-            if self.queue.push([frame[0], frame[1]]).is_err() {
-                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            }
+            self.queue
+                .push(*frame)
+                .map_err(|_| playback_error("lost reserved PCM capacity"))?;
         }
         Ok(())
     }
@@ -500,6 +520,40 @@ fn playback_error(message: &str) -> AudioDeviceError {
     }
 }
 
+fn output_period(
+    supported: cpal::SupportedBufferSize,
+    profile: &AudioProfile,
+) -> Result<cpal::BufferSize, AudioDeviceError> {
+    let cpal::SupportedBufferSize::Range { min, max } = supported else {
+        return Ok(cpal::BufferSize::Default);
+    };
+    if min > max || max == 0 || min as usize > PLAYBACK_QUEUE_FRAMES {
+        return Err(playback_error("invalid playback period limits"));
+    }
+    // PipeWire normally rounds the graph period down to a power of two.
+    // Use one packet rounded up to keep a full frame of scheduling time
+    // when available. The codec still consumes exactly 20 ms per packet.
+    let target = profile.samples_per_channel() as u32;
+    let period = target
+        .checked_next_power_of_two()
+        .ok_or_else(|| playback_error("invalid playback block size"))?;
+    Ok(cpal::BufferSize::Fixed(period.clamp(min, max)))
+}
+
+// CPAL uses two periods for ALSA's initial ring. Reserve at least one
+// more complete packet for the first refill. A 1024-frame device needs
+// four 960-frame packets; three leave only 832 frames after priming.
+fn initial_packets(period: cpal::BufferSize, packet: usize) -> usize {
+    let frames = match period {
+        cpal::BufferSize::Default => packet,
+        cpal::BufferSize::Fixed(size) => (size as usize).min(PLAYBACK_QUEUE_FRAMES),
+    };
+    (2 * frames + packet)
+        .div_ceil(packet)
+        .max(3)
+        .min(PLAYBACK_QUEUE_FRAMES / packet)
+}
+
 fn playback_loop(
     profile: AudioProfile,
     queue: Arc<ArrayQueue<[i16; 2]>>,
@@ -515,15 +569,8 @@ fn playback_loop(
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let (mut config, format, channels) =
         resolve_config(&supported, &profile, "output", &name).map_err(|e| e.to_string())?;
-    // Request two callbacks per packet within the advertised device range.
-    // Retain the device period when its constraints are unknown.
-    if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
-        if min > max || max == 0 {
-            return Err("invalid playback period limits".into());
-        }
-        config.buffer_size =
-            cpal::BufferSize::Fixed(((profile.samples_per_channel() / 2) as u32).clamp(min, max));
-    }
+    config.buffer_size =
+        output_period(*supported.buffer_size(), &profile).map_err(|e| e.to_string())?;
     if channels == 0 || channels > 32 {
         return Err("unsupported output channel layout".into());
     }
@@ -531,11 +578,11 @@ fn playback_loop(
     let error_callback = move |e: cpal::Error| {
         *callback_error.lock() = Some(e.to_string());
     };
-    // A device period need not be a multiple of a 20 ms Opus packet. Keep
-    // the stream prepared during approval, then prime with three full packets
-    // before starting its native clock. Nothing is consumed during preparation.
+    // Approval prepares hardware without consuming any audio.
     let ready_queue = Arc::clone(&queue);
-    let initial_frames = profile.samples_per_channel() * 3;
+    let packet = profile.samples_per_channel();
+    let initial = initial_packets(config.buffer_size, packet);
+    let initial_frames = packet * initial;
     let fill = move |mut output: PlaybackBuffer<'_>| {
         let mut shortage = false;
         for index in 0..output.len() / channels {
@@ -577,7 +624,7 @@ fn playback_loop(
     }
     let mut started = false;
     let mut first_packet = None;
-    let prime_limit = std::time::Duration::from_millis(u64::from(profile.frame_duration_ms) * 3);
+    let packet_time = std::time::Duration::from_millis(u64::from(profile.frame_duration_ms));
     let result = loop {
         if let Some(reason) = error.lock().clone() {
             break Err(reason);
@@ -589,7 +636,9 @@ fn playback_loop(
             // A short notification may be the only packet until the next
             // sound. Do not hold it indefinitely while waiting for pre-roll.
             let since = first_packet.get_or_insert_with(std::time::Instant::now);
-            if ready_queue.len() >= initial_frames || since.elapsed() >= prime_limit {
+            let queued = ready_queue.len();
+            let deadline = if queued <= packet { 3 } else { initial as u32 };
+            if queued >= initial_frames || since.elapsed() >= packet_time * deadline {
                 stream.play().map_err(|e| e.to_string())?;
                 started = true;
             }
@@ -635,6 +684,91 @@ impl std::fmt::Debug for AudioPlaybackStream {
 #[cfg(test)]
 mod tests {
     use super::{remap_channels, to_i16};
+
+    #[tokio::test]
+    async fn a_full_device_queue_never_accepts_only_part_of_the_next_packet() {
+        use super::*;
+        for remaining in [960 - 256, 960 - 480] {
+            let stop = Arc::new(AtomicU64::new(0));
+            let flag = stop.clone();
+            let mut stream = AudioPlaybackStream {
+                queue: Arc::new(ArrayQueue::new(PLAYBACK_QUEUE_FRAMES)),
+                submitter: Mutex::new(()),
+                device_name: "bounded output".into(),
+                underruns: Arc::default(),
+                dropped_frames: Arc::default(),
+                error: Arc::default(),
+                stop,
+                worker: Some(std::thread::spawn(move || {
+                    while flag.load(Ordering::Acquire) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Ok(())
+                })),
+            };
+            stream
+                .submit(&vec![1; 2 * (PLAYBACK_QUEUE_FRAMES - remaining)])
+                .unwrap();
+            let before = stream.queued_samples();
+            let result = stream.submit(&[2; 1920]);
+            let after = stream.queued_samples();
+            stream.close().await.unwrap();
+            assert_eq!(after, before, "a partial block entered playback");
+            assert_eq!(stream.dropped_frames(), 960);
+            assert!(result.is_err(), "discarded audio was reported as submitted");
+        }
+    }
+
+    #[test]
+    fn playback_period_respects_device_limits_and_covers_an_opus_packet_when_possible() {
+        use cpal::{BufferSize, SupportedBufferSize};
+        let profile = super::AudioProfile::for_mode(crate::media::AudioMode::LowLatency);
+        for (min, max, period) in [(64, 4096, 1024), (64, 480, 480), (2048, 4096, 2048)] {
+            let size = SupportedBufferSize::Range { min, max };
+            let selected = super::output_period(size, &profile).unwrap();
+            assert!(matches!(selected, BufferSize::Fixed(n) if n == period));
+        }
+        assert!(matches!(
+            super::output_period(SupportedBufferSize::Unknown, &profile).unwrap(),
+            BufferSize::Default
+        ));
+        assert!(
+            super::output_period(SupportedBufferSize::Range { min: 128, max: 0 }, &profile)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_unbufferable_audio_before_opening_the_output_device() {
+        let mut profile = super::AudioProfile::for_mode(crate::media::AudioMode::LowLatency);
+        let range = cpal::SupportedBufferSize::Range {
+            min: 8192,
+            max: 16384,
+        };
+        assert!(super::output_period(range, &profile).is_err());
+        for duration in [0, 101] {
+            profile.frame_duration_ms = duration;
+            let error = super::AudioPlaybackStream::open_default(profile)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("unsupported playback profile"));
+        }
+    }
+
+    #[test]
+    fn a_double_buffered_output_gets_another_packet_before_its_first_refill() {
+        use cpal::BufferSize;
+        let packet = 960;
+        for (period, packets) in [(256, 3), (512, 3), (1024, 4), (2048, 5)] {
+            let queued = super::initial_packets(BufferSize::Fixed(period), packet);
+            assert_eq!(queued, packets);
+            assert!(queued * packet <= super::PLAYBACK_QUEUE_FRAMES);
+            if queued * packet < super::PLAYBACK_QUEUE_FRAMES {
+                assert!(queued * packet >= 2 * period as usize + packet);
+            }
+        }
+        assert_eq!(super::initial_packets(BufferSize::Default, packet), 3);
+    }
 
     #[test]
     fn matching_channel_counts_pass_through() {

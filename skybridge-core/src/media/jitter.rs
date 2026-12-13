@@ -166,13 +166,23 @@ impl<P> JitterBuffer<P> {
 
     /// Returns the next playable frame, a confirmed gap, or a wait signal.
     pub fn pop_ready_or_gap(&mut self, now: Duration) -> JitterPop<P> {
+        self.pop_for_playback(now, Duration::ZERO)
+    }
+
+    // A ready frame may follow audio already queued on a running device.
+    // Only its playback deadline benefits from that lead. A missing sequence
+    // still has the entire reorder grace period on the real receive clock.
+    pub(super) fn pop_for_playback(&mut self, now: Duration, queued: Duration) -> JitterPop<P> {
         let Some(min_sequence) = self.frames.keys().next().copied() else {
             return JitterPop::Wait;
         };
         let expected = *self.next_expected_sequence.get_or_insert(min_sequence);
 
         if let Some(frame) = self.frames.get(&expected)
-            && now.saturating_sub(frame.inserted_at) >= self.target_delay
+            && now.saturating_sub(frame.inserted_at)
+                >= self
+                    .target_delay
+                    .saturating_sub(queued.min(self.packet_duration))
         {
             self.missing_sequence_first_seen_at = None;
             return match self.pop(expected) {
@@ -292,6 +302,37 @@ mod tests {
             JitterPop::Frame(frame) => assert_eq!(frame.sequence, 3),
             other => panic!("expected a frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn playout_lead_is_bounded_and_cannot_advance_reorder_grace() {
+        let mut buffer = JitterBuffer::with_reorder_grace(40, 200, 20, Some(40));
+        buffer.insert(frame(1, 0));
+        assert!(matches!(
+            buffer.pop_for_playback(ms(19), ms(80)),
+            JitterPop::Wait
+        ));
+        assert!(matches!(
+            buffer.pop_for_playback(ms(20), ms(20)),
+            JitterPop::Frame(_)
+        ));
+        buffer.insert(frame(3, 45));
+        assert!(matches!(
+            buffer.pop_for_playback(ms(50), ms(20)),
+            JitterPop::Wait
+        ));
+        assert!(matches!(
+            buffer.pop_for_playback(ms(89), ms(20)),
+            JitterPop::Wait
+        ));
+        assert!(matches!(
+            buffer.pop_for_playback(ms(90), ms(20)),
+            JitterPop::Gap { sequence: 2 }
+        ));
+        assert!(matches!(
+            buffer.pop_ready_or_gap(ms(90)),
+            JitterPop::Frame(_)
+        ));
     }
 
     #[test]

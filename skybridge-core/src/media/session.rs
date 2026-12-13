@@ -143,7 +143,8 @@ impl AudioSender {
         self.sequence
     }
 
-    /// Telemetry counters accumulated so far.
+    /// Capture and codec telemetry. Only the runtime observes socket
+    /// completion, so use its snapshot for the successful send count.
     pub fn telemetry(&self) -> &MediaTelemetry {
         &self.telemetry
     }
@@ -237,9 +238,7 @@ impl AudioSender {
             .wrapping_add(self.profile.timestamp_increment());
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
 
-        let datagram = packet::seal(&payload, &header, &self.keys)?;
-        self.telemetry.sent_packets += 1;
-        Ok(datagram)
+        Ok(packet::seal(&payload, &header, &self.keys)?)
     }
 }
 
@@ -365,9 +364,33 @@ impl AudioReceiver {
     /// Confirmed gaps are concealed rather than skipped, so the playback device
     /// receives an unbroken stream of profile-sized frames.
     pub fn drain_pcm(&mut self, now: Duration) -> Result<Vec<Vec<i16>>, AudioSessionError> {
+        self.drain_for_output(now, usize::MAX, 0)
+    }
+
+    // Keep the remaining authenticated packets in the jitter buffer.
+    // Decoding and PLC both advance the codec clock and cannot be rolled back.
+    pub(crate) fn drain_for_output(
+        &mut self,
+        now: Duration,
+        free_samples: usize,
+        queued_samples: usize,
+    ) -> Result<Vec<Vec<i16>>, AudioSessionError> {
         let mut frames = Vec::new();
-        loop {
-            match self.jitter.pop_ready_or_gap(now) {
+        let packet = self.frame_sample_count();
+        let available = free_samples / packet;
+        // Before the first callback, all previously submitted packets are
+        // still queued. Do not use the startup pre-roll as a running clock.
+        let lead = if self.telemetry.played_packets > (queued_samples / packet) as u64 {
+            let samples_per_second =
+                u64::from(self.profile.channels) * u64::from(self.profile.sample_rate);
+            Duration::from_micros(
+                1_000_000 * queued_samples.min(packet) as u64 / samples_per_second,
+            )
+        } else {
+            Duration::ZERO
+        };
+        while frames.len() < available {
+            match self.jitter.pop_for_playback(now, lead) {
                 JitterPop::Frame(frame) => {
                     let pcm = self.decoder.decode(&frame.payload)?;
                     self.telemetry.decoded_packets += 1;
@@ -439,6 +462,126 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn partial_device_periods_hold_complete_opus_packets_without_advancing_the_clock() {
+        for mode in [AudioMode::LowLatency, AudioMode::HighFidelity] {
+            let profile = AudioProfile::for_mode(mode);
+            let mut sender = AudioSender::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Initiator).send,
+            )
+            .unwrap();
+            let mut receiver = AudioReceiver::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Responder).receive,
+            )
+            .unwrap();
+            let mut reference = AudioReceiver::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Responder).receive,
+            )
+            .unwrap();
+            assert_eq!(sender.push_pcm(&pcm_frames(&profile, 4)), 0);
+            for packet in sender.drain_datagrams().unwrap() {
+                for peer in [&mut receiver, &mut reference] {
+                    assert_eq!(
+                        peer.accept_datagram(&packet, ms(0)).unwrap(),
+                        ReceiveOutcome::Buffered
+                    );
+                }
+            }
+            let mut delivered = Vec::new();
+            for (free, count) in [
+                (0, 0),
+                (2 * (960 - 256), 0),
+                (2 * (960 - 480), 0),
+                (2 * (1920 - 256), 1),
+                (3840, 2),
+                (1920, 1),
+            ] {
+                let batch = receiver.drain_for_output(ms(200), free, 0).unwrap();
+                assert_eq!(batch.len(), count);
+                delivered.extend(batch);
+                assert_eq!(receiver.buffered_frame_count(), 4 - delivered.len());
+                assert_eq!(receiver.telemetry().decoded_packets, delivered.len() as u64);
+            }
+            assert_eq!(delivered, reference.drain_pcm(ms(500)).unwrap());
+            assert_eq!(receiver.telemetry().plc_frames, 0);
+            assert_eq!(receiver.telemetry().lost_packets, 0);
+        }
+    }
+
+    #[test]
+    fn a_ready_packet_can_fill_the_rest_of_the_next_native_period() {
+        let mode = AudioMode::LowLatency;
+        let mut sender = AudioSender::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Initiator).send,
+        )
+        .unwrap();
+        let mut receiver = AudioReceiver::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Responder).receive,
+        )
+        .unwrap();
+        let profile = AudioProfile::for_mode(mode);
+        assert_eq!(sender.push_pcm(&pcm_frames(&profile, 2)), 0);
+        let packets = sender.drain_datagrams().unwrap();
+        assert_eq!(
+            receiver.accept_datagram(&packets[0], ms(0)).unwrap(),
+            ReceiveOutcome::Buffered
+        );
+        assert_eq!(receiver.drain_for_output(ms(40), 9600, 0).unwrap().len(), 1);
+        assert_eq!(
+            receiver.accept_datagram(&packets[1], ms(60)).unwrap(),
+            ReceiveOutcome::Buffered
+        );
+        // Nothing has played yet. Even a full packet cannot start the
+        // next one early while the stream is still being primed.
+        assert!(
+            receiver
+                .drain_for_output(ms(85), 7680, 1920)
+                .unwrap()
+                .is_empty()
+        );
+        // 640 frames take 13.333 ms at 48 kHz. A 1024-frame callback
+        // arriving now would otherwise insert 384 silent stereo frames.
+        assert!(
+            receiver
+                .drain_for_output(ms(86), 8320, 1280)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            receiver.drain_for_output(ms(98), 8320, 1280).unwrap().len(),
+            1
+        );
+        assert_eq!(receiver.telemetry().plc_frames, 0);
+    }
+
+    #[test]
+    fn sealing_a_packet_is_not_a_successful_network_send() {
+        for mode in AudioMode::all() {
+            let profile = AudioProfile::for_mode(mode);
+            let mut sender = AudioSender::new(
+                "session-42",
+                mode,
+                material(MediaEndpointRole::Initiator).send,
+            )
+            .unwrap();
+            assert_eq!(sender.push_pcm(&pcm_frames(&profile, 1)), 0);
+            let packets = sender.drain_datagrams().unwrap();
+            assert_eq!(packets.len(), 1);
+            assert_eq!(sender.telemetry().encoded_packets, 1);
+            assert_eq!(sender.telemetry().sent_packets, 0);
+        }
     }
 
     #[test]

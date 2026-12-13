@@ -62,6 +62,8 @@ pub enum AudioRuntimeError {
 pub struct AudioRuntimeTelemetry {
     /// Packet sender counters.
     pub send: MediaTelemetry,
+    /// Successful additional transmissions of an already sent packet.
+    pub redundant_datagrams_sent: u64,
     /// Authenticated receiver counters.
     pub receive: MediaTelemetry,
     /// Fresh authenticated audio received recently, independent of device readiness.
@@ -76,6 +78,24 @@ pub struct AudioRuntimeTelemetry {
     pub playback_drops: u64,
     /// Malformed or unauthenticated network datagrams.
     pub rejected_datagrams: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl AudioRuntimeTelemetry {
+    fn sample_encoder(&mut self, codec: &MediaTelemetry, drops: u64) {
+        let sent = self.send.sent_packets;
+        self.send.clone_from(codec);
+        self.send.sent_packets = sent;
+        self.capture_drops = drops;
+    }
+
+    fn record_transmission(&mut self, copy: usize) {
+        if copy == 0 {
+            self.send.sent_packets += 1;
+        } else {
+            self.redundant_datagrams_sent += 1;
+        }
+    }
 }
 
 struct BitrateRequest {
@@ -680,7 +700,11 @@ async fn run_send(
                 let frame = frame.map_err(|e| e.to_string())?;
                 last_frame = Instant::now();
                 encoder_drops += sender.push_pcm(&frame);
-                for datagram in sender.drain_datagrams().map_err(|e| e.to_string())? {
+                let datagrams = sender.drain_datagrams().map_err(|e| e.to_string())?;
+                telemetry.lock().sample_encoder(
+                    sender.telemetry(), encoder_drops + capture.dropped_frames()
+                );
+                for datagram in datagrams {
                     for copy in 0..sender.redundant_copy_count() {
                         if copy > 0 {
                             tokio::select! { _ = stopped.changed() => return Ok(()),
@@ -688,11 +712,11 @@ async fn run_send(
                         }
                         path.check_lease(config)?;
                         send_datagram(transport, &datagram).await?;
+                        // Permission may be withdrawn during the stagger. Publish
+                        // each completed send before yielding to cancellation.
+                        telemetry.lock().record_transmission(copy);
                     }
                 }
-                let mut counters = telemetry.lock();
-                counters.send = sender.telemetry().clone();
-                counters.capture_drops = encoder_drops + capture.dropped_frames();
             }
         }
     }
@@ -707,7 +731,12 @@ async fn run_receive(
 ) -> Result<(), String> {
     let mut buffer = vec![0; super::transport::MAX_DATAGRAM_LEN + 1];
     let mut last_audio: Option<Instant> = None;
-    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    // A full packet between drains can starve a double-buffered output
+    // when a packet becomes eligible just after the tick. Poll twice per
+    // packet without changing the negotiated jitter or codec clock.
+    let mut ticker = tokio::time::interval(
+        Duration::from_millis(u64::from(config.profile().frame_duration_ms)) / 2,
+    );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let start = Instant::now();
     let mut refreshed = Instant::now();
@@ -728,7 +757,11 @@ async fn run_receive(
                     }
                     _ => {}
                 }
-                for frame in receiver.drain_pcm(start.elapsed()).map_err(|e| e.to_string())? {
+                // A CPAL period and an Opus packet need not align. Drain only
+                // complete packets into the remaining native queue capacity.
+                let room = playback.remaining_samples();
+                let queued = playback.queued_samples();
+                for frame in receiver.drain_for_output(start.elapsed(), room, queued).map_err(|e| e.to_string())? {
                     playback.submit(&frame).map_err(|e| e.to_string())?;
                 }
                 let mut counters = telemetry.lock();
@@ -773,6 +806,31 @@ pub const OPTIMISTIC_RELAY_BIND: RelayBindPolicy = RelayBindPolicy::OptimisticAf
 mod tests {
     use super::*;
     use crate::media::{MediaEndpoint, MediaSessionRole};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_redundant_copy_keeps_the_completed_primary_send() {
+        let mut runtime = AudioRuntimeTelemetry::default();
+        let mut encoder = MediaTelemetry::new("system output");
+        encoder.encoded_packets = 1;
+        runtime.sample_encoder(&encoder, 0);
+        assert_eq!(runtime.send.sent_packets, 0);
+        runtime.record_transmission(0);
+        runtime.record_transmission(1);
+        encoder.encoded_packets += 1;
+        runtime.sample_encoder(&encoder, 1);
+        assert_eq!(runtime.send.sent_packets, 1);
+        runtime.record_transmission(0);
+        assert_eq!(
+            runtime.send,
+            MediaTelemetry {
+                sent_packets: 2,
+                ..encoder
+            }
+        );
+        assert_eq!(runtime.redundant_datagrams_sent, 1);
+        assert_eq!(runtime.capture_drops, 1);
+    }
+
     #[test]
     fn a_lan_sender_may_choose_its_port_but_not_its_interface() {
         let v4 = "192.0.2.1:30".parse().unwrap();
