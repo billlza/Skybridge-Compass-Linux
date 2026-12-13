@@ -1,6 +1,6 @@
 //! Text on an already authorized MAIN connection. A matching protocol signer and
 //! locally persisted receipt are required independently of a successful network write.
-use super::{PeerIdentity, TrustStore};
+use super::{PeerIdentity, TrustAction, TrustError, TrustStore, trust::PairingPin};
 use crate::crypto::signature::SignatureAlgorithm;
 use directories::ProjectDirs;
 use parking_lot::{Mutex, RwLock};
@@ -178,6 +178,7 @@ pub struct Peer {
     device: String,
     fingerprint: String,
     algorithm: SignatureAlgorithm,
+    instance: Option<Uuid>,
     digest: String,
 }
 impl Peer {
@@ -194,10 +195,31 @@ impl Peer {
         }
         Ok(Self {
             device: device.to_owned(),
+            instance: None,
             digest: digest(&["device-text/peer/1", device, &fingerprint]),
             fingerprint,
             algorithm,
         })
+    }
+    fn for_instance(mut self, instance: Option<Uuid>) -> Self {
+        if let Some(value) = instance {
+            self.digest = digest(&[
+                "device-text/peer/2",
+                &self.device,
+                &self.fingerprint,
+                &value.to_string(),
+            ]);
+            self.instance = Some(value);
+        }
+        self
+    }
+    fn pin(&self) -> PairingPin {
+        PairingPin {
+            id: self.device.clone(),
+            algorithm: self.algorithm,
+            fingerprint: self.fingerprint.clone(),
+            instance: self.instance,
+        }
     }
     /// Device ID from the trust store.
     pub fn device_id(&self) -> &str {
@@ -209,19 +231,15 @@ impl Peer {
     }
     fn current(&self) -> Result<(), Error> {
         let trust = TrustStore::load().map_err(|_| Error::Storage)?;
-        if trust
-            .peer_pinned_fingerprint_for_algorithm(&self.device, self.algorithm)
-            .is_some_and(|s| s.eq_ignore_ascii_case(&self.fingerprint))
-        {
-            Ok(())
-        } else {
-            Err(Error::NotCurrent)
-        }
+        self.pin().check(&trust).map_err(|_| Error::NotCurrent)
     }
 
     /// Enumerate approved signing authorities, including an offline peer.
     pub fn approved() -> Result<Vec<Self>, Error> {
         let trust = TrustStore::load().map_err(|_| Error::Storage)?;
+        Self::from_trust(&trust)
+    }
+    fn from_trust(trust: &TrustStore) -> Result<Vec<Self>, Error> {
         let mut peers = Vec::new();
         for summary in trust.list_peers() {
             for alg in [
@@ -232,7 +250,8 @@ impl Peer {
                 if let Some(fp) =
                     trust.peer_pinned_fingerprint_for_algorithm(&summary.device_id, alg)
                 {
-                    let peer = Self::new(&summary.device_id, &fp, alg)?;
+                    let peer = Self::new(&summary.device_id, &fp, alg)?
+                        .for_instance(trust.pairing_instance(&summary.device_id));
                     if !peers.contains(&peer) {
                         peers.push(peer);
                     }
@@ -353,6 +372,34 @@ impl DeviceMessages {
 #[derive(Clone)]
 pub struct Mailbox(Arc<Owner>);
 impl Mailbox {
+    /// Apply an explicit local decision to the exact enrollment shown in the UI.
+    /// This does not require opening history or unlocking the desktop keyring.
+    pub fn maintain_pairing(&self, peer: &Peer, action: TrustAction) -> Result<(), Error> {
+        if !self.is_current() {
+            return Err(Error::NotCurrent);
+        }
+        let mut trust = TrustStore::load().map_err(|_| Error::Storage)?;
+        let related = trust
+            .maintain_pairing(&peer.pin(), action, || {
+                if self.is_current() {
+                    Ok(())
+                } else {
+                    Err(TrustError::ApprovalExpired)
+                }
+            })
+            .map_err(|error| match error {
+                TrustError::ApprovalExpired
+                | TrustError::ApprovalRequired
+                | TrustError::Conflict(_) => Error::NotCurrent,
+                _ => Error::Storage,
+            })?;
+        if action == TrustAction::Forget {
+            self.0.follow.retire(&related);
+            self.0.wake.send_replace(());
+        }
+        Ok(())
+    }
+
     /// False immediately after the owning account is replaced or removed.
     pub fn is_current(&self) -> bool {
         self.0.live.load(Ordering::Acquire)
@@ -464,7 +511,13 @@ impl Link {
             active: None,
         }
     }
-    pub(super) fn bind(&mut self, id: &str, identity: &PeerIdentity, direct: bool) {
+    pub(super) fn bind(
+        &mut self,
+        id: &str,
+        identity: &PeerIdentity,
+        instance: Option<Uuid>,
+        direct: bool,
+    ) {
         let Some(owner) = self.owner.as_ref() else {
             return;
         };
@@ -475,6 +528,7 @@ impl Link {
         }
         if let Some(active) = &self.active {
             if active.peer.device != id
+                || active.peer.instance != instance
                 || active.peer.algorithm != identity.signing_algorithm
                 || !active
                     .peer
@@ -496,6 +550,7 @@ impl Link {
             self.owner = None;
             return;
         };
+        let peer = peer.for_instance(instance);
         let (tx, rx) = mpsc::channel(16);
         let (writer, outgoing) = mpsc::channel(8);
         let worker = tokio::spawn(deliver(owner.clone(), peer.clone(), rx, writer));

@@ -2582,7 +2582,11 @@ enum SessionPermissionApproval {
 enum PairingTrustStatus {
     Unknown,
     Pending(PendingPairingAuthorityBinding),
-    Trusted(PendingPairingAuthorityBinding, bool),
+    Trusted(
+        PendingPairingAuthorityBinding,
+        bool,
+        Option<skybridge_core::p2p::PairingStamp>,
+    ),
     Denied,
 }
 
@@ -4257,9 +4261,11 @@ async fn exact_trusted_webrtc_peer(
         .current_pairing_owner()
         .await
         .ok_or("peer authentication is unavailable")?;
-    let require_memory = match &*state.pairing_trust.lock().await {
-        PairingTrustStatus::Trusted(binding, remembered) if binding.matches(&peer, &transcript) => {
-            *remembered
+    let (require_memory, stamp) = match &*state.pairing_trust.lock().await {
+        PairingTrustStatus::Trusted(binding, remembered, stamp)
+            if binding.matches(&peer, &transcript) =>
+        {
+            (*remembered, *stamp)
         }
         _ => return Err("peer has not been approved for this handshake".into()),
     };
@@ -4280,6 +4286,9 @@ async fn exact_trusted_webrtc_peer(
         let remembered = store
             .remembers_webrtc_authority(&peer)
             .map_err(|e| e.to_string())?;
+        if stamp.is_some() && stamp != store.pairing_stamp(&peer.device_id) {
+            return Err("the approved pairing changed".into());
+        }
         if require_memory && !remembered {
             return Err("the remembered device was revoked".into());
         }
@@ -4969,7 +4978,7 @@ async fn handle_webrtc_file_transfer_message(
                         false
                     }
                 };
-                let mutually_remembered = matches!(*task_state.pairing_trust.lock().await, PairingTrustStatus::Trusted(_, true));
+                let mutually_remembered = matches!(*task_state.pairing_trust.lock().await, PairingTrustStatus::Trusted(_, true, _));
                 let decision = if current_settings.transfer.auto_accept_trusted && is_trusted && mutually_remembered {
                     let base_dir = current_settings.transfer.save_location;
                     let save_path = base_dir.join(&request.file_name);
@@ -5680,7 +5689,8 @@ async fn handle_webrtc_app_payload(
                     }
                     return Ok(WebRtcPayloadOutcome::Activity);
                 }
-                let remembered = load_webrtc_trust_store(TrustStore::load)?
+                let reviewed_store = load_webrtc_trust_store(TrustStore::load)?;
+                let remembered = reviewed_store
                     .remembers_webrtc_authority(pairing.peer())
                     .map_err(|e| e.to_string())?;
                 if remembered && !mutual {
@@ -5690,6 +5700,7 @@ async fn handle_webrtc_app_payload(
                 let current = consent.insert(webrtc_pairing::Consent::new(
                     pending_authority.clone(),
                     mutual,
+                    reviewed_store.pairing_stamp(&pairing.peer().device_id),
                 )?);
                 *state.pairing_trust.lock().await =
                     PairingTrustStatus::Pending(pending_authority.clone());
@@ -6026,6 +6037,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     let mut settings_validation = state.runtime_settings.subscribe_validation();
 
     let mut local_departure = false;
+    let mut retirements = TrustStore::retirement_events();
     let primary_error = 'router: loop {
         let terminal_reason = pending_webrtc_terminal_reason(&mut terminal_rx);
         if let Some(reason) = terminal_reason {
@@ -6056,7 +6068,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
             && handshake_established
             && matches!(
                 *state.pairing_trust.lock().await,
-                PairingTrustStatus::Trusted(_, _)
+                PairingTrustStatus::Trusted(..)
             )
         {
             match exact_trusted_webrtc_peer(handle, &state).await {
@@ -6065,7 +6077,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         && let Some(name) = directory_name.as_ref()
                         && matches!(
                             *state.pairing_trust.lock().await,
-                            PairingTrustStatus::Trusted(_, true)
+                            PairingTrustStatus::Trusted(_, true, _)
                         )
                     {
                         match cloud_devices::Peer::new(
@@ -6087,7 +6099,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         // channel without signaling. Use the exact deadline
                         // already enforced below, including unmatched pongs.
                         let trust = state.pairing_trust.lock().await;
-                        let PairingTrustStatus::Trusted(binding, _) = &*trust else {
+                        let PairingTrustStatus::Trusted(binding, _, _) = &*trust else {
                             break 'router Some(
                                 "peer approval ended before registration".to_string(),
                             );
@@ -6119,6 +6131,13 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
         }
         tokio::select! {
             biased;
+            changed = retirements.changed() => {
+                if changed.is_err() { break 'router Some("device enrollment monitor stopped".into()); }
+                let trusted=matches!(*state.pairing_trust.lock().await, PairingTrustStatus::Trusted(..));
+                if trusted && let Err(reason)=exact_trusted_webrtc_peer(handle,&state).await {
+                    break 'router Some(reason);
+                }
+            }
             changed = requested_departure.changed(), if remote_registration.is_some() => {
                 if changed.is_err() { break 'router Some("selected WebRTC session owner disappeared".into()); }
                 if *requested_departure.borrow_and_update() {
@@ -6417,7 +6436,7 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
     let close_transport = async {
         if local_departure {
             if let Some((peer, transcript)) = handle.current_pairing_owner().await
-                && matches!(&*state.pairing_trust.lock().await, PairingTrustStatus::Trusted(binding, _) if binding.matches(&peer, &transcript))
+                && matches!(&*state.pairing_trust.lock().await, PairingTrustStatus::Trusted(binding, _, _) if binding.matches(&peer, &transcript))
             {
                 return handle.leave_paired(transcript).await;
             }

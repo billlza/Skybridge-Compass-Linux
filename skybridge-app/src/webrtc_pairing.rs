@@ -15,17 +15,23 @@ pub(super) struct Consent {
     pub mutual: bool,
     comparison: Option<WebRtcSasComparison>,
     local: LocalDecision,
+    stamp: Option<skybridge_core::p2p::PairingStamp>,
     finalized: bool,
     deadline: tokio::time::Instant,
 }
 
 impl Consent {
-    pub fn new(binding: PendingPairingAuthorityBinding, mutual: bool) -> Result<Self, String> {
+    pub fn new(
+        binding: PendingPairingAuthorityBinding,
+        mutual: bool,
+        stamp: Option<skybridge_core::p2p::PairingStamp>,
+    ) -> Result<Self, String> {
         let comparison = mutual
             .then(|| WebRtcSasComparison::new(&binding.transcript))
             .transpose()?;
         Ok(Self {
             binding,
+            stamp,
             mutual,
             comparison,
             local: LocalDecision::Waiting,
@@ -136,6 +142,9 @@ impl Consent {
         }
         state.runtime_settings.require_current()?;
         let mut store = TrustStore::load().map_err(|e| e.to_string())?;
+        if self.stamp != store.pairing_stamp(&peer.device_id) {
+            return Err("pairing changed during device comparison".into());
+        }
         let remembered = store
             .remembers_webrtc_authority(&peer)
             .map_err(|e| e.to_string())?;
@@ -153,8 +162,11 @@ impl Consent {
             LocalDecision::Once => false,
             _ => return Err("approved device record changed during confirmation".into()),
         };
-        *state.pairing_trust.lock().await =
-            PairingTrustStatus::Trusted(self.binding.clone(), requires_memory);
+        *state.pairing_trust.lock().await = PairingTrustStatus::Trusted(
+            self.binding.clone(),
+            requires_memory,
+            store.pairing_stamp(&peer.device_id),
+        );
         self.finalized = true;
         Ok(())
     }

@@ -405,3 +405,65 @@ fn encrypted_follow_decisions_bind_owner_signer_and_persisted_consent() {
         Ok(FollowMode::Manual)
     );
 }
+
+#[test]
+fn reenrollment_with_the_same_signer_cannot_restore_grants_or_queued_messages() {
+    use crate::p2p::{ApprovedPeerTrustTransaction, ValidatedPairingIdentity};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("peers.json");
+    let mut trust = TrustStore::load_at(path.clone()).unwrap();
+    let enroll = |trust: &mut TrustStore| {
+        trust
+            .commit_approved_peer(ApprovedPeerTrustTransaction {
+                pairing: ValidatedPairingIdentity {
+                    transcript_hash: vec![8; 32],
+                    verification_code: "123456".into(),
+                    expires_at: std::time::Instant::now() + Duration::from_secs(60),
+                    kem_public_keys: Default::default(),
+                    peer: PeerIdentity {
+                        device_id: "selected".into(),
+                        public_key_fingerprint: "b".repeat(64),
+                        signing_algorithm: SignatureAlgorithm::MlDsa65,
+                        signing_public_key: vec![2; SignatureAlgorithm::MlDsa65.public_key_size()],
+                        kem_public_key: vec![],
+                        platform: crate::discovery::Platform::Ubuntu,
+                        protocol_version: "2".into(),
+                    },
+                },
+            })
+            .unwrap();
+        Peer::from_trust(&TrustStore::load_at(path.clone()).unwrap())
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let old = enroll(&mut trust);
+    let mut history = db(tmp.path(), true);
+    history
+        .write(
+            &old,
+            10,
+            || Ok(()),
+            |h| {
+                h.set_mode(FollowMode::ConnectWithClipboard)?;
+                h.enqueue("offline before removal")
+            },
+        )
+        .unwrap();
+    assert!(enroll(&mut trust) == old);
+    trust.remove_peer(old.device_id()).unwrap();
+    let new = enroll(&mut trust);
+    assert_eq!(
+        history.write(&new, 11, || Ok(()), |h| h.mode()),
+        Ok(FollowMode::Manual)
+    );
+    assert!(
+        history
+            .write(&new, 12, || Ok(()), |h| h.read(None))
+            .unwrap()
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_ne!(old.digest, new.digest);
+}

@@ -1,5 +1,9 @@
 //! Trust store for peer identity and KEM public keys.
 
+mod maintenance;
+pub(super) use maintenance::PairingPin;
+pub use maintenance::{PairingStamp, TrustAction};
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -95,6 +99,8 @@ struct TrustStoreData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SignedKemRefreshState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared_key_digest: Option<[u8; 32]>,
     #[serde(default = "legacy_signed_refresh_version")]
     version: u32,
     #[serde(default)]
@@ -135,6 +141,8 @@ pub(crate) struct VerifiedSignedKemRefresh {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrustedPeer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pairing_instance: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mutual_webrtc_fingerprint: Option<String>,
     device_id: String,
@@ -404,8 +412,14 @@ impl TrustStore {
         let expires_at = pairing.expires_at;
         let peer = pairing.peer;
         let kem_public_keys = pairing.kem_public_keys;
+        let reviewed = self.pairing_stamp(&peer.device_id);
         self.try_update_data_with_precommit(
             move |data| {
+                if source == TrustCommit::MutualWebRtc
+                    && reviewed != data.peers.get(&peer.device_id).and_then(TrustedPeer::stamp)
+                {
+                    return Err(TrustError::ApprovalExpired);
+                }
                 if let Some(existing) = data.peers.get(&peer.device_id)
                     && existing.verified
                 {
@@ -432,6 +446,7 @@ impl TrustStore {
                     data.peers
                         .entry(peer.device_id.clone())
                         .or_insert_with(|| TrustedPeer {
+                            pairing_instance: None,
                             mutual_webrtc_fingerprint: None,
                             device_id: peer.device_id.clone(),
                             verified: false,
@@ -449,6 +464,9 @@ impl TrustStore {
 
                 if source == TrustCommit::MutualWebRtc {
                     entry.mutual_webrtc_fingerprint = Some(peer.public_key_fingerprint.clone());
+                }
+                if !entry.verified {
+                    entry.pairing_instance = Some(Uuid::new_v4());
                 }
                 entry.verified = true;
                 entry.current_device_id = Some(peer.device_id.clone());
@@ -667,7 +685,7 @@ impl TrustStore {
                             || current.q_periapt_auth_profile != q_periapt_auth_profile
                             || current.key_id != key_id
                             || current.expires_at_unix_millis != expires_at_unix_millis
-                            || current.kem_public_keys != kem_public_keys)
+                            || !current.matches_keys(&kem_public_keys))
                     {
                         return Err(TrustError::Conflict(format!(
                             "signed KEM refresh reused a generation with different material for {}",
@@ -677,6 +695,7 @@ impl TrustStore {
                 }
 
                 peer.signed_kem_refresh = Some(SignedKemRefreshState {
+                    cleared_key_digest: None,
                     version,
                     platform,
                     os_version,
@@ -755,6 +774,7 @@ impl TrustStore {
                 .peers
                 .entry(device_id.to_string())
                 .or_insert_with(|| TrustedPeer {
+                    pairing_instance: None,
                     mutual_webrtc_fingerprint: None,
                     device_id: device_id.to_string(),
                     verified: false,
@@ -803,9 +823,10 @@ impl TrustStore {
         let Some(refresh) = peer.signed_kem_refresh.as_ref() else {
             return result;
         };
-        if !refresh
-            .authority_fingerprint
-            .eq_ignore_ascii_case(authoritative_fingerprint)
+        if refresh.cleared_key_digest.is_some()
+            || !refresh
+                .authority_fingerprint
+                .eq_ignore_ascii_case(authoritative_fingerprint)
         {
             return result;
         }
@@ -928,14 +949,18 @@ impl TrustStore {
     pub fn remove_peer(&mut self, device_id: &str) -> Result<(), TrustError> {
         self.update_data(|data| {
             data.peers.remove(device_id);
-        })
+        })?;
+        Self::notify_retirement();
+        Ok(())
     }
 
     /// Remove all peers from trust store
     pub fn clear_all(&mut self) -> Result<(), TrustError> {
         self.update_data(|data| {
             data.peers.clear();
-        })
+        })?;
+        Self::notify_retirement();
+        Ok(())
     }
 
     #[cfg(not(test))]
@@ -1021,6 +1046,10 @@ impl TrustStore {
     {
         let previous = std::mem::replace(&mut self.data, updated);
         if let Err(write_error) = self.write_data_unlocked_with_precommit(precommit) {
+            // A directory sync can fail after rename. Recheck live routes even
+            // when the operation must report failure to its caller.
+            TRUST_STORE_REVISION.fetch_add(1, Ordering::AcqRel);
+            Self::notify_retirement();
             match Self::read_data_unlocked(&self.path) {
                 Ok(on_disk) => self.data = on_disk,
                 Err(reload_error) => {
@@ -1372,6 +1401,192 @@ mod tests {
         );
     }
 
+    fn maintenance_peer(id: &str, symbol: char) -> PeerIdentity {
+        PeerIdentity {
+            device_id: id.into(),
+            public_key_fingerprint: symbol.to_string().repeat(64),
+            signing_algorithm: SignatureAlgorithm::MlDsa65,
+            signing_public_key: vec![1; SignatureAlgorithm::MlDsa65.public_key_size()],
+            kem_public_key: Vec::new(),
+            platform: Platform::Ubuntu,
+            protocol_version: "2".into(),
+        }
+    }
+    #[test]
+    fn maintenance_repair_keeps_signed_generation_floor_and_checks_same_generation_keys() {
+        let root = tempdir().unwrap();
+        let path = TrustStore::store_path_for_tests(root.path());
+        let mut trust = TrustStore::load_at(path.clone()).unwrap();
+        let peer = maintenance_peer("active", 'a');
+        let suite = CryptoSuiteId::MlKem768Aes256GcmMlDsa65;
+        let size = crate::crypto::suite::CryptoSuite::from_id(suite)
+            .kem
+            .public_key_size()
+            .unwrap();
+        let expires_at_unix_millis = current_unix_millis().unwrap() + 60_000;
+        let refresh = |generation, byte| VerifiedSignedKemRefresh {
+            version: 1,
+            platform: None,
+            os_version: None,
+            permitted_suite_wire_ids: None,
+            q_periapt_auth_profile: None,
+            trust_store_device_id: peer.device_id.clone(),
+            authority_fingerprint: peer.public_key_fingerprint.clone(),
+            generation,
+            key_id: "key".into(),
+            expires_at_unix_millis,
+            kem_public_keys: HashMap::from([(suite, vec![byte; size])]),
+        };
+        trust
+            .commit_mutual_webrtc_peer(
+                approved_transaction_with_keys(
+                    peer.clone(),
+                    HashMap::from([(suite, vec![4; size])]),
+                ),
+                crate::p2p::MutualWebRtcApproval(vec![0; 32]),
+            )
+            .unwrap();
+        trust
+            .import_verified_signed_kem_refresh(refresh(5, 7))
+            .unwrap();
+        let pin = trust.pairing_pin(&peer).unwrap();
+        for _ in 0..2 {
+            trust
+                .maintain_pairing(&pin, TrustAction::Repair, || Ok(()))
+                .unwrap();
+            trust = TrustStore::load_at(path.clone()).unwrap();
+            assert!(trust.peer_kem_keys("active").is_empty());
+            let entry = &trust.data.peers["active"];
+            assert!(entry.kem_public_keys.is_empty() && entry.kem_authority_fingerprint.is_none());
+            assert!(
+                entry
+                    .signed_kem_refresh
+                    .as_ref()
+                    .unwrap()
+                    .kem_public_keys
+                    .is_empty()
+            );
+            assert!(trust.remembers_webrtc_authority(&peer).unwrap());
+            assert_eq!(trust.signed_kem_refresh_generation("active"), Some(5));
+            pin.check(&trust).unwrap();
+        }
+        for invalid in [
+            refresh(4, 7),
+            refresh(5, 8),
+            VerifiedSignedKemRefresh {
+                key_id: "other".into(),
+                ..refresh(5, 7)
+            },
+        ] {
+            assert!(matches!(
+                trust.import_verified_signed_kem_refresh(invalid),
+                Err(TrustError::Conflict(_))
+            ));
+        }
+        trust
+            .import_verified_signed_kem_refresh(refresh(5, 7))
+            .unwrap();
+        assert_eq!(trust.peer_kem_keys("active")[&suite], vec![7; size]);
+        trust
+            .maintain_pairing(&pin, TrustAction::Repair, || Ok(()))
+            .unwrap();
+        trust
+            .import_verified_signed_kem_refresh(refresh(6, 8))
+            .unwrap();
+        assert_eq!(trust.peer_kem_keys("active")[&suite], vec![8; size]);
+    }
+
+    #[test]
+    fn maintenance_forget_rechecks_selection_and_account_before_atomic_removal() {
+        let root = tempdir().unwrap();
+        let path = TrustStore::store_path_for_tests(root.path());
+        let mut trust = TrustStore::load_at(path.clone()).unwrap();
+        let peer = maintenance_peer("selected", 'a');
+        let other = maintenance_peer("other", 'b');
+        for value in [&peer, &other] {
+            trust
+                .commit_mutual_webrtc_peer(
+                    approved_transaction(value.clone()),
+                    crate::p2p::MutualWebRtcApproval(vec![0; 32]),
+                )
+                .unwrap();
+        }
+        trust
+            .update_data(|data| {
+                let selected = data.peers.get_mut("selected").unwrap();
+                // Pre-upgrade stores have no instance. Reading and refreshing them
+                // must preserve the active enrollment until it is forgotten.
+                selected.pairing_instance = None;
+                selected.known_device_ids.push("alias".into());
+                let mut alias = selected.clone();
+                alias.device_id = "alias".into();
+                data.peers.insert("alias".into(), alias);
+            })
+            .unwrap();
+        let pin = trust.pairing_pin(&peer).unwrap();
+        assert!(pin.instance.is_none());
+        trust
+            .commit_approved_peer(approved_transaction(peer.clone()))
+            .unwrap();
+        pin.check(&trust).unwrap();
+        let untouched = trust.pairing_pin(&other).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut observer = TrustStore::load_at(path.clone()).unwrap();
+        assert!(matches!(
+            trust.maintain_pairing(&pin, TrustAction::Forget, || Err(
+                TrustError::ApprovalExpired
+            )),
+            Err(TrustError::ApprovalExpired)
+        ));
+        assert_eq!(before, fs::read(&path).unwrap());
+        pin.check(&trust).unwrap();
+        let wake = TrustStore::retirement_events();
+        trust
+            .maintain_pairing(&pin, TrustAction::Forget, || Ok(()))
+            .unwrap();
+        assert!(wake.has_changed().unwrap());
+        trust = TrustStore::load_at(path.clone()).unwrap();
+        assert!(!trust.has_peer("alias") && !trust.has_peer("selected"));
+        assert!(!trust.remembers_webrtc_authority(&peer).unwrap());
+        assert!(trust.remembers_webrtc_authority(&other).unwrap());
+        untouched.check(&trust).unwrap();
+        trust
+            .commit_approved_peer(approved_transaction(peer.clone()))
+            .unwrap();
+        assert!(pin.check(&trust).is_err());
+        assert!(matches!(
+            observer.commit_mutual_webrtc_peer(
+                approved_transaction(peer.clone()),
+                crate::p2p::MutualWebRtcApproval(vec![0; 32])
+            ),
+            Err(TrustError::ApprovalExpired)
+        ));
+        assert!(trust.pairing_pin(&peer).unwrap().instance.is_some());
+        for action in [TrustAction::Repair, TrustAction::Forget] {
+            assert!(matches!(
+                observer.maintain_pairing(&pin, action, || Ok(())),
+                Err(TrustError::ApprovalRequired)
+            ));
+        }
+        let mut reopened = TrustStore::load_at(path.clone()).unwrap();
+        let fresh = reopened.pairing_pin(&peer).unwrap();
+        reopened
+            .update_data(|data| {
+                data.peers
+                    .get_mut("selected")
+                    .unwrap()
+                    .known_device_ids
+                    .push("other".into())
+            })
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            reopened.maintain_pairing(&fresh, TrustAction::Forget, || Ok(())),
+            Err(TrustError::Conflict(_))
+        ));
+        assert_eq!(before, fs::read(&path).unwrap());
+    }
+
     #[test]
     fn signed_kem_refresh_merges_atomically_and_rejects_rollback_or_collision() {
         let dir = tempdir().unwrap();
@@ -1711,6 +1926,7 @@ mod tests {
         store.data.peers.insert(
             "late-peer".to_string(),
             TrustedPeer {
+                pairing_instance: None,
                 mutual_webrtc_fingerprint: None,
                 device_id: "late-peer".to_string(),
                 verified: true,
@@ -1899,6 +2115,7 @@ mod tests {
         store.data.peers.insert(
             "peer-1".to_string(),
             TrustedPeer {
+                pairing_instance: None,
                 mutual_webrtc_fingerprint: None,
                 device_id: "peer-1".to_string(),
                 verified: true,

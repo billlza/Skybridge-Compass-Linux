@@ -1,5 +1,7 @@
 //! Text conversations are addressed by an approved device and its protocol signer.
 use gtk4::{self as gtk, glib, prelude::*};
+use libadwaita::{self as adw, prelude::*};
+use skybridge_core::p2p::TrustAction;
 use skybridge_core::p2p::device_text::{
     Conversation, Delivery, DeviceMessages, Error, FollowMode, Mailbox, Peer,
 };
@@ -70,6 +72,7 @@ struct WindowState {
     mailbox: Mailbox,
     peers: Vec<Peer>,
     selector: gtk::DropDown,
+    manage: gtk::MenuButton,
     follow: gtk::DropDown,
     projecting: Cell<bool>,
     signer: gtk::Label,
@@ -84,7 +87,133 @@ struct WindowState {
     closed: Cell<bool>,
 }
 
+fn maintenance_title(action: TrustAction) -> &'static str {
+    match action {
+        TrustAction::Repair => tr("修复 P2P 信任", "Repair P2P trust", "P2P の信頼を修復"),
+        TrustAction::Forget => tr(
+            "彻底忘记设备",
+            "Forget device completely",
+            "デバイスを完全に削除",
+        ),
+    }
+}
+
+fn maintenance_dialog(id: &str, fingerprint: &str, action: TrustAction) -> adw::AlertDialog {
+    let detail = match action {
+        TrustAction::Repair => tr(
+            "保留已核对的签名身份和权限，清除缓存的密钥交换材料。下次连接需重新验证密钥。",
+            "Keep the verified signing identity and permissions. Clear cached key exchange material and verify fresh keys on the next connection.",
+            "確認済みの署名と権限を維持し、鍵交換キャッシュのみ消去します。次回の接続で鍵を再検証します。",
+        ),
+        TrustAction::Forget => tr(
+            "移除本机配对及 WebRTC 核对记录，停止与这台设备的连接。重新配对后，旧的随航授权和待发消息不会恢复。已保存的文件不受影响。",
+            "Remove this local pairing and its WebRTC verification, and disconnect this device. Pairing again will not restore automatic connections, clipboard access or queued messages. Saved files stay on disk.",
+            "この端末のペアリングと WebRTC の照合記録を削除し、接続を切ります。再ペアリングしても自動接続、クリップボード共有、送信待ちのメッセージは復元されません。保存したファイルは残ります。",
+        ),
+    };
+    let dialog = adw::AlertDialog::builder()
+        .heading(maintenance_title(action))
+        .body(format!("{detail}\n\n{id}\n{fingerprint}"))
+        .body_use_markup(false)
+        .build();
+    dialog.add_response("cancel", tr("取消", "Cancel", "キャンセル"));
+    dialog.add_response("apply", maintenance_title(action));
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    if action == TrustAction::Forget {
+        dialog.set_response_appearance("apply", adw::ResponseAppearance::Destructive);
+    }
+    dialog
+}
+
 impl WindowState {
+    fn maintain(self: &Rc<Self>, window: gtk::Window, action: TrustAction) {
+        if self.closed.get() || self.sending.get() || self.input.buffer().char_count() != 0 {
+            return;
+        }
+        let selection = self.selector.selected();
+        let Some(peer) = self.peers.get(selection as usize).cloned() else {
+            self.error(Error::NotCurrent);
+            return;
+        };
+        if !self.mailbox.is_current() {
+            self.error(Error::NotCurrent);
+            return;
+        }
+        self.sending.set(true);
+        self.update();
+        let state = self.clone();
+        glib::spawn_future_local(async move {
+            let dialog = maintenance_dialog(peer.device_id(), peer.fingerprint(), action);
+            let confirm = dialog.choose_future(Some(&window)).await;
+            if state.closed.get()
+                || !window.is_visible()
+                || state.selector.selected() != selection
+                || !state.mailbox.is_current()
+                || state.input.buffer().char_count() != 0
+            {
+                state.sending.set(false);
+                state.error(Error::NotCurrent);
+                return;
+            }
+            if confirm.as_str() != "apply" {
+                state.sending.set(false);
+                state.update();
+                return;
+            }
+            let owner = state.mailbox.clone();
+            let result = state
+                .runtime
+                .spawn_blocking(move || owner.maintain_pairing(&peer, action))
+                .await;
+            state.sending.set(false);
+            state.update();
+            if state.closed.get() || !window.is_visible() {
+                return;
+            }
+            if !state.mailbox.is_current() {
+                state.error(Error::NotCurrent);
+                return;
+            }
+            match result {
+                Ok(Ok(())) if action == TrustAction::Forget => {
+                    let parent = window.transient_for();
+                    window.close();
+                    if let Some(parent) = parent {
+                        crate::sidebar_menu::message(
+                            &parent,
+                            maintenance_title(action),
+                            tr(
+                                "已移除本机配对。再次连接需要重新核对身份。",
+                                "Pairing removed. Verify the device again before reconnecting.",
+                                "ペアリングを削除しました。次回は再照合してください。",
+                            ),
+                        );
+                    }
+                }
+                Ok(Ok(())) => crate::sidebar_menu::message(
+                    &window,
+                    maintenance_title(action),
+                    tr(
+                        "已清除密钥缓存。下次连接时将重新验证。",
+                        "Key cache cleared. Keys will be verified on the next connection.",
+                        "鍵キャッシュを消去しました。次回接続時に再検証します。",
+                    ),
+                ),
+                Ok(Err(Error::NotCurrent)) => state.error(Error::NotCurrent),
+                Ok(Err(_)) | Err(_) => crate::sidebar_menu::message(
+                    &window,
+                    maintenance_title(action),
+                    tr(
+                        "未能确认信任记录已更新。请重新打开并核对设备。",
+                        "Could not confirm the trust update. Reopen the device list and check its status.",
+                        "信頼情報の更新を確認できません。デバイス一覧を開き直してください。",
+                    ),
+                ),
+            }
+        });
+    }
+
     fn draft(&self) -> glib::GString {
         let buffer = self.input.buffer();
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -92,6 +221,8 @@ impl WindowState {
     fn update(&self) {
         let writable = !self.sending.get() && !self.closed.get() && self.mailbox.is_current();
         let dirty = self.input.buffer().char_count() != 0;
+        self.manage
+            .set_sensitive(writable && !dirty && !self.peers.is_empty());
         self.selector
             .set_sensitive(writable && !dirty && self.peers.len() > 1);
         self.follow
@@ -408,7 +539,17 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
     let send = gtk::Button::with_label(tr("发送", "Send", "送信"));
     send.set_halign(gtk::Align::End);
     send.add_css_class("suggested-action");
-    box_.append(&selector);
+    let chooser = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    selector.set_hexpand(true);
+    chooser.append(&selector);
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let popup = gtk::Popover::builder().child(&menu).build();
+    let manage = gtk::MenuButton::builder()
+        .label(tr("管理", "Manage", "管理"))
+        .popover(&popup)
+        .build();
+    chooser.append(&manage);
+    box_.append(&chooser);
     box_.append(&signer);
     box_.append(&follow);
     box_.append(&hint);
@@ -422,6 +563,7 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         mailbox,
         peers,
         selector,
+        manage,
         follow,
         projecting: Cell::new(false),
         signer,
@@ -435,6 +577,19 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         blocked: Cell::new(false),
         closed: Cell::new(false),
     });
+    for action in [TrustAction::Repair, TrustAction::Forget] {
+        let button = gtk::Button::with_label(maintenance_title(action));
+        button.add_css_class("flat");
+        let weak = Rc::downgrade(&view);
+        let parent = window.downgrade();
+        button.connect_clicked(move |_| {
+            if let (Some(view), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                view.manage.popdown();
+                view.maintain(parent, action);
+            }
+        });
+        menu.append(&button);
+    }
     let weak = Rc::downgrade(&view);
     view.follow.connect_selected_notify(move |_| {
         if let Some(view) = weak.upgrade() {
@@ -544,6 +699,18 @@ mod tests {
         let Some(_root) = crate::private_gtk::session("SKYBRIDGE_DEVICE_TEXT_UI", MARKER) else {
             return;
         };
+        for action in [TrustAction::Repair, TrustAction::Forget] {
+            let prompt = maintenance_dialog("<selected>", &"f".repeat(64), action);
+            assert_eq!(prompt.default_response().as_deref(), Some("cancel"));
+            assert_eq!(prompt.close_response(), "cancel");
+            assert!(
+                prompt.body().contains("<selected>") && prompt.body().contains(&"f".repeat(64))
+            );
+            assert_eq!(
+                prompt.response_appearance("apply") == adw::ResponseAppearance::Destructive,
+                action == TrustAction::Forget
+            );
+        }
         let owner = DeviceMessages::new("sample");
         let view = WindowState {
             runtime: Arc::new(
@@ -554,6 +721,7 @@ mod tests {
             mailbox: owner.mailbox(),
             peers: vec![],
             selector: gtk::DropDown::from_strings(&[]),
+            manage: gtk::MenuButton::new(),
             follow: gtk::DropDown::from_strings(&["manual", "connect", "clipboard"]),
             projecting: Cell::new(false),
             signer: gtk::Label::new(None),

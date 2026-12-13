@@ -142,7 +142,7 @@ impl Peer {
             || transcript.as_slice() != self.transcript.as_slice()
             || !matches!(
                 *self.state.pairing_trust.lock().await,
-                PairingTrustStatus::Trusted(_, true)
+                PairingTrustStatus::Trusted(_, true, _)
             )
             || !self
                 .handle

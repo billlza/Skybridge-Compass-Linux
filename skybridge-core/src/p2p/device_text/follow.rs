@@ -142,6 +142,18 @@ impl Registry {
     pub(super) fn wake_after_recovery(&self) {
         self.events.changes.send_replace(());
     }
+    pub(super) fn retire(&self, ids: &std::collections::HashSet<String>) {
+        let mut state = self.state.write();
+        state.generation += 1;
+        state.loaded = None;
+        state
+            .grants
+            .retain(|_, grant| !ids.contains(&grant.peer.device));
+        state
+            .routes
+            .retain(|_, route| !ids.contains(&route.peer.device));
+        self.events.changes.send_replace(());
+    }
     pub(super) fn invalidate(&self) {
         let mut state = self.state.write();
         state.generation += 1;

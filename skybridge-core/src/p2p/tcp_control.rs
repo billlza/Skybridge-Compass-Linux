@@ -2026,6 +2026,8 @@ async fn drive_tcp_control_connection(
 
     let mut established = false;
     let mut authorized = false;
+    let mut retirements = TrustStore::retirement_events();
+    let mut authorization: Option<super::trust::PairingPin> = None;
     let mut established_session_keys: Option<SessionKeys> = None;
     let mut peer_device_id: Option<String> = None;
     let mut pending_pairing_reply = false;
@@ -2070,7 +2072,10 @@ async fn drive_tcp_control_connection(
         }
         if authorized && !channel.rekey_in_progress() {
             if let (Some(id), Some(signer)) = (peer_device_id.as_deref(), channel.peer_identity()) {
-                text_link.bind(id, signer, peer_addr.is_some());
+                let pin = authorization
+                    .as_ref()
+                    .ok_or(P2PError::SessionNotEstablished)?;
+                text_link.bind(id, signer, pin.instance, peer_addr.is_some());
             }
             #[cfg(unix)]
             let file_changed = if let Some(store) = transfer_keys.as_ref() {
@@ -2144,6 +2149,17 @@ async fn drive_tcp_control_connection(
             biased;
             _ = wait_for_tcp_shutdown(&mut shutdown) => {
                 break;
+            }
+            changed = retirements.changed(), if authorized => {
+                changed.map_err(|_| P2PError::ChannelClosed)?;
+                authorization.as_ref().ok_or(P2PError::SessionNotEstablished)?
+                    .check(&TrustStore::load()?)
+                    .map_err(|err| match err {
+                        crate::p2p::TrustError::ApprovalRequired => P2PError::TrustPolicyViolation(
+                            "the active TCP pairing was removed".to_string(),
+                        ),
+                        other => other.into(),
+                    })?;
             }
             _ = tokio::time::sleep_until(current_deadline), if !established => {
                 return Err(P2PError::Timeout {
@@ -2264,6 +2280,7 @@ async fn drive_tcp_control_connection(
                         "approved TCP peer did not match the committed authority".to_string(),
                     ));
                 }
+                authorization = Some(trust_store.pairing_pin(&peer)?);
                 authorized = true;
                 activate_tcp_transfer_keys(
                     &mut files.lease,
@@ -2401,16 +2418,13 @@ async fn drive_tcp_control_connection(
                             peer_device_id = Some(peer_identity.device_id.clone())
                                 .filter(|s| !s.trim().is_empty());
                             enforce_inbound_trust_policy(trust_policy, &peer_identity)?;
-                            let persistently_trusted = TrustStore::load()?
-                                .peer_pinned_fingerprint_for_algorithm(
-                                    &peer_identity.device_id,
-                                    peer_identity.signing_algorithm,
-                                )
-                                .is_some_and(|fingerprint| {
-                                    fingerprint.eq_ignore_ascii_case(
-                                        &peer_identity.public_key_fingerprint,
-                                    )
-                                });
+                            let trust = TrustStore::load()?;
+                            authorization = match trust.pairing_pin(&peer_identity) {
+                                Ok(pin) => Some(pin),
+                                Err(crate::p2p::TrustError::ApprovalRequired) => None,
+                                Err(error) => return Err(error.into()),
+                            };
+                            let persistently_trusted = authorization.is_some();
                             #[cfg(unix)]
                             if peer_addr.is_none() {
                                 usb::require_authority(&peer_identity,peer_device_id_hint.as_deref(), expected_peer_fingerprint_hint.as_deref(),keys.suite_id,persistently_trusted)?;
@@ -2514,16 +2528,8 @@ async fn drive_tcp_control_connection(
                                         .to_string(),
                                 ));
                             }
-                            let rekey_is_persistently_trusted = TrustStore::load()?
-                                .peer_pinned_fingerprint_for_algorithm(
-                                    &rekey_identity.device_id,
-                                    rekey_identity.signing_algorithm,
-                                )
-                                .is_some_and(|fingerprint| {
-                                    fingerprint.eq_ignore_ascii_case(
-                                        &rekey_identity.public_key_fingerprint,
-                                    )
-                                });
+                            let rekey_pin = TrustStore::load()?.pairing_pin(&rekey_identity)?;
+                            let rekey_is_persistently_trusted = authorization.as_ref() == Some(&rekey_pin);
                             #[cfg(unix)]
                             if peer_addr.is_none() {
                                 usb::require_authority(&rekey_identity,peer_device_id_hint.as_deref(),expected_peer_fingerprint_hint.as_deref(),keys.suite_id,rekey_is_persistently_trusted)?;
@@ -2700,6 +2706,11 @@ async fn drive_tcp_control_connection(
                                         match trust_store.refresh_trusted_peer_kem_keys(&pairing) {
                                             Ok(()) => {
                                                 let newly_authorized = !authorized;
+                                                let pin = trust_store.pairing_pin(pairing.peer())?;
+                                                if authorized && authorization.as_ref() != Some(&pin) {
+                                                    return Err(P2PError::TrustPolicyViolation("Pairing changed during the control session".into()));
+                                                }
+                                                authorization = Some(pin);
                                                 authorized = true;
                                                 if let Some(lease) = admission_lease.as_mut() {
                                                     lease.transition(InboundAdmissionStage::AuthenticatedSession);

@@ -220,6 +220,7 @@ struct DesktopPin {
     settings: PairingPolicyWatch,
     policy: ConnectionSecurityPolicy,
     revision: u64,
+    instance: Option<uuid::Uuid>,
     peer: String,
     signer: SignatureAlgorithm,
     fingerprint: String,
@@ -237,9 +238,11 @@ impl DesktopPin {
             if current == self.revision {
                 return Ok(());
             }
-            let approved = TrustStore::load()?
-                .peer_pinned_fingerprint_for_algorithm(&self.peer, self.signer)
-                .is_some_and(|pin| pin.eq_ignore_ascii_case(&self.fingerprint));
+            let store = TrustStore::load()?;
+            let approved = self.instance == store.pairing_instance(&self.peer)
+                && store
+                    .peer_pinned_fingerprint_for_algorithm(&self.peer, self.signer)
+                    .is_some_and(|pin| pin.eq_ignore_ascii_case(&self.fingerprint));
             if !approved {
                 return Err(P2PError::TrustPolicyViolation(
                     "the desktop signer is no longer trusted".into(),
@@ -351,6 +354,7 @@ impl TcpControlService {
                 settings,
                 policy: narrowed,
                 revision,
+                instance: store.pairing_instance(peer),
                 peer: peer.into(),
                 signer,
                 fingerprint,

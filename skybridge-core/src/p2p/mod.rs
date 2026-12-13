@@ -78,7 +78,8 @@ pub use tcp_control::{
 #[cfg(target_os = "linux")]
 pub use tcp_control::{DesktopInvitation, DesktopViewerCommand, SharedDesktop};
 pub use trust::{
-    ConnectionTrustPolicy, TrustError, TrustStore, TrustedPeerSummary, enforce_inbound_trust_policy,
+    ConnectionTrustPolicy, PairingStamp, TrustAction, TrustError, TrustStore, TrustedPeerSummary,
+    enforce_inbound_trust_policy,
 };
 pub(crate) use trust::{VerifiedSignedKemRefresh, enforce_outbound_trust_policy};
 pub(crate) use types::SessionKeyDeriveInput;
