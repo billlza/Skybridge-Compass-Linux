@@ -98,6 +98,46 @@ impl AudioRuntimeTelemetry {
     }
 }
 
+// Native counters start at zero on a newly opened output. Retain completed
+// intervals so a focus change cannot erase an underrun or a dropped frame.
+#[derive(Default)]
+struct CompletedPlayback {
+    underruns: u64,
+    dropped: u64,
+}
+
+impl CompletedPlayback {
+    fn sample(&self, totals: &mut AudioRuntimeTelemetry, underruns: u64, dropped: u64) {
+        totals.playback_underruns = self.underruns.saturating_add(underruns);
+        totals.playback_drops = self.dropped.saturating_add(dropped);
+    }
+
+    fn retire(&mut self, totals: &mut AudioRuntimeTelemetry, underruns: u64, dropped: u64) {
+        self.sample(totals, underruns, dropped);
+        self.underruns = totals.playback_underruns;
+        self.dropped = totals.playback_drops;
+        totals.receiving_audio = false;
+    }
+}
+
+struct FocusRequest {
+    active: bool,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+impl FocusRequest {
+    fn finish(self, result: Result<(), String>) -> Result<(), String> {
+        let delivered = self.reply.send(result.clone());
+        result?;
+        delivered.map_err(|_| "desktop focus request was withdrawn".to_string())
+    }
+}
+
+struct WorkerControl {
+    stopped: watch::Receiver<bool>,
+    focus: mpsc::Receiver<FocusRequest>,
+}
+
 struct BitrateRequest {
     value: u32,
     reply: oneshot::Sender<Result<u32, String>>,
@@ -115,6 +155,7 @@ pub struct AudioSessionRuntime {
     state: watch::Receiver<AudioRuntimeState>,
     worker: Option<JoinHandle<Result<(), String>>>,
     bitrate: mpsc::Sender<BitrateRequest>,
+    desktop_focus: Option<mpsc::Sender<FocusRequest>>,
 }
 
 // A relay specifies both ends of its UDP route. A LAN viewer advertises
@@ -254,6 +295,7 @@ impl AudioSessionRuntime {
             flow,
             AudioPath::Connected(transport),
             permission,
+            false,
         )
         .await
     }
@@ -296,6 +338,7 @@ impl AudioSessionRuntime {
             flow,
             AudioPath::Relay(Box::new(relay)),
             permission,
+            false,
         )
         .await
     }
@@ -333,6 +376,7 @@ impl AudioSessionRuntime {
             AudioFlow::ReceivePlayback,
             AudioPath::Viewer { socket, peer },
             Some(permission),
+            true,
         )
         .await
     }
@@ -359,6 +403,7 @@ impl AudioSessionRuntime {
             AudioFlow::SendSystemAudio,
             AudioPath::Connected(transport),
             Some(permission),
+            true,
         )
         .await
     }
@@ -369,6 +414,7 @@ impl AudioSessionRuntime {
         flow: AudioFlow,
         path: AudioPath,
         permission: Option<watch::Receiver<()>>,
+        paired: bool,
     ) -> Result<Self, AudioRuntimeError> {
         require_permission(&permission)?;
         validate_lease(&config).map_err(AudioRuntimeError::Lifecycle)?;
@@ -377,6 +423,7 @@ impl AudioSessionRuntime {
         let (state_tx, state) = watch::channel(AudioRuntimeState::Prepared);
         let (activation, activated) = watch::channel(false);
         let (bitrate, bitrate_rx) = mpsc::channel(4);
+        let (focus_tx, focus) = mpsc::channel(1);
         let approval = permission.clone();
         let owned_config = config.clone();
         let owned_telemetry = telemetry.clone();
@@ -402,7 +449,7 @@ impl AudioSessionRuntime {
                                     &path,
                                     &mut capture,
                                     &mut sender,
-                                    stopped,
+                                    WorkerControl { stopped, focus },
                                     bitrate_rx,
                                     &owned_telemetry,
                                 )
@@ -442,7 +489,7 @@ impl AudioSessionRuntime {
                                 &path,
                                 &mut playback,
                                 &mut receiver,
-                                stopped,
+                                WorkerControl { stopped, focus },
                                 &owned_telemetry,
                             )
                             .await
@@ -464,6 +511,7 @@ impl AudioSessionRuntime {
             state,
             worker: Some(worker),
             bitrate,
+            desktop_focus: paired.then_some(focus_tx),
         })
     }
     /// Enable media only after the matching control transaction was acknowledged.
@@ -511,6 +559,34 @@ impl AudioSessionRuntime {
     pub fn state(&self) -> AudioRuntimeState {
         self.state.borrow().clone()
     }
+    /// Stop or reopen the native endpoint of this paired desktop. This is not
+    /// a new grant: the original permission, delivery keys, socket and packet
+    /// clocks remain authoritative. Other audio flows have no focus channel.
+    pub async fn set_desktop_active(&self, active: bool) -> Result<(), AudioRuntimeError> {
+        require_permission(&self.permission)?;
+        let sender = self.desktop_focus.as_ref().ok_or_else(|| {
+            AudioRuntimeError::Lifecycle("only paired desktop audio can change focus".into())
+        })?;
+        if !*self.activation.borrow() || *self.stop.borrow() {
+            return Err(AudioRuntimeError::Lifecycle(
+                "desktop audio is not active".into(),
+            ));
+        }
+        let (reply, result) = oneshot::channel();
+        sender
+            .try_send(FocusRequest { active, reply })
+            .map_err(|_| AudioRuntimeError::Lifecycle("desktop audio is busy or closed".into()))?;
+        tokio::time::timeout(Duration::from_secs(8), result)
+            .await
+            .map_err(|_| AudioRuntimeError::Lifecycle("desktop audio focus timed out".into()))?
+            .map_err(|_| {
+                AudioRuntimeError::Lifecycle("audio owner stopped before focus change".into())
+            })?
+            .map_err(AudioRuntimeError::Lifecycle)?;
+        require_permission(&self.permission)?;
+        Ok(())
+    }
+
     /// Change an active encoder and await its actual application result.
     pub async fn request_bitrate(&self, value: u32) -> Result<u32, AudioRuntimeError> {
         if self.flow != AudioFlow::SendSystemAudio {
@@ -662,17 +738,22 @@ async fn run_send(
     path: &AudioPath,
     capture: &mut super::system_capture::SystemAudioCapture,
     sender: &mut AudioSender,
-    mut stopped: watch::Receiver<bool>,
+    control: WorkerControl,
     mut bitrate: mpsc::Receiver<BitrateRequest>,
     telemetry: &Mutex<AudioRuntimeTelemetry>,
 ) -> Result<(), String> {
+    let WorkerControl {
+        mut stopped,
+        mut focus,
+    } = control;
+    let mut active = true;
     let transport = path.destination()?;
     let mut buffer = vec![0; super::transport::MAX_DATAGRAM_LEN];
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut refreshed = Instant::now();
     let mut last_frame = Instant::now();
-    let mut encoder_drops = 0;
+    let mut encoder_and_prior_capture_drops = 0u64;
     loop {
         if *stopped.borrow() {
             return Ok(());
@@ -680,9 +761,29 @@ async fn run_send(
         tokio::select! {
             biased;
             _ = stopped.changed() => return Ok(()),
+            Some(change) = focus.recv() => {
+                let result = async {
+                    if active == change.active {
+                        return Err("unexpected capture focus transition".to_string());
+                    }
+                    if active {
+                        capture.close().await.map_err(|e|e.to_string())?;
+                        encoder_and_prior_capture_drops = encoder_and_prior_capture_drops.saturating_add(capture.dropped_frames());
+                        telemetry.lock().capture_drops = encoder_and_prior_capture_drops;
+                        sender.retire_capture().map_err(|e|e.to_string())?;
+                    } else {
+                        *capture = super::system_capture::SystemAudioCapture::open(config.profile())
+                            .await.map_err(|e|e.to_string())?;
+                        last_frame = Instant::now();
+                    }
+                    active = change.active;
+                    Ok(())
+                }.await;
+                change.finish(result)?;
+            }
             _ = ticker.tick() => {
                 path.check_lease(config)?;
-                if last_frame.elapsed() >= Duration::from_secs(2) { return Err("system capture stopped producing frames".into()); }
+                if active && last_frame.elapsed() >= Duration::from_secs(2) { return Err("system capture stopped producing frames".into()); }
                 if matches!(path,AudioPath::Connected(_)) && refreshed.elapsed() >= RELAY_BINDING_REFRESH_INTERVAL {
                     refresh(transport).await?;
                     refreshed = Instant::now();
@@ -696,13 +797,13 @@ async fn run_send(
                 let (read, _) = read?;
                 if config.endpoint.normalized_relay_token().is_some() { relay_control(&buffer[..read])?; }
             }
-            frame = capture.next_frame() => {
+            frame = capture.next_frame(), if active => {
                 let frame = frame.map_err(|e| e.to_string())?;
                 last_frame = Instant::now();
-                encoder_drops += sender.push_pcm(&frame);
+                encoder_and_prior_capture_drops = encoder_and_prior_capture_drops.saturating_add(sender.push_pcm(&frame));
                 let datagrams = sender.drain_datagrams().map_err(|e| e.to_string())?;
                 telemetry.lock().sample_encoder(
-                    sender.telemetry(), encoder_drops + capture.dropped_frames()
+                    sender.telemetry(), encoder_and_prior_capture_drops.saturating_add(capture.dropped_frames())
                 );
                 for datagram in datagrams {
                     for copy in 0..sender.redundant_copy_count() {
@@ -726,11 +827,17 @@ async fn run_receive(
     path: &AudioPath,
     playback: &mut AudioPlaybackStream,
     receiver: &mut AudioReceiver,
-    mut stopped: watch::Receiver<bool>,
+    control: WorkerControl,
     telemetry: &Mutex<AudioRuntimeTelemetry>,
 ) -> Result<(), String> {
     let mut buffer = vec![0; super::transport::MAX_DATAGRAM_LEN + 1];
+    let WorkerControl {
+        mut stopped,
+        mut focus,
+    } = control;
+    let mut active = true;
     let mut last_audio: Option<Instant> = None;
+    let mut completed = CompletedPlayback::default();
     // A full packet between drains can starve a double-buffered output
     // when a packet becomes eligible just after the tick. Poll twice per
     // packet without changing the negotiated jitter or codec clock.
@@ -747,8 +854,29 @@ async fn run_receive(
         tokio::select! {
             biased;
             _ = stopped.changed() => return Ok(()),
+            Some(change) = focus.recv() => {
+                let result = async {
+                    if active == change.active {
+                        return Err("unexpected playback focus transition".to_string());
+                    }
+                    if active {
+                        playback.close().await.map_err(|e| e.to_string())?;
+                        completed.retire(&mut telemetry.lock(), playback.underruns(), playback.dropped_frames());
+                    } else {
+                        *playback = AudioPlaybackStream::open_default(config.profile()).await.map_err(|e| e.to_string())?;
+                        receiver.set_route(playback.device_name());
+                    }
+                    receiver.retire_playback().map_err(|e| e.to_string())?;
+                    telemetry.lock().receiving_audio = false;
+                    last_audio = None;
+                    active = change.active;
+                    Ok(())
+                }.await;
+                change.finish(result)?;
+            }
             _ = ticker.tick() => {
                 path.check_lease(config)?;
+                if !active { continue; }
                 playback.check_health().map_err(|e| e.to_string())?;
                 match path {
                     AudioPath::Connected(transport) if refreshed.elapsed() >= RELAY_BINDING_REFRESH_INTERVAL => {
@@ -761,7 +889,8 @@ async fn run_receive(
                 // complete packets into the remaining native queue capacity.
                 let room = playback.remaining_samples();
                 let queued = playback.queued_samples();
-                for frame in receiver.drain_for_output(start.elapsed(), room, queued).map_err(|e| e.to_string())? {
+                let native_tail = playback.pending_device_time();
+                for frame in receiver.drain_for_device(start.elapsed(), room, queued, native_tail).map_err(|e| e.to_string())? {
                     playback.submit(&frame).map_err(|e| e.to_string())?;
                 }
                 let mut counters = telemetry.lock();
@@ -769,8 +898,7 @@ async fn run_receive(
                 // Only the control connection and its lease own the session.
                 counters.receiving_audio = last_audio.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
                 counters.receive = receiver.telemetry().clone();
-                counters.playback_underruns = playback.underruns();
-                counters.playback_drops = playback.dropped_frames();
+                completed.sample(&mut counters, playback.underruns(), playback.dropped_frames());
             }
             read = path.receive(&mut buffer) => {
                 let (read, source) = read?;
@@ -789,7 +917,7 @@ async fn run_receive(
                             .map_err(|e| e.to_string())? != Some(config.mode) {
                             return Err("authenticated desktop audio mode differs from the approved profile".into());
                         }
-                        last_audio = Some(Instant::now());
+                        if active { last_audio = Some(Instant::now()); }
                     }
                     Ok(_) => {}
                     Err(_) => telemetry.lock().rejected_datagrams += 1,
@@ -829,6 +957,24 @@ mod tests {
         );
         assert_eq!(runtime.redundant_datagrams_sent, 1);
         assert_eq!(runtime.capture_drops, 1);
+    }
+
+    #[test]
+    fn changing_focus_keeps_device_losses_without_recounting_live_callbacks() {
+        let mut history = CompletedPlayback::default();
+        let mut totals = AudioRuntimeTelemetry {
+            receiving_audio: true,
+            ..AudioRuntimeTelemetry::default()
+        };
+        history.sample(&mut totals, 1, 2);
+        history.retire(&mut totals, 2, 3);
+        assert!(!totals.receiving_audio);
+        history.sample(&mut totals, 0, 0);
+        assert_eq!((totals.playback_underruns, totals.playback_drops), (2, 3));
+        history.sample(&mut totals, 0, 4);
+        history.retire(&mut totals, 1, 5);
+        history.sample(&mut totals, 3, 1);
+        assert_eq!((totals.playback_underruns, totals.playback_drops), (6, 9));
     }
 
     #[test]

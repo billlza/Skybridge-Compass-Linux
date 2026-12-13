@@ -179,6 +179,34 @@ impl Request {
         copy == *self
     }
 
+    fn matches_profile(&self, original: &Self) -> bool {
+        let mut current = self.clone();
+        current.stream.stream_configuration_transaction =
+            original.stream.stream_configuration_transaction;
+        current.stream.sent_at = original.stream.sent_at;
+        current == *original
+    }
+
+    fn background(&self) -> Self {
+        let mut result = self.clone();
+        result.stream = focus::background(&self.stream);
+        result
+    }
+
+    // A Mac may first request the small, silent stream while its other host
+    // still has focus. Only a matching video budget can then be promoted.
+    // No new endpoint, audio, clipboard or control permission is inferred.
+    fn promotes_initial_preview(&self, next: &Self) -> bool {
+        self.stream.audio_redirection_enabled != Some(true)
+            && next.stream.audio_redirection_enabled != Some(true)
+            && next.stream.media_audio_endpoint.is_none()
+            && next.stream.media_session_id.is_none()
+            && next.stream.audio_mode.is_none()
+            && next.stream.target_frame_rate >= self.stream.target_frame_rate
+            && next.background().matches_profile(self)
+            && !next.matches_profile(self)
+    }
+
     fn receipt(&self, lease: Option<Uuid>) -> Result<GrantReceipt, String> {
         let mut ack =
             StreamConfigurationAckWire::accepting(&self.stream, self.transaction()?, now()?);
@@ -492,6 +520,8 @@ impl Sharing {
         let mut session = Active {
             sharing: self,
             sound: &sound,
+            original: request.clone(),
+            background: false,
             request,
             grant,
             media: &mut media,
@@ -554,6 +584,8 @@ fn capture_failed(error: String) -> Failure {
 struct Active<'a> {
     sharing: &'a mut Sharing,
     sound: &'a Sound,
+    original: Request,
+    background: bool,
     request: Request,
     grant: GrantReceipt,
     media: &'a mut DesktopMedia,
@@ -567,7 +599,8 @@ struct Active<'a> {
 
 impl Active<'_> {
     fn clipboard(&self) -> bool {
-        self.lease.is_some()
+        !self.background
+            && self.lease.is_some()
             && self.request.stream.clipboard_sync_enabled
             && self.ticket.permits_input()
     }
@@ -579,6 +612,52 @@ impl Active<'_> {
                 && (!self.approved
                     || can_control(settings, self.request.stream.clipboard_sync_enabled))
         })
+    }
+
+    async fn apply_profile(&mut self, next: Request, focused: bool) -> Result<(), String> {
+        if !self.committed || !self.enabled()? || *self.sharing.stop.borrow() {
+            return Err("the approved desktop is no longer current".into());
+        }
+        // A configuration replaces only this observer's media budget. The
+        // ticket and the exact role held by this viewer must survive unchanged.
+        let mut grant = next.receipt(self.lease)?;
+        grant.ack.control_access = self.grant.ack.control_access.clone();
+        let settings = self
+            .sharing
+            .backend
+            .settings
+            .require_current()?
+            .remote_desktop;
+        self.socket.require_current().map_err(|e| e.to_string())?;
+        self.sharing.entry.snapshot.lock().clipboard = false;
+        if !focused {
+            self.sound.set_active(false).await?;
+        }
+        self.media.change_profile(&next.stream, &settings).await?;
+        if !self.enabled()? || *self.sharing.stop.borrow() {
+            return Err("the desktop permission changed while switching".into());
+        }
+        let revision = self.socket.require_current().map_err(|e| e.to_string())?;
+        self.socket
+            .notify(DesktopNotification::StreamConfigurationAck, &grant, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if focused {
+            self.sound.set_active(true).await?;
+        }
+        self.background = !focused;
+        self.grant = grant;
+        self.request = next;
+        self.publish_profile(revision)
+    }
+
+    fn publish_profile(&self, revision: u64) -> Result<(), String> {
+        let status = self.description();
+        self.ticket
+            .update_profile(!self.background, revision, &status)?;
+        self.sharing
+            .backend
+            .report(&self.sharing.entry, ConnectionPhase::Connected, &status)
     }
 
     async fn receive(&mut self, message: DesktopViewerCommand) -> Result<bool, String> {
@@ -601,19 +680,35 @@ impl Active<'_> {
                     .map_err(|e| e.to_string())?;
                 return Ok(true);
             }
-            if !self.request.may_refresh(&next) {
-                return both(
-                    Err("a different screen request requires new approval".into()),
-                    next.refuse(
-                        self.socket,
-                        "new-approval",
-                        "Reconnect and request a new screen.",
-                    )
-                    .await,
-                )
-                .map(|_| false);
+            if next.transaction()? == self.request.transaction()?
+                || next.transaction()? == self.original.transaction()?
+            {
+                return Err("the viewer reused a desktop configuration transaction".into());
             }
             next.validate()?;
+            if !self.request.may_refresh(&next) {
+                let focused = if self.background && next.matches_profile(&self.original) {
+                    true
+                } else if !self.background && next.matches_profile(&self.original.background()) {
+                    false
+                } else if !self.background && self.request.promotes_initial_preview(&next) {
+                    self.original = next.clone();
+                    true
+                } else {
+                    return both(
+                        Err("a different screen request requires new approval".into()),
+                        next.refuse(
+                            self.socket,
+                            "new-approval",
+                            "Reconnect and request a new screen.",
+                        )
+                        .await,
+                    )
+                    .map(|_| false);
+                };
+                self.apply_profile(next, focused).await?;
+                return Ok(true);
+            }
             let mut grant = next.receipt(self.lease)?;
             grant.ack.control_access = self.grant.ack.control_access.clone();
             self.media.request_refresh().await;
@@ -624,6 +719,9 @@ impl Active<'_> {
             self.grant = grant;
             self.request = next;
             return Ok(true);
+        }
+        if self.background {
+            return Err("the parked desktop cannot receive input or clipboard changes".into());
         }
         if message.lease.is_some()
             && (message.lease == self.previous_lease
@@ -665,7 +763,15 @@ impl Active<'_> {
         Ok(true)
     }
 
-    fn publish(&mut self, revision: u64) -> Result<(), String> {
+    fn description(&self) -> String {
+        if self.background {
+            return tr(
+                "后台共享 · 仅低帧率画面",
+                "Background sharing · Low-rate video only",
+                "バックグラウンド共有 · 低フレームレートの映像のみ",
+            )
+            .into();
+        }
         let status = if self.lease.is_some() && self.request.stream.clipboard_sync_enabled {
             tr(
                 "正在共享屏幕、控制权和剪贴板",
@@ -685,22 +791,29 @@ impl Active<'_> {
                 "画面を共有中 · 閲覧のみ",
             )
         };
-        let with_audio;
-        let status = if self.request.stream.audio_redirection_enabled == Some(true) {
-            with_audio = format!(
+        if self.request.stream.audio_redirection_enabled == Some(true) {
+            format!(
                 "{status} · {}",
                 tr("系统声音", "System audio", "システム音声")
-            );
-            with_audio.as_str()
+            )
         } else {
-            status
-        };
+            status.into()
+        }
+    }
+
+    fn publish(&mut self, revision: u64) -> Result<(), String> {
+        let status = self.description();
         let entry = &self.sharing.entry;
-        self.ticket
-            .publish(self.lease.is_some(), revision, status)?;
+        if self.background {
+            self.ticket
+                .publish_with_focus(self.lease.is_some(), revision, &status, false)?;
+        } else {
+            self.ticket
+                .publish(self.lease.is_some(), revision, &status)?;
+        }
         self.sharing
             .backend
-            .report(entry, ConnectionPhase::Connected, status)
+            .report(entry, ConnectionPhase::Connected, &status)
     }
 
     async fn change(&mut self, change: &Change) -> Result<(), String> {
@@ -912,6 +1025,25 @@ mod tests {
             remote_control_access_version: Some(1),
             session_termination_version: Some(1),
         }
+    }
+
+    #[test]
+    fn initial_preview_can_raise_video_only_and_never_claim_a_new_grant() {
+        let mut full = managed();
+        full.stream.audio_redirection_enabled = Some(false);
+        full.stream.audio_transport = Some("disabled".into());
+        let mut small = full.background();
+        small.stream.stream_configuration_transaction = Some(Transaction::new());
+        assert!(small.promotes_initial_preview(&full));
+        let mut other = full.clone();
+        other.stream.audio_redirection_enabled = Some(true);
+        assert!(!small.promotes_initial_preview(&other));
+        other = full.clone();
+        other.stream.clipboard_sync_enabled = !other.stream.clipboard_sync_enabled;
+        assert!(!small.promotes_initial_preview(&other));
+        other = full;
+        other.remote_control_access_version = None;
+        assert!(!small.promotes_initial_preview(&other));
     }
 
     #[test]

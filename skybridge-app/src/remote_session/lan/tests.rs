@@ -61,6 +61,47 @@ fn receipt(
 }
 
 #[test]
+fn only_the_selected_desktop_transaction_can_change_the_stream_budget() {
+    let high = StreamConfigurationWire::viewer(30, true, 52.);
+    let previous = high.stream_configuration_transaction.unwrap();
+    let mut low = focus::background(&high);
+    low.stream_configuration_transaction = Some(StreamConfigurationTransactionWire::new());
+    let lease = Uuid::new_v4();
+    let controller = grant(3, Some(lease));
+    let high_ack = receipt(&high, controller.clone(), Some(1));
+    let low_ack = receipt(&low, controller.clone(), Some(1));
+    let mut access = Access::default();
+    assert!(access.replace(previous, &low, &low_ack).is_err());
+    access.acknowledge(&high, &high_ack).unwrap();
+    assert!(access.acknowledge(&low, &low_ack).is_err());
+    assert!(access.replace(previous, &low, &high_ack).is_err());
+    assert!(
+        access
+            .replace(previous, &low, &receipt(&low, grant(1, None), Some(1)))
+            .is_err()
+    );
+    assert!(
+        access
+            .replace(previous, &low, &receipt(&low, controller, None))
+            .is_err()
+    );
+    assert_eq!(access.lease().unwrap(), lease);
+    access.replace(previous, &low, &low_ack).unwrap();
+    assert!(access.replace(previous, &low, &low_ack).is_err());
+    assert!(access.acknowledge(&high, &high_ack).is_err());
+    let mut restored = high;
+    restored.stream_configuration_transaction = Some(StreamConfigurationTransactionWire::new());
+    access
+        .replace(
+            low.stream_configuration_transaction.unwrap(),
+            &restored,
+            &receipt(&restored, grant(4, None), Some(1)),
+        )
+        .unwrap();
+    assert!(access.lease().is_err());
+}
+
+#[test]
 fn both_viewers_request_the_selected_video_controls_without_enabling_sound() {
     let selection = selection();
     for fast in [false, true] {

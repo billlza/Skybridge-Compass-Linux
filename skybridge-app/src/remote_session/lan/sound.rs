@@ -128,6 +128,23 @@ impl Sound {
         Err("cannot acknowledge an unprepared audio path".into())
     }
 
+    pub(super) async fn set_active(&self, active: bool) -> Result<(), String> {
+        self.check()?;
+        if self.grant.is_none() {
+            return Ok(());
+        }
+        #[cfg(feature = "audio")]
+        if let Some(runtime) = &self.runtime {
+            return runtime
+                .set_desktop_active(active)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        #[cfg(not(feature = "audio"))]
+        let _ = active;
+        Err("an approved desktop lost its audio owner".into())
+    }
+
     pub(super) async fn close(&mut self) -> Result<(), String> {
         #[cfg(feature = "audio")]
         if let Some(runtime) = &mut self.runtime {

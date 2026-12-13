@@ -55,6 +55,33 @@ impl Access {
         request: &StreamConfigurationWire,
         bytes: &[u8],
     ) -> Result<bool, String> {
+        self.commit(request, bytes, None)
+    }
+
+    // Only an explicitly pending focus change can replace the current
+    // transaction. Grant revision and termination negotiation never restart.
+    pub(super) fn replace(
+        &mut self,
+        previous: Transaction,
+        request: &StreamConfigurationWire,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if self.committed != Some(previous)
+            || request
+                .stream_configuration_transaction
+                .is_none_or(|next| next == previous || next.id.is_nil())
+        {
+            return Err("the desktop being changed is no longer current".into());
+        }
+        self.commit(request, bytes, Some(previous)).map(|_| ())
+    }
+
+    fn commit(
+        &mut self,
+        request: &StreamConfigurationWire,
+        bytes: &[u8],
+        replacing: Option<Transaction>,
+    ) -> Result<bool, String> {
         let receipt: Receipt =
             serde_json::from_slice(bytes).map_err(|_| "invalid desktop acknowledgement")?;
         let ack = receipt.ack;
@@ -66,9 +93,9 @@ impl Access {
         };
         if ack.accepted_at <= 0.0
             || ack.frame_presentation_ack_version.is_some()
-            || self
-                .committed
-                .is_some_and(|tx| tx != ack.transaction || self.termination != termination)
+            || self.committed.is_some_and(|tx| {
+                tx != replacing.unwrap_or(ack.transaction) || self.termination != termination
+            })
         {
             return Err("unexpected desktop acknowledgement options".into());
         }

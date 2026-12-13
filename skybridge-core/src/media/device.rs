@@ -332,9 +332,46 @@ impl std::fmt::Debug for AudioCaptureStream {
     }
 }
 
+// What has already left the application queue still occupies the output
+// device. Keep only the latest callback's predicted end on a monotonic clock.
+// The real-time thread neither allocates nor waits for the decoder.
+struct OutputClock {
+    origin: std::time::Instant,
+    end_micros: AtomicU64,
+}
+
+impl OutputClock {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            end_micros: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn submit(&self, at: u64, device_delay: std::time::Duration, frames: usize) {
+        // The endpoint is required to run at 48 kHz. A stale or unsupported
+        // device timestamp must not create an unbounded future deadline.
+        let delay = device_delay.as_micros().min(100_000) as u64;
+        let duration = (frames.min(PLAYBACK_QUEUE_FRAMES) as u64) * 1_000_000 / 48_000;
+        self.end_micros.store(
+            at.saturating_add(delay).saturating_add(duration),
+            Ordering::Release,
+        );
+    }
+
+    fn remaining(&self, at: u64) -> std::time::Duration {
+        std::time::Duration::from_micros(self.end_micros.load(Ordering::Acquire).saturating_sub(at))
+    }
+}
+
 /// Speaker playback fed with negotiated stereo PCM. The realtime callback only
 /// pops fixed-size stereo frames and writes the device buffer; it never allocates.
 pub struct AudioPlaybackStream {
+    clock: Arc<OutputClock>,
     queue: Arc<ArrayQueue<[i16; 2]>>,
     // Serializes producers only. The native callback is always lock-free.
     submitter: Mutex<()>,
@@ -362,6 +399,8 @@ impl AudioPlaybackStream {
         let error = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicU64::new(0));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let clock = Arc::new(OutputClock::new());
+        let thread_clock = clock.clone();
         let thread_queue = queue.clone();
         let thread_underruns = underruns.clone();
         let thread_error = error.clone();
@@ -372,6 +411,7 @@ impl AudioPlaybackStream {
                 let result = playback_loop(
                     profile,
                     thread_queue,
+                    thread_clock,
                     thread_underruns,
                     thread_error.clone(),
                     thread_stop,
@@ -385,6 +425,7 @@ impl AudioPlaybackStream {
             .map_err(|error| playback_error(&format!("worker start failed: {error}")))?;
         let mut stream = Self {
             queue,
+            clock,
             submitter: Mutex::new(()),
             device_name: String::new(),
             underruns,
@@ -425,6 +466,11 @@ impl AudioPlaybackStream {
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
+    /// Time left in the last block submitted to the native output.
+    pub(super) fn pending_device_time(&self) -> std::time::Duration {
+        self.clock.remaining(self.clock.elapsed())
+    }
+
     /// Interleaved samples waiting for playback.
     pub fn queued_samples(&self) -> usize {
         self.queue.len() * 2
@@ -557,6 +603,7 @@ fn initial_packets(period: cpal::BufferSize, packet: usize) -> usize {
 fn playback_loop(
     profile: AudioProfile,
     queue: Arc<ArrayQueue<[i16; 2]>>,
+    clock: Arc<OutputClock>,
     underruns: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicU64>,
@@ -583,7 +630,8 @@ fn playback_loop(
     let packet = profile.samples_per_channel();
     let initial = initial_packets(config.buffer_size, packet);
     let initial_frames = packet * initial;
-    let fill = move |mut output: PlaybackBuffer<'_>| {
+    let fill = move |mut output: PlaybackBuffer<'_>, stamp: cpal::OutputStreamTimestamp| {
+        let at = clock.elapsed();
         let mut shortage = false;
         for index in 0..output.len() / channels {
             let frame = queue.pop().unwrap_or_else(|| {
@@ -599,6 +647,11 @@ fn playback_loop(
                 output.set(index * channels + channel, sample);
             }
         }
+        clock.submit(
+            at,
+            stamp.playback.saturating_duration_since(stamp.callback),
+            output.len() / channels,
+        );
         if shortage {
             underruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -606,13 +659,13 @@ fn playback_loop(
     let stream = match format {
         SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
             config,
-            move |data, _| fill(PlaybackBuffer::Float(data)),
+            move |data, info| fill(PlaybackBuffer::Float(data), info.timestamp()),
             error_callback,
             None,
         ),
         SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
             config,
-            move |data, _| fill(PlaybackBuffer::Integer(data)),
+            move |data, info| fill(PlaybackBuffer::Integer(data), info.timestamp()),
             error_callback,
             None,
         ),
@@ -692,6 +745,7 @@ mod tests {
             let stop = Arc::new(AtomicU64::new(0));
             let flag = stop.clone();
             let mut stream = AudioPlaybackStream {
+                clock: Arc::new(super::OutputClock::new()),
                 queue: Arc::new(ArrayQueue::new(PLAYBACK_QUEUE_FRAMES)),
                 submitter: Mutex::new(()),
                 device_name: "bounded output".into(),
@@ -753,6 +807,20 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("unsupported playback profile"));
         }
+    }
+
+    #[test]
+    fn only_the_latest_native_block_contributes_to_the_playout_clock() {
+        use std::time::Duration;
+        let clock = super::OutputClock::new();
+        assert!(clock.remaining(0).is_zero());
+        clock.submit(663_327, Duration::from_micros(10_000), 1024);
+        assert_eq!(clock.remaining(677_792), Duration::from_micros(16_868));
+        clock.submit(678_000, Duration::ZERO, 480);
+        assert_eq!(clock.remaining(681_000), Duration::from_millis(7));
+        assert!(clock.remaining(701_001).is_zero());
+        clock.submit(800_000, Duration::MAX, usize::MAX);
+        assert_eq!(clock.remaining(800_000), Duration::from_millis(200));
     }
 
     #[test]

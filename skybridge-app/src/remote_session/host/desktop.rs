@@ -8,6 +8,8 @@ pub(in crate::remote_session) struct DesktopMedia {
     resources: Resources,
     first: Option<CapturedFrame>,
     pacing: delivery::FrameDelivery,
+    next_preview: Option<std::time::Instant>,
+    wait_for_refresh: bool,
 }
 
 impl DesktopMedia {
@@ -22,9 +24,22 @@ impl DesktopMedia {
         {
             return Err("screen control settings no longer authorize sharing".into());
         }
-        let (resources, first) = prepare_capture(config, settings, control, approved).await?;
+        // The Apple workspace can start in its low-rate tier. Keep the same
+        // display binding when it is promoted. The bounded capture queue lets
+        // X11 skip pixel reads while an inactive host has a pending sample.
+        let mut initial = config.clone();
+        if initial.target_frame_rate <= 2 {
+            initial.target_frame_rate = settings.remote_desktop.framerate as i32;
+        }
+        let (mut resources, first) = prepare_capture(&initial, settings, control, approved).await?;
+        resources.framerate = resources
+            .framerate
+            .min(config.target_frame_rate as u32)
+            .max(1);
         Ok(Self {
             resources,
+            next_preview: None,
+            wait_for_refresh: false,
             first: Some(first),
             pacing: delivery::FrameDelivery::new(std::time::Instant::now()),
         })
@@ -33,6 +48,10 @@ impl DesktopMedia {
     pub(in crate::remote_session) async fn frame(&mut self) -> Result<CapturedFrame, String> {
         if let Some(first) = self.first.take() {
             return Ok(first);
+        }
+        if let Some(deadline) = self.next_preview {
+            tokio::time::sleep_until(deadline.into()).await;
+            self.next_preview = None;
         }
         self.resources
             .frames
@@ -47,7 +66,65 @@ impl DesktopMedia {
         config: &StreamConfigurationWire,
         policy: &RemoteDesktopSettings,
     ) -> Result<Option<ScreenDataWire>, String> {
-        encode_capture(&mut self.resources, frame, config, policy, &mut self.pacing).await
+        let next =
+            encode_capture(&mut self.resources, frame, config, policy, &mut self.pacing).await?;
+        if self.wait_for_refresh
+            && let Some(picture) = &next
+        {
+            if picture.is_sync_frame != Some(true) {
+                return Err("a changed desktop stream did not start with a refresh frame".into());
+            }
+            self.wait_for_refresh = false;
+        }
+        Ok(next)
+    }
+
+    // A focus change is a video renegotiation, not a new capture grant.
+    // Retain the approved output, held-input owner and monotonic frame sequence.
+    pub(in crate::remote_session) async fn change_profile(
+        &mut self,
+        config: &StreamConfigurationWire,
+        settings: &RemoteDesktopSettings,
+    ) -> Result<(), String> {
+        let resources = &mut self.resources;
+        resources.release_held().await?;
+        let (_, _, width, height) = resources.geometry;
+        let requested = match (config.width, config.height) {
+            (None, None) => None,
+            (Some(w), Some(h)) if (2..=8192).contains(&w) && (2..=8192).contains(&h) => {
+                Some((w as u32, h as u32))
+            }
+            _ => return Err("missing paired desktop geometry".into()),
+        };
+        let size = frame_size((width, height), requested, settings.resolution.size())?;
+        let rate = u32::try_from(config.target_frame_rate)
+            .map_err(|e| e.to_string())?
+            .min(settings.framerate);
+        if !(1..=120).contains(&rate) {
+            return Err("invalid paired desktop frame rate".into());
+        }
+        let mut encoder = resources.encoder.lock().await;
+        let profile = EncoderConfig {
+            framerate: rate,
+            ..encoder.config().clone()
+        };
+        encoder.shutdown().await.map_err(|e| e.to_string())?;
+        *encoder = UnifiedEncoder::new(profile).map_err(|e| e.to_string())?;
+        encoder
+            .initialize(size.0, size.1)
+            .await
+            .map_err(|e| e.to_string())?;
+        encoder.request_keyframe();
+        resources.framerate = rate;
+        resources.encoded_size = size;
+        self.next_preview = None;
+        self.wait_for_refresh = true;
+        self.pacing = delivery::FrameDelivery::new(std::time::Instant::now());
+        // Discard only samples that were already pending at the transition.
+        for _ in 0..resources.frames.len() {
+            resources.frames.try_recv().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub(in crate::remote_session) async fn request_refresh(&mut self) {
@@ -60,6 +137,10 @@ impl DesktopMedia {
         size: usize,
         policy: &RemoteDesktopSettings,
     ) {
+        if self.resources.framerate <= 2 {
+            self.next_preview =
+                Some(at + Duration::from_secs_f64(1.0 / f64::from(self.resources.framerate)));
+        }
         self.pacing.delivered(
             at,
             std::time::Instant::now(),

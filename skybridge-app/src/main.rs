@@ -2338,7 +2338,7 @@ fn teardown_tcp_connection_runtime_owners(
 enum RemoteFrameOwner {
     Tcp(std::sync::Weak<TcpConnectionLifecycle>),
     #[cfg(feature = "webrtc")]
-    Paired(std::sync::Weak<remote_session::Entry>),
+    Paired(std::sync::Weak<remote_session::Entry>, u64),
     #[cfg(feature = "webrtc")]
     WebRtc {
         closed: std::sync::Weak<AtomicBool>,
@@ -2359,10 +2359,11 @@ impl RemoteFrameOwner {
         }
         match self {
             #[cfg(feature = "webrtc")]
-            Self::Paired(owner) => Ok(owner.upgrade().is_some_and(|entry| {
+            Self::Paired(owner, generation) => Ok(owner.upgrade().is_some_and(|entry| {
                 let state = entry.snapshot.lock();
                 !entry.closed.load(std::sync::atomic::Ordering::Acquire)
                     && state.viewing
+                    && state.generation == *generation
                     && state.revision == skybridge_core::p2p::TrustStore::revision()
             })),
             Self::Tcp(owner) => {

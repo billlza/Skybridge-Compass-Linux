@@ -21,6 +21,8 @@ use zeroize::{Zeroize, Zeroizing};
 mod access;
 mod chooser;
 mod clicks;
+mod focus;
+use focus::Held;
 mod sound;
 use sound::Sound;
 #[cfg(target_os = "linux")]
@@ -124,13 +126,17 @@ struct Viewer {
     owner: Arc<Entry>,
     backend: Arc<Backend>,
     request: StreamConfigurationWire,
+    original: StreamConfigurationWire,
+    changing: Option<focus::Change>,
+    focused: bool,
+    waiting_sync: bool,
     access: Access,
     last_notice: u64,
     pictures: PictureOrder,
     end: Option<EndReason>,
     geometry: Option<(u16, u16)>,
     keys: BTreeMap<u32, HidKey>,
-    buttons: BTreeSet<u8>,
+    held: Vec<Held>,
     point: (f64, f64),
     pointer: PointerState,
     clicks: clicks::Clicks,
@@ -307,14 +313,18 @@ impl Viewer {
         Self {
             owner,
             backend,
+            original: request.clone(),
             request,
+            changing: None,
+            focused: true,
+            waiting_sync: false,
             access: Access::default(),
             last_notice: 0,
             pictures: PictureOrder::default(),
             end: None,
             geometry: None,
             keys: BTreeMap::new(),
-            buttons: BTreeSet::new(),
+            held: Vec::new(),
             point: (0.0, 0.0),
             pointer: PointerState::default(),
             clicks: clicks::Clicks::default(),
@@ -352,19 +362,26 @@ impl Viewer {
                 _=tick.tick()=>{
                     self.revalidate(socket)?;
                     sound.check()?;
-                    if self.access.acknowledged() {
+                    self.focus_deadline()?;
+                    if self.access.acknowledged() && self.focused {
                         self.owner.snapshot.lock().receiving_audio = sound.receiving();
                     }
                     if !self.access.acknowledged() && Instant::now()>=deadline{
                         return Err("the host did not approve and prepare the desktop in time".into());
                     }
-                    if self.geometry.is_none() && first_picture.is_some_and(|d|Instant::now()>=d){
+                    if self.focused && self.geometry.is_none() && first_picture.is_some_and(|d|Instant::now()>=d){
                         return Err("the host did not send a decodable desktop frame".into());
                     }
                 },
                 cmd=commands.recv()=>{
                     let (generation,command)=cmd.ok_or("the desktop command queue closed")?;
-                    if generation==self.owner.snapshot.lock().generation {
+                    if let Command::Focus{foreground,reply}=command {
+                        if generation != self.owner.snapshot.lock().generation {
+                            let _=reply.send(Err("the selected desktop grant changed".into()));
+                        } else {
+                            self.begin_focus(socket, worker, sound, foreground, reply).await?;
+                        }
+                    } else if self.focused && generation==self.owner.snapshot.lock().generation {
                         self.command(socket,command).await?;
                     }
                 },
@@ -381,6 +398,15 @@ impl Viewer {
                         },
                         DesktopPacket::Screen(frame)=>{
                             self.pictures.accept(&self.access,&frame)?;
+                            if !self.focused && !self.resume_picture() {
+                                continue;
+                            }
+                            if self.waiting_sync {
+                                if frame.is_sync_frame != Some(true) {
+                                    return Err("the resumed desktop did not start with a refresh frame".into());
+                                }
+                                self.waiting_sync=false;
+                            }
                             if worker.is_none(){
                                 *worker=Some(RemoteJsonVideoWorker::new(&self.owner.token.to_string())?);
                             }
@@ -388,11 +414,10 @@ impl Viewer {
                             if let Some(frame)=decoder.decode_screen_data(frame,Instant::now()+Duration::from_secs(3)).await?{
                                 self.revalidate(socket)?;
                                 let geometry=(frame.width,frame.height);
-                                let next=RemoteDesktopBgraFrame {
-                                    connection_id:self.owner.session.clone(),width:frame.width,
-                                    height:frame.height,bgra:frame.bgra,
-                                    owner:RemoteFrameOwner::Paired(Arc::downgrade(&self.owner)),
-                                };
+                                let restoring=self.resume_picture();
+                                if restoring {
+                                    self.focus_deadline()?;
+                                }
                                 // Keep decoding under UI backpressure. Do not arm
                                 // input or clipboard before the first usable picture.
                                 let permit=match self.backend.frames.try_reserve(){
@@ -400,13 +425,26 @@ impl Viewer {
                                     Err(mpsc::error::TrySendError::Full(_))=>continue,
                                     Err(mpsc::error::TrySendError::Closed(_))=>return Err("desktop renderer closed".into()),
                                 };
+                                if restoring {
+                                    sound.set_active(true).await?;
+                                    self.revalidate(socket)?;
+                                    self.focused=true;
+                                }
                                 let first=self.geometry.replace(geometry).is_none();
                                 if first {
                                     self.backend.report(&self.owner, ConnectionPhase::Connected,
                                         tr("正在接收远程画面","Receiving remote screen","リモート画面を受信中"))?;
                                     self.publish_access(socket.trust_revision())?;
                                 }
-                                permit.send(next);
+                                let generation=self.owner.snapshot.lock().generation;
+                                permit.send(RemoteDesktopBgraFrame {
+                                    connection_id:self.owner.session.clone(),width:frame.width,
+                                    height:frame.height,bgra:frame.bgra,
+                                    owner:RemoteFrameOwner::Paired(Arc::downgrade(&self.owner), generation),
+                                });
+                                if restoring {
+                                    self.finish_focus()?;
+                                }
                             }
                         }
                     }
@@ -422,10 +460,27 @@ impl Viewer {
             .checked_add(1)
             .ok_or("input grant counter exhausted")?;
         status.revision = revision;
-        status.viewing = self.geometry.is_some() && self.access.acknowledged();
+        status.viewing = self.focused && self.geometry.is_some() && self.access.acknowledged();
+        if !status.viewing {
+            status.receiving_audio = None;
+        }
         status.keyboard = status.viewing && self.access.lease().is_ok();
         status.clipboard = status.keyboard && self.request.clipboard_sync_enabled;
-        status.status = if !status.viewing {
+        status.status = if !self.focused {
+            if self.changing.is_some() {
+                tr(
+                    "正在切换主机，输入已暂停",
+                    "Switching hosts. Input paused.",
+                    "切り替え中は入力を停止します",
+                )
+            } else {
+                tr(
+                    "后台连接 · 输入和声音已暂停",
+                    "Background · Input and audio paused",
+                    "バックグラウンド · 入力と音声を停止中",
+                )
+            }
+        } else if !status.viewing {
             tr(
                 "已获同意，正在等待画面",
                 "Approved · Waiting for a picture",
@@ -456,7 +511,7 @@ impl Viewer {
 
     fn grant_changed(&mut self, revision: u64) -> Result<(), String> {
         self.keys.clear();
-        self.buttons.clear();
+        self.held.clear();
         self.pointer.reset();
         self.clicks = clicks::Clicks::default();
         self.publish_access(revision)
@@ -476,7 +531,10 @@ impl Viewer {
         self.last_notice = counter;
         match kind {
             DesktopNotification::StreamConfigurationAck => {
-                if self.access.acknowledge(&self.request, bytes)? {
+                if self.changing.is_some() {
+                    self.acknowledge_change(bytes)?;
+                    self.grant_changed(revision)?;
+                } else if self.access.acknowledge(&self.request, bytes)? {
                     self.grant_changed(revision)?;
                 }
             }
@@ -603,9 +661,12 @@ impl Viewer {
                 };
                 self.key(socket, key, down).await?;
                 if down {
-                    self.keys.insert(hardware, key);
+                    if self.keys.insert(hardware, key).is_none() {
+                        self.held.push(Held::Key(hardware));
+                    }
                 } else {
                     self.keys.remove(&hardware);
+                    self.held.retain(|item| *item != Held::Key(hardware));
                 }
             }
             Command::Mouse {
@@ -620,7 +681,7 @@ impl Viewer {
                     (u32::from(width), u32::from(height)),
                     &mut event,
                     ticks,
-                    self.buttons.contains(&3),
+                    self.held.contains(&Held::Button(3)),
                 )?;
                 if count == 0 {
                     return Ok(());
@@ -636,25 +697,37 @@ impl Viewer {
                 self.point = (event.x, event.y);
                 match event.event_type {
                     MouseEventTypeWire::LeftMouseDown => {
-                        self.buttons.insert(1);
+                        if !self.held.contains(&Held::Button(1)) {
+                            self.held.push(Held::Button(1));
+                        }
                     }
                     MouseEventTypeWire::RightMouseDown => {
-                        self.buttons.insert(3);
+                        if !self.held.contains(&Held::Button(3)) {
+                            self.held.push(Held::Button(3));
+                        }
                     }
                     MouseEventTypeWire::LeftMouseUp => {
-                        self.buttons.remove(&1);
+                        self.held.retain(|item| *item != Held::Button(1));
                     }
                     MouseEventTypeWire::RightMouseUp => {
-                        self.buttons.remove(&3);
+                        self.held.retain(|item| *item != Held::Button(3));
                     }
                     _ => {}
                 }
             }
             Command::ReleaseInput => {
-                for (_, key) in std::mem::take(&mut self.keys) {
-                    self.key(socket, key, false).await?;
-                }
-                for button in std::mem::take(&mut self.buttons) {
+                while let Some(press) = self.held.pop() {
+                    let button = match press {
+                        Held::Key(hardware) => {
+                            let key = self
+                                .keys
+                                .remove(&hardware)
+                                .ok_or("missing held key at focus change")?;
+                            self.key(socket, key, false).await?;
+                            continue;
+                        }
+                        Held::Button(value) => value,
+                    };
                     let event = MouseEventWire {
                         event_type: if button == 1 {
                             MouseEventTypeWire::LeftMouseUp
@@ -675,7 +748,7 @@ impl Viewer {
                 self.pointer.reset();
                 self.clicks = clicks::Clicks::default();
             }
-            Command::Start { .. } | Command::Stop => {
+            Command::Start { .. } | Command::Stop | Command::Focus { .. } => {
                 return Err("a LAN desktop requires a fresh viewing request".into());
             }
         }

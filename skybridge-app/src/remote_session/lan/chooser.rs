@@ -9,8 +9,10 @@ use std::{
 
 #[cfg(target_os = "linux")]
 mod share;
+mod workspace;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use share::check_consent_dialog;
+use workspace::Workspace;
 
 #[derive(Clone)]
 pub(crate) struct Controller(Rc<Ui>);
@@ -22,7 +24,7 @@ struct Ui {
     identity: RefCell<Option<RemoteControlSecurityIdentityWire>>,
     generation: Cell<Uuid>,
     choosing: Cell<bool>,
-    active: RefCell<Option<Arc<Entry>>>,
+    active: RefCell<Workspace>,
     #[cfg(target_os = "linux")]
     hosts: RefCell<Vec<share::Viewer>>,
 }
@@ -45,14 +47,9 @@ pub(crate) fn install(
         #[cfg(target_os = "linux")]
         hosts: RefCell::default(),
     }));
+    controller.install_hosts(page);
     let clicked = controller.clone();
     page.paired_desktop.connect_clicked(move |_| {
-        if clicked.0.active.borrow().is_some() {
-            if let Some(entry) = clicked.0.active.borrow().as_ref() {
-                entry.local_departure.send_replace(true);
-            }
-            return;
-        }
         if clicked.0.choosing.replace(true) {
             return;
         }
@@ -76,7 +73,16 @@ pub(crate) fn install(
             update.stop();
             return glib::ControlFlow::Break;
         }
-        let active = update.0.active.borrow().is_some();
+        let active = !update.0.active.borrow().empty();
+        let capacity = update.0.active.borrow().has_capacity();
+        page.paired_desktop
+            .set_sensitive(!update.0.choosing.get() && capacity);
+        page.paired_desktop
+            .set_tooltip_text((!capacity).then_some(tr(
+                "最多同时连接两台主机",
+                "Two LAN hosts are already connected",
+                "LAN ホストは同時に 2 台までです",
+            )));
         #[cfg(target_os = "linux")]
         let sharing = !update.0.hosts.borrow().is_empty();
         #[cfg(not(target_os = "linux"))]
@@ -155,10 +161,7 @@ impl Controller {
             host.entry.closed.store(true, Ordering::Release);
             host.entry.local_departure.send_replace(true);
         }
-        if let Some(entry) = self.0.active.borrow().as_ref() {
-            entry.closed.store(true, Ordering::Release);
-            entry.local_departure.send_replace(true);
-        }
+        self.0.active.borrow().stop();
     }
 
     fn error(&self, detail: &str) {
@@ -232,6 +235,7 @@ impl Controller {
         }
         let select = gtk::DropDown::new(Some(names), None::<gtk::Expression>);
         select.set_hexpand(true);
+        select.set_enable_search(true);
         let clipboard = gtk::CheckButton::with_label(tr(
             "控制期间双向共享新复制的文字和图片",
             "Share new text and images while in control",
@@ -255,6 +259,14 @@ impl Controller {
             )));
         }
         fields.append(&sound);
+        select.connect_selected_notify({
+            let clipboard = clipboard.clone();
+            let sound = sound.clone();
+            move |_| {
+                clipboard.set_active(false);
+                sound.set_active(false);
+            }
+        });
         let dialog=adw::AlertDialog::builder()
             .heading(tr("查看已配对设备","View a paired desktop","ペアリング済みの画面を表示"))
             .body(tr("仅可连接已核验的设备。对方会看到你的账号和设备名称，并决定是否允许查看或控制。",
@@ -294,6 +306,27 @@ impl Controller {
             )
             .into());
         }
+        let prior = ui.active.borrow().check(device)?;
+        if let Some(id) = prior {
+            return self.focus(Some(id), generation).await;
+        }
+        self.focus(None, generation).await?;
+        self.require_owner(generation)?;
+        if backend
+            .devices
+            .borrow()
+            .iter()
+            .filter(|candidate| same_choice(candidate, device, *address))
+            .count()
+            != 1
+        {
+            return Err(tr(
+                "设备地址或身份已改变，请重新选择。",
+                "The device changed. Select it again.",
+                "接続先が変わりました。選び直してください。",
+            )
+            .into());
+        }
         let mut identity = ui.identity.borrow().clone().ok_or("account unavailable")?;
         identity.device_name = Some(backend.settings.require_current()?.device.name);
         self.connect(Selection {
@@ -302,11 +335,10 @@ impl Controller {
             identity,
             clipboard: clipboard.is_active(),
             sound: sound.is_active(),
-        });
-        Ok(())
+        })
     }
 
-    fn connect(&self, chosen: Selection) {
+    fn connect(&self, chosen: Selection) -> Result<(), String> {
         let backend = self.0.backend.clone();
         let name = format!("LAN · {} · {}", label(&chosen.device), chosen.address);
         let (entry, commands) = Entry::new(
@@ -319,13 +351,13 @@ impl Controller {
                 "ペアリングした端末を確認中",
             ),
         );
-        self.0.active.replace(Some(entry.clone()));
+        self.0
+            .active
+            .borrow_mut()
+            .reserve(&chosen.device, entry.clone())?;
         if let Some(page) = self.0.page.upgrade() {
-            page.paired_desktop.set_label(tr(
-                "断开局域网桌面",
-                "End LAN session",
-                "LAN 接続を終了",
-            ));
+            page.paired_desktop
+                .set_label(tr("添加主机", "Add host", "ホストを追加"));
         }
         let generation = self.0.generation.get();
         let task = backend
@@ -339,20 +371,19 @@ impl Controller {
                 .and_then(|v| v);
             entry.closed.store(true, Ordering::Release);
             let ui = &controller.0;
-            if ui
-                .active
-                .borrow()
-                .as_ref()
-                .is_none_or(|active| active.token != entry.token)
-            {
+            if !ui.active.borrow_mut().retire(entry.token) {
                 return;
             }
-            ui.active.take();
             if let Some(page) = ui.page.upgrade() {
-                page.paired_desktop
-                    .set_label(tr("局域网桌面", "LAN desktop", "LAN デスクトップ"));
-                page.paired_desktop
-                    .set_visible(ui.backend.devices.borrow().iter().any(has_route));
+                if ui.active.borrow().empty() {
+                    page.paired_desktop.set_label(tr(
+                        "局域网桌面",
+                        "LAN desktop",
+                        "LAN デスクトップ",
+                    ));
+                    page.paired_desktop
+                        .set_visible(ui.backend.devices.borrow().iter().any(has_route));
+                }
                 page.clear_preview(&entry.session);
                 if let Err(reason) = result
                     && ui.generation.get() == generation
@@ -361,5 +392,6 @@ impl Controller {
                 }
             }
         });
+        Ok(())
     }
 }

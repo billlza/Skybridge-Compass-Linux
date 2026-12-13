@@ -52,6 +52,10 @@ pub(super) enum Command {
         ticks: u8,
     },
     ReleaseInput,
+    Focus {
+        foreground: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Clipboard(RemoteClipboardWire),
 }
 pub(super) struct Entry {
@@ -413,6 +417,9 @@ impl SessionRemote {
             }
             Command::Stop => self.stop(handle).await?,
             Command::ReleaseInput => self.release_input(handle).await?,
+            Command::Focus { reply, .. } => {
+                let _ = reply.send(Err("only a paired LAN viewer can switch hosts".into()));
+            }
             Command::Key { hardware, down } => {
                 self.require_input()?;
                 let key = if down {

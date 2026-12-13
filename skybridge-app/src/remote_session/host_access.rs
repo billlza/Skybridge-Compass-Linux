@@ -335,6 +335,34 @@ impl Ticket {
     }
 
     pub fn publish(&self, control: bool, trust_revision: u64, status: &str) -> Result<(), String> {
+        self.publish_with_focus(control, trust_revision, status, true)
+    }
+
+    // A budget change can withdraw clipboard focus, never change the role.
+    pub fn update_profile(&self, focused: bool, revision: u64, status: &str) -> Result<(), String> {
+        let state = self.pool.state.lock();
+        let slot = state.current(self.id)?;
+        let mut snapshot = slot.entry.snapshot.lock();
+        snapshot.generation = snapshot
+            .generation
+            .checked_add(1)
+            .ok_or("clipboard generation exhausted")?;
+        snapshot.clipboard = focused
+            && !state.uncertain_release
+            && slot.phase == Phase::Controller
+            && slot.clipboard;
+        snapshot.revision = revision;
+        snapshot.status = status.into();
+        Ok(())
+    }
+
+    pub fn publish_with_focus(
+        &self,
+        control: bool,
+        trust_revision: u64,
+        status: &str,
+        focused: bool,
+    ) -> Result<(), String> {
         let mut state = self.pool.state.lock();
         let slot = state.current(self.id)?;
         match (slot.phase, control) {
@@ -363,7 +391,7 @@ impl Ticket {
                 .generation
                 .checked_add(1)
                 .ok_or("clipboard generation exhausted")?;
-            snapshot.clipboard = control && slot.clipboard;
+            snapshot.clipboard = focused && control && slot.clipboard;
             snapshot.revision = trust_revision;
             snapshot.status = status.into();
         }

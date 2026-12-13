@@ -181,6 +181,18 @@ impl AudioSender {
         self.telemetry.playback_route = route.into();
     }
 
+    // A parked host must not send a partial sample from the previous interval.
+    // Keep the media keys, sequence, sample clock and nonce counter intact.
+    #[cfg(target_os = "linux")]
+    pub(super) fn retire_capture(&mut self) -> Result<(), AudioSessionError> {
+        self.pending_pcm.fill(0);
+        self.pending_pcm.clear();
+        let bitrate = self.encoder.bitrate();
+        self.encoder = AudioEncoder::with_profile(self.mode, self.profile)?;
+        self.encoder.set_bitrate(bitrate)?;
+        Ok(())
+    }
+
     /// Accepts captured interleaved little-endian PCM.
     ///
     /// Returns the number of whole frames dropped because the backlog exceeded
@@ -265,6 +277,7 @@ pub struct AudioReceiver {
     profile: AudioProfile,
     expected_session_id_hash: u64,
     replay: MediaReplayWindow,
+    retired_through: Option<u64>,
     jitter: JitterBuffer<Vec<u8>>,
     telemetry: MediaTelemetry,
     observed_mode: Option<AudioMode>,
@@ -284,6 +297,7 @@ impl AudioReceiver {
             profile,
             expected_session_id_hash: super::keys::session_id_hash(session_id),
             replay: MediaReplayWindow::default(),
+            retired_through: None,
             jitter: JitterBuffer::new(
                 profile.jitter_target_ms,
                 profile.jitter_max_ms,
@@ -314,6 +328,15 @@ impl AudioReceiver {
         self.telemetry.playback_route = route.into();
     }
 
+    // Jitter and decoder history are local presentation state. Delayed packets
+    // from a previous focus interval must still fail the sequence boundary.
+    pub(super) fn retire_playback(&mut self) -> Result<(), AudioSessionError> {
+        self.jitter.reset();
+        self.retired_through = self.replay.highest_sequence();
+        self.decoder = AudioDecoder::with_profile(self.profile)?;
+        Ok(())
+    }
+
     /// Authenticates one datagram and buffers its payload.
     ///
     /// Ordering matters: the replay window is only advanced after the AEAD has
@@ -331,7 +354,11 @@ impl AudioReceiver {
         )?;
         self.telemetry.received_packets += 1;
 
-        if !self.replay.accept(opened.header.sequence) {
+        if self
+            .retired_through
+            .is_some_and(|sequence| opened.header.sequence <= sequence)
+            || !self.replay.accept(opened.header.sequence)
+        {
             self.telemetry.replay_rejected_packets += 1;
             return Ok(ReceiveOutcome::ReplayRejected);
         }
@@ -375,6 +402,16 @@ impl AudioReceiver {
         free_samples: usize,
         queued_samples: usize,
     ) -> Result<Vec<Vec<i16>>, AudioSessionError> {
+        self.drain_for_device(now, free_samples, queued_samples, Duration::ZERO)
+    }
+
+    pub(super) fn drain_for_device(
+        &mut self,
+        now: Duration,
+        free_samples: usize,
+        queued_samples: usize,
+        device_tail: Duration,
+    ) -> Result<Vec<Vec<i16>>, AudioSessionError> {
         let mut frames = Vec::new();
         let packet = self.frame_sample_count();
         let available = free_samples / packet;
@@ -386,6 +423,7 @@ impl AudioReceiver {
             Duration::from_micros(
                 1_000_000 * queued_samples.min(packet) as u64 / samples_per_second,
             )
+            .saturating_add(device_tail)
         } else {
             Duration::ZERO
         };
@@ -618,6 +656,66 @@ mod tests {
     }
 
     #[test]
+    fn native_period_prevents_a_short_refill_without_advancing_startup_or_reorder_grace() {
+        let mode = AudioMode::HighFidelity;
+        let mut sender = AudioSender::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Initiator).send,
+        )
+        .unwrap();
+        let mut receiver = AudioReceiver::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Responder).receive,
+        )
+        .unwrap();
+        sender.push_pcm(&pcm_frames(&AudioProfile::for_mode(mode), 4));
+        let data = sender.drain_datagrams().unwrap();
+        receiver.accept_datagram(&data[0], ms(0)).unwrap();
+        assert!(
+            receiver
+                .drain_for_device(ms(130), 9600, 0, ms(100))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            receiver.drain_for_output(ms(140), 9600, 0).unwrap().len(),
+            1
+        );
+        receiver.accept_datagram(&data[1], ms(555)).unwrap();
+        // With 128 stereo frames left the next 1,024-frame callback would
+        // run short. The previous callback still holds 17 ms of audio.
+        assert!(
+            receiver
+                .drain_for_output(ms(678), 9344, 256)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            receiver
+                .drain_for_device(ms(678), 9344, 256, ms(17))
+                .unwrap()
+                .len(),
+            1
+        );
+        receiver.accept_datagram(&data[3], ms(679)).unwrap();
+        assert!(
+            receiver
+                .drain_for_device(ms(695), 9344, 256, ms(800))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .drain_for_device(ms(816), 9344, 256, ms(800))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(receiver.telemetry().plc_frames, 0);
+    }
+
+    #[test]
     fn sequence_timestamp_and_nonce_advance_per_frame() {
         let mode = AudioMode::HighFidelity;
         let profile = AudioProfile::for_mode(mode);
@@ -636,6 +734,63 @@ mod tests {
         );
         assert_eq!(second.nonce_counter, first.nonce_counter + 1);
         assert_ne!(first.nonce_counter, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn changing_desktop_focus_preserves_media_counters_but_not_buffered_samples() {
+        let mode = AudioMode::LowLatency;
+        let profile = AudioProfile::for_mode(mode);
+        let mut sender = AudioSender::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Initiator).send,
+        )
+        .unwrap();
+        let mut receiver = AudioReceiver::new(
+            "session-42",
+            mode,
+            material(MediaEndpointRole::Responder).receive,
+        )
+        .unwrap();
+        sender.push_pcm(&pcm_frames(&profile, 3));
+        let packets = sender.drain_datagrams().unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(
+            receiver.accept_datagram(&packets[2], ms(0)).unwrap(),
+            ReceiveOutcome::Buffered
+        );
+        sender.push_pcm(&[1, 2, 3, 4]);
+        let position = (
+            sender.sequence,
+            sender.timestamp_samples,
+            sender.nonce_counter,
+        );
+        sender.retire_capture().unwrap();
+        assert!(sender.pending_pcm.is_empty());
+        assert_eq!(
+            position,
+            (
+                sender.sequence,
+                sender.timestamp_samples,
+                sender.nonce_counter
+            )
+        );
+        receiver.retire_playback().unwrap();
+        assert_eq!(receiver.buffered_frame_count(), 0);
+        for packet in packets {
+            assert_eq!(
+                receiver.accept_datagram(&packet, ms(1)).unwrap(),
+                ReceiveOutcome::ReplayRejected
+            );
+        }
+        sender.push_pcm(&pcm_frames(&profile, 1));
+        let packet = sender.drain_datagrams().unwrap().pop().unwrap();
+        assert_eq!(
+            receiver.accept_datagram(&packet, ms(50)).unwrap(),
+            ReceiveOutcome::Buffered
+        );
+        assert_eq!(sender.nonce_counter, position.2 + 1);
     }
 
     #[test]
