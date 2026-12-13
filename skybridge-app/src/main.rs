@@ -16,6 +16,7 @@ use tracing::info;
 use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt, reload};
 
 mod account_avatar;
+mod account_profile;
 #[cfg(feature = "webrtc")]
 mod cloud_devices;
 mod decoder_worker;
@@ -7861,6 +7862,14 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             sidebar.set_selected(&id);
         });
     }
+    let profile_action = account_profile::install(
+        app,
+        window.upcast_ref(),
+        runtime.clone(),
+        auth.clone(),
+        &settings_page,
+        &sidebar.user_name,
+    );
     sidebar_menu::install(
         &sidebar.settings_button,
         window.upcast_ref(),
@@ -8990,6 +8999,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
         }
     };
     settings_page.connect_account_changed(move |session| {
+        profile_action.set_enabled(session.is_some());
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         audio_session(session.as_ref());
         let subject = session.as_ref().map(|s| s.user.user_id.clone());

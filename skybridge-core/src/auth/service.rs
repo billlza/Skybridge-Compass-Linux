@@ -21,6 +21,9 @@ use tracing::{debug, info};
 use super::session::{PERSISTED_SESSION_SCHEMA_VERSION, PersistedSession};
 use super::{AuthSession, NebulaId, NebulaIdGenerator, SessionToken, UserProfile};
 
+mod profile;
+pub use profile::{ProfileEdit, ProfileError, ProfileSaved, ProfileSnapshot};
+
 const SESSION_REFRESH_WINDOW: SignedDuration = SignedDuration::minutes(5);
 const MAX_AUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -399,6 +402,7 @@ struct SupabaseAuthResponse {
 #[derive(Deserialize)]
 struct SupabaseUser {
     id: String,
+    new_email: Option<String>,
     email: Option<String>,
     phone: Option<String>,
     user_metadata: Option<SupabaseUserMetadata>,
@@ -411,6 +415,7 @@ struct SupabaseUser {
 /// Supabase user metadata (custom fields)
 #[derive(Deserialize)]
 struct SupabaseUserMetadata {
+    phone_number: Option<String>,
     display_name: Option<String>,
     full_name: Option<String>,
     name: Option<String>,
@@ -967,6 +972,10 @@ impl AuthenticationService {
             .current_session
             .as_ref()
             .ok_or(AuthError::NoActiveSession)?;
+        self.write_session(session)
+    }
+
+    fn write_session(&self, session: &AuthSession) -> Result<(), AuthError> {
         let persisted = PersistedSession::from_session(session, self.session_authority()?);
         let data = serde_json::to_string(&persisted)?;
 
@@ -1207,7 +1216,9 @@ impl AuthenticationService {
             nebula_id,
             display_name,
             email,
-            phone: user.phone.clone(),
+            phone: metadata
+                .and_then(|m| m.phone_number.clone())
+                .or_else(|| user.phone.clone()),
             avatar_url,
             created_at,
             last_login: user.last_sign_in_at,
@@ -1529,6 +1540,15 @@ impl AuthenticationService {
             .await?;
 
         let session = self.handle_supabase_auth_response(response, None).await?;
+        if !self
+            .current_session
+            .as_ref()
+            .is_some_and(|current| current.user.user_id == session.user.user_id)
+        {
+            return Err(AuthError::InvalidServerResponse(
+                "Refresh returned a different account".into(),
+            ));
+        }
         self.install_session(session)
     }
 
@@ -1574,6 +1594,12 @@ impl AuthenticationService {
         }
 
         let auth_response: SupabaseAuthResponse = serde_json::from_slice(&response.body)?;
+        let explicit_name = auth_response
+            .user
+            .user_metadata
+            .as_ref()
+            .and_then(|m| m.display_name.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
         let mut session = self.build_session_from_supabase(auth_response, fallback_email)?;
 
         if let Some(cfg) = self.supabase_config.as_ref() {
@@ -1588,6 +1614,12 @@ impl AuthenticationService {
             .await?
             && let Some(cfg) = self.supabase_config.as_ref()
         {
+            // full_name may be the registered legal name. Preserve a nickname explicitly
+            // edited in Auth while still using the canonical profile image.
+            let mut row = row;
+            if explicit_name {
+                row.full_name = None;
+            }
             self.merge_profiles_row_into_user(cfg, &mut session.user, row);
         }
 
@@ -1786,7 +1818,7 @@ mod tests {
         response
     }
 
-    fn test_session(expires_at: UtcDateTime) -> AuthSession {
+    pub(super) fn test_session(expires_at: UtcDateTime) -> AuthSession {
         AuthSession::new(
             NebulaId::parse("NEBULA-2026-000000000001").unwrap(),
             UserProfile {
@@ -2074,10 +2106,12 @@ mod tests {
     #[test]
     fn malformed_authoritative_nebula_id_is_not_treated_as_missing() {
         let user = SupabaseUser {
+            new_email: None,
             id: "user-123".to_string(),
             email: Some("linux@example.com".to_string()),
             phone: None,
             user_metadata: Some(SupabaseUserMetadata {
+                phone_number: None,
                 display_name: None,
                 full_name: None,
                 name: None,

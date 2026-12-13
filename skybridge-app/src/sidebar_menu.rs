@@ -91,6 +91,10 @@ pub fn install(button: &gtk::Button, parent: &gtk::Window, runtime: Arc<tokio::r
     menu.append_section(None, &links);
     let account = gio::Menu::new();
     account.append(
+        Some(tr("编辑资料", "Edit profile", "プロフィールを編集")),
+        Some("app.edit-profile"),
+    );
+    account.append(
         Some(tr("退出登录", "Sign out", "サインアウト")),
         Some("app.sign-out"),
     );

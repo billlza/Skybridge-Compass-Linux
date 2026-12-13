@@ -230,6 +230,7 @@ pub struct SettingsPage {
     account_avatar: gtk::Label,
     account_avatar_picture: gtk::Picture,
     account_action_btn: gtk::Button,
+    profile_button: gtk::Button,
     sync_value: gtk::Label,
     sync_busy: Cell<bool>,
     pub account_devices: Rc<super::account_devices::AccountDevicesPanel>,
@@ -292,7 +293,16 @@ impl SettingsPage {
             },
             SettingsRowModel {
                 title: "Clipboard policy",
-                value: "Disabled (not implemented)",
+                value: match settings.deployment.clipboard_policy {
+                    crate::settings::ClipboardPolicy::Enabled => utils::localized_text(
+                        "经授权后可用",
+                        "Requires permission",
+                        "許可が必要です",
+                    ),
+                    crate::settings::ClipboardPolicy::Disabled => {
+                        utils::localized_text("已停用", "Disabled", "無効")
+                    }
+                },
                 accessory_icon_name: None,
                 accessory_tooltip: None,
             },
@@ -405,6 +415,17 @@ impl SettingsPage {
 
         let settings_changed: super::settings_editor::ChangeHandler = Rc::new(RefCell::new(None));
         let account_devices = Rc::new(super::account_devices::AccountDevicesPanel::new());
+        let profile_button = gtk::Button::builder()
+            .label(utils::localized_text(
+                "编辑资料",
+                "Edit profile",
+                "プロフィールを編集",
+            ))
+            .action_name("app.edit-profile")
+            .halign(gtk::Align::End)
+            .visible(false)
+            .build();
+        content_parts.account_panel.append(&profile_button);
         content_parts.widget.remove(&content_parts.account_panel);
         content_parts.widget.remove(&content_parts.security_panel);
         let editor = super::settings_editor::build(
@@ -443,6 +464,7 @@ impl SettingsPage {
             account_avatar: content_parts.account_avatar_label,
             account_avatar_picture: content_parts.account_avatar_picture,
             account_action_btn,
+            profile_button,
             sync_value: content_parts.sync_value_label,
             sync_busy: Cell::new(false),
             account_devices,
@@ -514,6 +536,7 @@ impl SettingsPage {
     pub fn set_sync_busy(&self, busy: bool) {
         self.sync_busy.set(busy);
         self.account_action_btn.set_sensitive(!busy);
+        self.profile_button.set_sensitive(!busy);
         if busy {
             self.sync_value.set_text("Syncing…");
         }
@@ -527,6 +550,7 @@ impl SettingsPage {
         let snapshot = account_snapshot(session.filter(|session| session.is_valid()));
         let is_signed_in = snapshot.session.is_some();
         let changed_session = snapshot.session.clone();
+        self.profile_button.set_visible(is_signed_in);
         *self.account_session.borrow_mut() = snapshot.session;
 
         self.account_title.set_text(utils::text(&snapshot.title));
