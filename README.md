@@ -70,6 +70,12 @@ This viewer uses a separate authenticated connection to the selected desktop ser
 
 On the sharing device, **Manage viewers** lets you invite a second paired LAN viewer. Each invitation requires separate approval. A second viewer starts with view-only access. To transfer control, select a viewer approved for control. The previous device releases held keys and mouse buttons before the next one receives a fresh grant. Reclaim control, stop one selected viewer, or stop all sharing from the host. Closing the controller never promotes another viewer automatically.
 
+After both peers approve a WebRTC session, an unexpected loss of the signaling
+socket can leave the authenticated data channel running. The app reports the
+interruption and keeps the same peer, keys and heartbeat deadline. Twelve seconds
+without authenticated traffic ends the connection. An explicit leave, server
+close, protocol error or interrupted pairing still ends the session.
+
 For WebRTC, a single service grant may advertise multiple TURN addresses. The client
 keeps the distinct TLS, UDP and TCP choices and lists TLS first. A secure address
 always uses the system trust store and the server name from that address. A local

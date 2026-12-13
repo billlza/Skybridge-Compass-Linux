@@ -147,8 +147,9 @@ impl fmt::Debug for WebRtcSignalingClientConfig {
 
 /// Terminal signaling transport failures.
 ///
-/// Every variant is terminal for the exact WebSocket generation. Callers must
-/// close the associated WebRTC session rather than retrying on the same socket.
+/// Every variant retires this WebSocket. Only a transport interruption can
+/// leave an already authenticated, independently supervised data channel alive.
+/// No frame or credential is replayed on another connection.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WebRtcSignalingTransportError {
     /// The endpoint URL could not be parsed.
@@ -279,6 +280,10 @@ pub enum WebRtcSignalingTransportError {
     /// Sending the WebSocket close frame exceeded its deadline.
     #[error("signaling websocket close frame timed out")]
     CloseTimedOut,
+    /// An established socket lost its byte stream without a WebSocket close.
+    /// Explicit closes, server decisions and malformed frames are distinct.
+    #[error("signaling socket interrupted")]
+    Interrupted,
     /// The signaling peer closed the WebSocket.
     #[error("remote signaling websocket closed")]
     RemoteClosed,
@@ -468,6 +473,12 @@ impl WebRtcSignalingReceiver {
     pub(crate) async fn finish_after_peer_leave(&mut self) {
         request_signaling_shutdown(&self.shutdown, SignalingShutdown::Close);
         while self.receiver.recv().await.is_some() {}
+    }
+
+    /// Once the worker has reported a read error it can no longer enqueue
+    /// messages. An unprocessed envelope might contain a peer departure.
+    pub(crate) fn has_pending_envelopes(&self) -> bool {
+        !self.receiver.is_empty()
     }
 
     pub(crate) async fn recv(
@@ -1086,7 +1097,25 @@ where
 }
 
 fn classify_receive_error(error: WebSocketError) -> WebRtcSignalingTransportError {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+
     match error {
+        WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            WebRtcSignalingTransportError::Interrupted
+        }
+        WebSocketError::Io(ref io)
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            ) =>
+        {
+            WebRtcSignalingTransportError::Interrupted
+        }
         WebSocketError::Capacity(CapacityError::MessageTooLong { size, max_size }) => {
             WebRtcSignalingTransportError::FrameTooLarge {
                 actual: size,
@@ -1256,6 +1285,33 @@ mod tests {
     use tokio::time::{Duration, Instant, timeout};
 
     use crate::webrtc::WebRtcSignalingType;
+
+    #[test]
+    fn only_loss_of_the_byte_stream_is_an_interruption() {
+        use std::io::ErrorKind;
+        use tokio_tungstenite::tungstenite::error::ProtocolError;
+        for loss in [
+            WebSocketError::Io(ErrorKind::ConnectionReset.into()),
+            WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+        ] {
+            assert_eq!(
+                classify_receive_error(loss),
+                WebRtcSignalingTransportError::Interrupted
+            );
+        }
+        for failure in [
+            WebSocketError::Protocol(ProtocolError::UnmaskedFrameFromClient),
+            WebSocketError::Io(ErrorKind::PermissionDenied.into()),
+            WebSocketError::Io(ErrorKind::InvalidData.into()),
+            WebSocketError::ConnectionClosed,
+            WebSocketError::AttackAttempt,
+        ] {
+            assert_ne!(
+                classify_receive_error(failure),
+                WebRtcSignalingTransportError::Interrupted
+            );
+        }
+    }
 
     fn envelope_with_sdp(sdp: String) -> WebRtcSignalingEnvelope {
         WebRtcSignalingEnvelope::new(

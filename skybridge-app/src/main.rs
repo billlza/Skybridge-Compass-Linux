@@ -2851,7 +2851,7 @@ impl WebRtcNegotiationBudget {
 #[cfg(feature = "webrtc")]
 #[derive(Debug)]
 struct WebRtcLivenessState {
-    last_authenticated_rx: Option<tokio::time::Instant>,
+    last_authenticated_rx: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     outstanding_ping: Option<u64>,
     next_ping_id: u64,
 }
@@ -2860,18 +2860,19 @@ struct WebRtcLivenessState {
 impl WebRtcLivenessState {
     fn new() -> Self {
         Self {
-            last_authenticated_rx: None,
+            last_authenticated_rx: tokio::sync::watch::Sender::new(None),
             outstanding_ping: None,
             next_ping_id: 1,
         }
     }
 
     fn record_authenticated_activity(&mut self, now: tokio::time::Instant) {
-        self.last_authenticated_rx = Some(now);
+        self.last_authenticated_rx.send_replace(Some(now));
     }
 
     fn deadline(&self) -> Option<tokio::time::Instant> {
         self.last_authenticated_rx
+            .borrow()
             .map(|last_rx| last_rx + AUTHENTICATED_LIVENESS_TIMEOUT)
     }
 
@@ -6052,6 +6053,22 @@ async fn run_webrtc_session_router(context: WebRtcRouterContext<'_>) -> AppServi
                         }
                     }
                     if remote_registration.is_none() {
+                        // Only the active, approved router can supervise a
+                        // channel without signaling. Use the exact deadline
+                        // already enforced below, including unmatched pongs.
+                        let trust = state.pairing_trust.lock().await;
+                        let PairingTrustStatus::Trusted(binding, _) = &*trust else {
+                            break 'router Some(
+                                "peer approval ended before registration".to_string(),
+                            );
+                        };
+                        if let Err(reason) = handle.supervise_paired_liveness(
+                            &binding.transcript,
+                            liveness.last_authenticated_rx.subscribe(),
+                        ) {
+                            break 'router Some(reason.to_string());
+                        }
+                        drop(trust);
                         remote_registration = match remote.register() {
                             Ok(registration) => Some(registration),
                             Err(reason) => break 'router Some(reason),
@@ -17351,12 +17368,15 @@ mod webrtc_security_tests {
 
         let ping = liveness.issue_ping().unwrap();
         assert!(liveness.issue_ping().is_none());
+        let activity = liveness.last_authenticated_rx.subscribe();
         let before_unmatched = liveness.deadline();
         assert!(!liveness.accept_pong(ping.wrapping_add(1), started));
         assert_eq!(liveness.deadline(), before_unmatched);
+        assert!(!activity.has_changed().unwrap());
 
         let refreshed = started + std::time::Duration::from_secs(5);
         assert!(liveness.accept_pong(ping, refreshed));
+        assert_eq!(*activity.borrow(), Some(refreshed));
         assert_eq!(
             liveness.deadline(),
             Some(refreshed + AUTHENTICATED_LIVENESS_TIMEOUT)

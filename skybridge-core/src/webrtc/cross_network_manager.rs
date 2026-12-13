@@ -28,8 +28,9 @@ use crate::p2p::{
 use crate::webrtc::{
     CurrentPathRemoteAuthority, IceCandidate, IceConfig, WebRtcRole, WebRtcSession,
     WebRtcSignalingClient, WebRtcSignalingClientConfig, WebRtcSignalingEnvelope,
-    WebRtcSignalingPayload, WebRtcSignalingTask, WebRtcSignalingType, normalize_device_id,
-    validate_current_path_origin, websocket_url_matches_origin,
+    WebRtcSignalingPayload, WebRtcSignalingTask, WebRtcSignalingTransportError,
+    WebRtcSignalingType, normalize_device_id, validate_current_path_origin,
+    websocket_url_matches_origin,
 };
 
 use super::AppSecurePacketType;
@@ -319,6 +320,75 @@ type ReserveApplicationSlot = Arc<
         + Sync,
 >;
 
+// Only the paired application router owns an authenticated heartbeat deadline.
+// Headless consumers, negotiation and pending comparison prompts require signaling.
+#[derive(Default)]
+enum SignalingContinuity {
+    #[default]
+    Required,
+    Monitored {
+        transcript: Vec<u8>,
+        last_authenticated_rx: AuthenticatedActivity,
+    },
+    Detached,
+}
+
+type AuthenticatedActivity = tokio::sync::watch::Receiver<Option<tokio::time::Instant>>;
+
+fn peer_deadline(
+    last: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let last = last?;
+    if last > now {
+        return None;
+    }
+    let deadline = last.checked_add(crate::p2p::AUTHENTICATED_LIVENESS_TIMEOUT)?;
+    (now < deadline).then_some(deadline)
+}
+
+impl SignalingContinuity {
+    fn detach(
+        &mut self,
+        current: &[u8],
+        now: tokio::time::Instant,
+    ) -> Option<AuthenticatedActivity> {
+        let Self::Monitored {
+            transcript,
+            last_authenticated_rx,
+        } = self
+        else {
+            return None;
+        };
+        if current.is_empty()
+            || current != transcript
+            || last_authenticated_rx.has_changed().is_err()
+        {
+            return None;
+        }
+        peer_deadline(*last_authenticated_rx.borrow(), now)?;
+        let monitor = last_authenticated_rx.clone();
+        *self = Self::Detached;
+        Some(monitor)
+    }
+}
+
+// After loss of the socket the existing driver also observes the router's
+// deadline. Dropping a router or stalling its event loop cannot make an
+// unsupervised channel immortal. No observation extends the original clock.
+async fn wait_for_liveness_loss(mut monitor: AuthenticatedActivity) -> &'static str {
+    loop {
+        let last = *monitor.borrow_and_update();
+        let Some(deadline) = peer_deadline(last, tokio::time::Instant::now()) else {
+            return "authenticated peer heartbeat expired after signaling interruption";
+        };
+        match tokio::time::timeout_at(deadline, monitor.changed()).await {
+            Ok(Ok(())) | Err(_) => continue,
+            Ok(Err(_)) => return "paired liveness monitor ended after signaling interruption",
+        }
+    }
+}
+
 /// A running cross-network WebRTC session handle.
 pub struct WebRtcCrossNetworkHandle {
     app_send: OutboundAppQueue,
@@ -334,6 +404,7 @@ pub struct WebRtcCrossNetworkHandle {
     closed: Arc<AtomicBool>,
     tasks: SyncMutex<Vec<JoinHandle<()>>>,
     signaling_task: SyncMutex<Option<WebRtcSignalingTask>>,
+    continuity: Arc<SyncMutex<SignalingContinuity>>,
     teardown: TeardownCoordinator,
     consumed_media_sessions: SyncMutex<std::collections::HashSet<String>>,
 }
@@ -1671,6 +1742,7 @@ impl WebRtcCrossNetworkManager {
         let channel_send_lock = Arc::new(Mutex::new(()));
         let closed = Arc::new(AtomicBool::new(false));
         let transport_ready = Arc::new(AtomicBool::new(false));
+        let continuity = Arc::new(SyncMutex::new(SignalingContinuity::Required));
         let joined_ice_recipient = Arc::new(SyncMutex::new(None::<String>));
         let (join_ready_tx, join_ready_rx) = tokio::sync::watch::channel(false);
 
@@ -2114,6 +2186,12 @@ impl WebRtcCrossNetworkManager {
                 ));
                 env.to = recipient;
                 if let Err(error) = sig_tx_ice.send(env) {
+                    // The receiver owns the interruption decision, including
+                    // whether a queued LEAVE or missing approval is terminal.
+                    if error == WebRtcSignalingTransportError::Interrupted {
+                        debug!("ICE candidate unavailable after signaling interruption");
+                        return;
+                    }
                     let failure = format!("signaling local-ICE submission failed: {error}");
                     fail_session_callback(&mgr, &sid, &closed, &session_for_failure, &failure);
                     return;
@@ -2212,6 +2290,7 @@ impl WebRtcCrossNetworkManager {
             let mgr = self.callback.clone();
             let resolved_hint = Arc::clone(&resolved_hint);
             let closed = Arc::clone(&closed);
+            let continuity = Arc::clone(&continuity);
             let mut remote_signaling_owner = initial_remote_signaling_owner;
             let mut remote_ice_candidates = HashSet::new();
             let mut pending_remote_ice_candidates = Vec::new();
@@ -2223,6 +2302,44 @@ impl WebRtcCrossNetworkManager {
                     let env = match inbound {
                         Ok(env) => env,
                         Err(error) => {
+                            if error == WebRtcSignalingTransportError::Interrupted
+                                && !sig_rx.has_pending_envelopes()
+                            {
+                                let monitor = {
+                                    let ch = chan.lock().await;
+                                    let mut state = continuity.lock();
+                                    if !closed.load(Ordering::SeqCst)
+                                        && ch.is_established()
+                                        && !ch.rekey_in_progress()
+                                        && ch.peer_identity().is_some()
+                                    {
+                                        ch.session_keys().and_then(|keys| {
+                                            state.detach(
+                                                keys.transcript_hash(),
+                                                tokio::time::Instant::now(),
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(monitor) = monitor {
+                                    tracing::warn!(
+                                        "Signaling interrupted after pairing. The authenticated heartbeat deadline remains in force."
+                                    );
+                                    emit_status(
+                                        &mgr,
+                                        &sid,
+                                        "Signaling interrupted. Monitoring the paired data channel.",
+                                    );
+                                    let reason = wait_for_liveness_loss(monitor).await;
+                                    if !closed.load(Ordering::SeqCst) {
+                                        fail_session_task(&mgr, &sid, &closed, &session, reason)
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
                             let failure = format!("signaling transport failed: {error}");
                             fail_session_task(&mgr, &sid, &closed, &session, &failure).await;
                             break;
@@ -2789,6 +2906,7 @@ impl WebRtcCrossNetworkManager {
             closed,
             tasks: SyncMutex::new(tasks),
             signaling_task: SyncMutex::new(Some(sig_task)),
+            continuity,
             teardown: TeardownCoordinator::with_timeout(WEBRTC_MANAGER_TEARDOWN_TIMEOUT),
             consumed_media_sessions: SyncMutex::new(std::collections::HashSet::new()),
         })
@@ -2796,6 +2914,28 @@ impl WebRtcCrossNetworkManager {
 }
 
 impl WebRtcCrossNetworkHandle {
+    /// Bind the application's active liveness monitor after mutual approval.
+    /// The receiver observes the same deadline the router enforces on every
+    /// payload. The grant is single-use and cannot move to a new key epoch.
+    pub fn supervise_paired_liveness(
+        &self,
+        transcript: &[u8],
+        last_authenticated_rx: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.continuity.lock();
+        if self.is_closed()
+            || transcript.is_empty()
+            || !matches!(*state, SignalingContinuity::Required)
+        {
+            return Err("WebRTC liveness monitor cannot be attached to this session");
+        }
+        *state = SignalingContinuity::Monitored {
+            transcript: transcript.to_vec(),
+            last_authenticated_rx,
+        };
+        Ok(())
+    }
+
     /// Complete after the ordered DataChannel send, rather than queue admission.
     /// This is a local delivery boundary; applications still need a peer receipt.
     pub async fn send_app_payload_and_wait(
@@ -3076,6 +3216,7 @@ impl WebRtcCrossNetworkHandle {
                 let local = self.local_device_id.clone();
                 let tasks = std::mem::take(&mut *self.tasks.lock());
                 let signaling_task = self.signaling_task.lock().take();
+                let detached = matches!(*self.continuity.lock(), SignalingContinuity::Detached);
                 let session = Arc::clone(&self.session);
                 async move {
                     let mut errors = Vec::new();
@@ -3087,14 +3228,14 @@ impl WebRtcCrossNetworkHandle {
                     } else {
                         None
                     };
+                    let has_signaling = signaling_task.is_some() && !detached;
                     debug!(
                         target: "skybridge_departure",
                         notify_peer, was_open, authenticated_peer = peer.is_some(),
-                        has_signaling = signaling_task.is_some(), "WebRTC handle retiring"
+                        has_signaling, "WebRTC handle retiring"
                     );
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                     let mut control_end = session.control_end_observer().await;
-                    let has_signaling = signaling_task.is_some();
                     let signaling_end = control_end.clone();
                     let authenticated_notice = async {
                         let Some(transcript) = approved_transcript.as_deref().filter(|_| peer.is_some()) else {
@@ -3113,6 +3254,11 @@ impl WebRtcCrossNetworkHandle {
                     };
                     let signaling = async {
                         let Some(task) = signaling_task else { return Ok(()) };
+                        if detached {
+                            // Join the failed worker, but never report a LEAVE
+                            // as sent through a socket already recorded as lost.
+                            return task.close().await;
+                        }
                         match peer.as_ref() {
                             Some(id) => task.close_with_leave(local.clone(), id.clone(), signaling_end, deadline).await,
                             None => task.close().await,
@@ -3127,7 +3273,11 @@ impl WebRtcCrossNetworkHandle {
                         tracing::info!(target: "skybridge_departure", sent, observed, signaling_ok = has_signaling && signaling.is_ok(), "Authenticated WebRTC departure completed");
                     }
                     if let Err(error) = signaling && !observed {
-                        errors.push(format!("WebRTC signaling task failed: {error}"));
+                        if detached && error == WebRtcSignalingTransportError::Interrupted && !notify_peer {
+                            debug!("Joined the interrupted signaling worker after paired channel cleanup");
+                        } else {
+                            errors.push(format!("WebRTC signaling task failed: {error}"));
+                        }
                     }
                     if let Err(error) = notice {
                         tracing::warn!(target: "skybridge_departure", "Authenticated departure could not be sent");
@@ -3226,6 +3376,37 @@ mod tests {
         WebRtcSignalingClientConfig, WebRtcSignalingEnvelope, WebRtcSignalingPayload,
         WebRtcSignalingType, signaling_websocket_url,
     };
+
+    #[test]
+    fn signaling_loss_requires_a_live_router_and_the_same_approved_epoch() {
+        use super::SignalingContinuity;
+        use crate::p2p::AUTHENTICATED_LIVENESS_TIMEOUT;
+        use tokio::time::Instant;
+        let now = Instant::now();
+        let (owner, rx) = tokio::sync::watch::channel(None);
+        let watch = || SignalingContinuity::Monitored {
+            transcript: vec![7; 32],
+            last_authenticated_rx: rx.clone(),
+        };
+        assert!(
+            SignalingContinuity::Required
+                .detach(&[7; 32], now)
+                .is_none()
+        );
+        assert!(watch().detach(&[7; 32], now).is_none());
+        owner.send_replace(Some(now));
+        assert!(watch().detach(&[8; 32], now).is_none());
+        assert!(
+            watch()
+                .detach(&[7; 32], now + AUTHENTICATED_LIVENESS_TIMEOUT)
+                .is_none()
+        );
+        let mut current = watch();
+        assert!(current.detach(&[7; 32], now).is_some());
+        assert!(current.detach(&[7; 32], now).is_none());
+        drop(owner);
+        assert!(watch().detach(&[7; 32], now).is_none());
+    }
 
     fn outbound_queue(
         capacity: usize,
