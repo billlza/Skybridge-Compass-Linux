@@ -280,6 +280,11 @@ struct RuntimeSettings {
 }
 
 struct RuntimeSettingsState {
+    // Every revocation invalidates pending approvals as well as active audio.
+    #[cfg(feature = "webrtc")]
+    desktop_audio_revoked: tokio::sync::watch::Sender<()>,
+    #[cfg(feature = "webrtc")]
+    webrtc_screen_revoked: tokio::sync::watch::Sender<()>,
     last_valid: AppSettings,
     validation_error: Option<String>,
 }
@@ -289,6 +294,10 @@ impl RuntimeSettings {
         let (validation, _) = tokio::sync::watch::channel(None);
         Self {
             state: Arc::new(RwLock::new(RuntimeSettingsState {
+                #[cfg(feature = "webrtc")]
+                desktop_audio_revoked: tokio::sync::watch::channel(()).0,
+                #[cfg(feature = "webrtc")]
+                webrtc_screen_revoked: tokio::sync::watch::channel(()).0,
                 last_valid: initial,
                 validation_error: None,
             })),
@@ -312,6 +321,48 @@ impl RuntimeSettings {
     }
 
     #[cfg(feature = "webrtc")]
+    fn webrtc_screen_permission(&self) -> Result<tokio::sync::watch::Receiver<()>, String> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| "runtime settings state was poisoned")?;
+        if state.validation_error.is_some()
+            || !state.last_valid.remote_desktop.allows_webrtc_screen()
+        {
+            return Err("WebRTC screen sharing requires screen and UDP permission".into());
+        }
+        Ok(state.webrtc_screen_revoked.subscribe())
+    }
+
+    #[cfg(feature = "webrtc")]
+    fn desktop_audio_permission(
+        &self,
+    ) -> Result<
+        (
+            skybridge_core::media::AudioMode,
+            tokio::sync::watch::Receiver<()>,
+        ),
+        String,
+    > {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| "runtime settings state was poisoned".to_string())?;
+        if state.validation_error.is_some()
+            || !cfg!(feature = "audio")
+            || !state.last_valid.remote_desktop.allows_desktop_audio()
+        {
+            return Err(
+                "enable remote desktop audio and UDP in settings before sharing sound".into(),
+            );
+        }
+        Ok((
+            state.last_valid.remote_desktop.audio_mode,
+            state.desktop_audio_revoked.subscribe(),
+        ))
+    }
+
+    #[cfg(feature = "webrtc")]
     fn require_webrtc_files(&self) -> Result<AppSettings, String> {
         let settings = self.require_current()?;
         if !settings.allows_webrtc_files() {
@@ -332,6 +383,14 @@ impl RuntimeSettings {
             .state
             .write()
             .map_err(|_| "runtime settings state was poisoned".to_string())?;
+        #[cfg(feature = "webrtc")]
+        if !settings.remote_desktop.allows_desktop_audio() {
+            state.desktop_audio_revoked.send_replace(());
+        }
+        #[cfg(feature = "webrtc")]
+        if !settings.remote_desktop.allows_webrtc_screen() {
+            state.webrtc_screen_revoked.send_replace(());
+        }
         state.last_valid = settings;
         state.validation_error = None;
         drop(state);
@@ -346,6 +405,10 @@ impl RuntimeSettings {
             .write()
             .map_err(|_| "runtime settings state was poisoned".to_string())?;
         let changed = state.validation_error.as_deref() != Some(message.as_str());
+        #[cfg(feature = "webrtc")]
+        state.desktop_audio_revoked.send_replace(());
+        #[cfg(feature = "webrtc")]
+        state.webrtc_screen_revoked.send_replace(());
         state.validation_error = Some(message.clone());
         drop(state);
         if changed {
@@ -1889,6 +1952,7 @@ enum UiEvent {
     },
     ScreenSharingPrompt {
         connection_id: String,
+        system_audio: bool,
         sender_device_id: String,
         decision_tx: tokio::sync::oneshot::Sender<bool>,
     },
@@ -1931,6 +1995,7 @@ struct PendingPeerTrust {
 
 struct PendingScreenSharing {
     sender_device_id: String,
+    system_audio: bool,
     decision_tx: tokio::sync::oneshot::Sender<bool>,
     notification_id: String,
 }
@@ -4058,6 +4123,41 @@ fn present_next_peer_trust_dialog(
     }
 }
 
+fn screen_sharing_text(sender: &str, system_audio: bool) -> (&'static str, String, &'static str) {
+    use skybridge_ui::utils::localized_text as tr;
+    if system_audio {
+        (
+            tr(
+                "系统声音共享请求",
+                "System audio request",
+                "システム音声の共有要求",
+            ),
+            format!(
+                "{}\n{sender}",
+                tr(
+                    "同时共享本机播放的声音吗？包含其他应用的声音，不会打开麦克风。拒绝将取消本次共享。",
+                    "Also share system audio, including other apps? The microphone stays off. Declining cancels this share.",
+                    "他のアプリを含むシステム音声も共有しますか？マイクは使いません。拒否すると今回の共有は中止されます。",
+                )
+            ),
+            tr("共享系统声音", "Share system audio", "システム音声を共有"),
+        )
+    } else {
+        (
+            tr("屏幕共享请求", "Screen sharing request", "画面共有の要求"),
+            format!(
+                "{}\n{sender}",
+                tr(
+                    "向以下已验证设备共享本机屏幕吗？",
+                    "Share this screen with the following verified device?",
+                    "この認証済みデバイスに画面を共有しますか？",
+                )
+            ),
+            tr("共享屏幕", "Share screen", "画面を共有"),
+        )
+    }
+}
+
 fn present_screen_sharing_dialog(
     parent: adw::ApplicationWindow,
     pending: Rc<RefCell<HashMap<String, PendingScreenSharing>>>,
@@ -4068,21 +4168,15 @@ fn present_screen_sharing_dialog(
     let sender = pending
         .borrow()
         .get(&connection_id)
-        .map(|entry| entry.sender_device_id.clone());
-    let Some(sender) = sender else {
+        .map(|entry| (entry.sender_device_id.clone(), entry.system_audio));
+    let Some((sender, system_audio)) = sender else {
         return;
     };
+    use skybridge_ui::utils::localized_text as tr;
+    let (title, body, grant) = screen_sharing_text(&sender, system_audio);
     parent.present();
     *active_prompt.borrow_mut() = ActivePrompt::ScreenShareReview { connection_id };
-    prompt_overlay.configure(
-        "Screen Sharing Request",
-        &format!(
-            "Share this device's screen with {sender}? The authenticated fingerprint matches the pinned peer."
-        ),
-        "Decline",
-        "Share Screen",
-        false,
-    );
+    prompt_overlay.configure(title, &body, tr("拒绝", "Decline", "拒否"), grant, false);
     prompt_overlay.show();
 }
 
@@ -10011,16 +10105,23 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         "app.peer-trust-review",
                         peers.borrow().keys().cloned().collect(),
                     ),
-                    (
-                        tr("屏幕共享", "Screen sharing", "画面共有"),
-                        "app.screen-sharing-review",
-                        screens.borrow().keys().cloned().collect(),
-                    ),
                 ] {
                     rows.extend(
                         keys.into_iter()
                             .map(|id| (label.to_string(), action.to_string(), id)),
                     );
+                }
+                for (id, request) in screens.borrow().iter() {
+                    let label = if request.system_audio {
+                        tr("共享系统声音", "Share system audio", "システム音声を共有")
+                    } else {
+                        tr("屏幕共享", "Screen sharing", "画面共有")
+                    };
+                    rows.push((
+                        label.to_owned(),
+                        "app.screen-sharing-review".into(),
+                        id.clone(),
+                    ));
                 }
                 page.update_notifications(rows);
             }
@@ -10811,6 +10912,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                     }
                     UiEvent::ScreenSharingPrompt {
                         connection_id,
+                        system_audio,
                         sender_device_id,
                         decision_tx,
                     } => {
@@ -10822,28 +10924,28 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             let _ = existing.decision_tx.send(false);
                         }
 
-                        let body = format!(
-                            "Share this device's screen with {sender_device_id}?"
-                        );
+                        use skybridge_ui::utils::localized_text as tr;
+                        let (title, body, _) = screen_sharing_text(&sender_device_id, system_audio);
                         pending_screen_sharing.borrow_mut().insert(
                             connection_id.clone(),
                             PendingScreenSharing {
                                 sender_device_id,
+                                system_audio,
                                 decision_tx,
                                 notification_id: notification_id.clone(),
                             },
                         );
 
                         let target = connection_id.to_variant();
-                        let notif = gio::Notification::new("Screen sharing request");
+                        let notif = gio::Notification::new(title);
                         notif.set_body(Some(&body));
                         notif.add_button_with_target_value(
-                            "Review",
+                            tr("查看请求", "Review", "確認"),
                             "app.screen-sharing-review",
                             Some(&target),
                         );
                         notif.add_button_with_target_value(
-                            "Decline",
+                            tr("拒绝", "Decline", "拒否"),
                             "app.screen-sharing-decline",
                             Some(&target),
                         );
@@ -13123,6 +13225,7 @@ async fn init_services(bootstrap: ServiceBootstrap) -> AppServiceResult {
                 if stream_ui_tx
                     .try_send(UiEvent::ScreenSharingPrompt {
                         connection_id: request.connection_id.clone(),
+                        system_audio: false,
                         sender_device_id: sender_device_id.clone(),
                         decision_tx,
                     })

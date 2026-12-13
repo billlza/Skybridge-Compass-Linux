@@ -17,6 +17,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "audio")]
+mod audio;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
@@ -78,6 +80,8 @@ pub struct PairedDesktop {
     envelope: DesktopEnvelope,
     pin: DesktopPin,
     inbound: PendingPacket,
+    #[cfg(feature = "audio")]
+    audio_claimed: bool,
     _lease: DesktopLease,
 }
 
@@ -293,6 +297,8 @@ impl DesktopPin {
             keys,
             pin: self,
             inbound: PendingPacket::default(),
+            #[cfg(feature = "audio")]
+            audio_claimed: false,
             _lease: DesktopLease::claim(
                 channel
                     .soa_pair_key()

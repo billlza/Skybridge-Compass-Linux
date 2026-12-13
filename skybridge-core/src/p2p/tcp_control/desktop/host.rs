@@ -299,6 +299,94 @@ pub struct DesktopViewerCommand {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 
+#[cfg(feature = "audio")]
+fn audio_destination(
+    mut peer: SocketAddr,
+    session: &str,
+    request: &crate::webrtc::StreamConfigurationWire,
+) -> Result<(SocketAddr, crate::media::AudioMode), P2PError> {
+    let endpoint = request
+        .media_audio_endpoint
+        .as_ref()
+        .ok_or_else(|| denied("desktop audio requires a receive endpoint"))?;
+    let mode = request
+        .audio_mode
+        .as_deref()
+        .and_then(crate::media::AudioMode::from_wire_name)
+        .ok_or_else(|| denied("missing or unsupported desktop audio mode"))?;
+    let ip: IpAddr = endpoint
+        .host
+        .parse()
+        .map_err(|_| denied("desktop audio requires a numeric IP"))?;
+    if request.audio_redirection_enabled != Some(true)
+        || request.audio_transport.as_deref() != Some(crate::media::AUDIO_TRANSPORT_PQC_V1)
+        || request.media_session_id.as_deref() != Some(session)
+        || request.audio_sample_rate != Some(48_000)
+        || request.audio_channel_count != Some(2)
+        || request.native_audio_track_enabled == Some(true)
+        || request.compatibility_audio_fallback_enabled == Some(true)
+        || request
+            .media_fallback_policy
+            .as_deref()
+            .is_some_and(|p| p != "fail-fast")
+        || endpoint.relay_token.is_some()
+        || endpoint.expires_at.is_some()
+        || endpoint.port == 0
+        || ip.is_ipv4() != peer.is_ipv4()
+        || (!ip.is_unspecified() && ip != peer.ip())
+    {
+        return Err(denied(
+            "desktop audio does not match the authenticated session or direct audio profile",
+        ));
+    }
+    // An unspecified Apple listener address always means this exact TCP
+    // peer. It must never be used as a destination or resolved by name.
+    peer.set_port(endpoint.port);
+    Ok((peer, mode))
+}
+
+#[cfg(feature = "audio")]
+impl SharedDesktop {
+    /// Check a proposed audio route before asking for local approval.
+    pub fn validate_audio_request(
+        &mut self,
+        request: &crate::webrtc::StreamConfigurationWire,
+    ) -> Result<(), P2PError> {
+        self.require_current()?;
+        audio_destination(
+            self.channel.stream.peer_addr()?,
+            &self.channel.keys.session_id(),
+            request,
+        )?;
+        Ok(())
+    }
+
+    /// Prepare the approved system output monitor. No datagram is sent
+    /// before the caller commits the screen grant and activates the owner.
+    pub async fn prepare_audio_sender(
+        &mut self,
+        request: &crate::webrtc::StreamConfigurationWire,
+        permission: tokio::sync::watch::Receiver<()>,
+    ) -> Result<crate::media::AudioSessionRuntime, P2PError> {
+        self.require_current()?;
+        let session = self.channel.keys.session_id();
+        let (peer, mode) = audio_destination(self.channel.stream.peer_addr()?, &session, request)?;
+        let keys = self
+            .channel
+            .claim_audio(crate::p2p::HandshakeRole::Responder)?;
+        crate::media::AudioSessionRuntime::paired_host(
+            session,
+            mode,
+            keys,
+            self.channel.stream.local_addr()?,
+            peer,
+            permission,
+        )
+        .await
+        .map_err(|e| P2PError::Protocol(format!("desktop system audio unavailable: {e}")))
+    }
+}
+
 /// Host role of the dedicated, encrypted desktop channel.
 pub struct SharedDesktop {
     channel: PairedDesktop,
@@ -481,6 +569,60 @@ fn encode_picture(frame: &ScreenDataWire) -> Result<Zeroizing<Vec<u8>>, P2PError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "audio")]
+    fn direct_audio_uses_only_the_authenticated_route_and_agreed_profile() {
+        use crate::webrtc::{MediaAudioEndpointWire, StreamConfigurationWire};
+        let mut config = StreamConfigurationWire::viewer(30, false, 1.);
+        config.audio_redirection_enabled = Some(true);
+        config.audio_transport = Some("pqc-media-v1".into());
+        config.audio_mode = Some("low-latency".into());
+        config.media_session_id = Some("viewer".into());
+        config.media_fallback_policy = Some("fail-fast".into());
+        config.media_audio_endpoint = Some(MediaAudioEndpointWire {
+            host: "192.0.2.3".into(),
+            port: 51521,
+            relay_token: None,
+            expires_at: None,
+        });
+        let peer = "192.0.2.3:55321".parse().unwrap();
+        assert_eq!(
+            audio_destination(peer, "viewer", &config).unwrap(),
+            (
+                "192.0.2.3:51521".parse().unwrap(),
+                crate::media::AudioMode::LowLatency
+            )
+        );
+        assert!(audio_destination(peer, "another", &config).is_err());
+        for address in ["192.0.2.5", "localhost", "::", "::ffff:192.0.2.3"] {
+            config.media_audio_endpoint.as_mut().unwrap().host = address.into();
+            assert!(audio_destination(peer, "viewer", &config).is_err());
+        }
+        config.media_audio_endpoint.as_mut().unwrap().host = "0.0.0.0".into();
+        assert_eq!(
+            audio_destination(peer, "viewer", &config).unwrap().0.ip(),
+            peer.ip()
+        );
+        let invalid: [fn(&mut StreamConfigurationWire); 11] = [
+            |c| c.media_audio_endpoint.as_mut().unwrap().relay_token = Some("not-direct".into()),
+            |c| c.media_audio_endpoint.as_mut().unwrap().expires_at = Some(11.),
+            |c| c.media_audio_endpoint.as_mut().unwrap().port = 0,
+            |c| c.audio_sample_rate = Some(44100),
+            |c| c.audio_channel_count = Some(1),
+            |c| c.audio_redirection_enabled = Some(false),
+            |c| c.media_audio_endpoint = None,
+            |c| c.audio_mode = Some("unknown".into()),
+            |c| c.audio_transport = Some("legacy-chunk-v1".into()),
+            |c| c.compatibility_audio_fallback_enabled = Some(true),
+            |c| c.media_fallback_policy = Some("compat".into()),
+        ];
+        for change in invalid {
+            let mut alternate = config.clone();
+            change(&mut alternate);
+            assert!(audio_destination(peer, "viewer", &alternate).is_err());
+        }
+    }
 
     #[test]
     fn picker_and_invitation_use_the_same_usable_main_addresses() {

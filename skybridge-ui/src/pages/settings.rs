@@ -242,7 +242,7 @@ pub struct SettingsPage {
 /// Audio is reported as off unless it has been explicitly enabled, so the row
 /// never implies that a microphone is live when it is not.
 fn session_audio_label(settings: &AppSettings) -> String {
-    if !settings.remote_desktop.audio_redirection {
+    if !settings.remote_desktop.allows_desktop_audio() {
         return "Off".to_string();
     }
     let profile = AudioProfile::for_mode(settings.remote_desktop.audio_mode);

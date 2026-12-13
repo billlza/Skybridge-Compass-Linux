@@ -37,11 +37,13 @@ impl MediaAccess {
     }
 }
 struct PreparedAudio {
+    permission: watch::Receiver<()>,
     config: StreamConfigurationWire,
     runtime: AudioSessionRuntime,
     transcript: Vec<u8>,
 }
 pub(super) struct ActiveAudio {
+    permission: watch::Receiver<()>,
     runtime: AudioSessionRuntime,
     transcript: Vec<u8>,
 }
@@ -57,9 +59,10 @@ impl SessionRemote {
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::super::WebRtcSessionState,
     ) -> Result<(), String> {
-        if !settings.remote_desktop.audio_redirection {
-            return Err("remote audio is disabled in settings".into());
+        if !settings.remote_desktop.allows_desktop_audio() {
+            return Err("enable remote audio and UDP in settings".into());
         }
+        let (mode, permission) = state.runtime_settings.desktop_audio_permission()?;
         if self.preparing.is_some() || self.audio.is_some() {
             return Err("an audio resource owner is already active".into());
         }
@@ -73,7 +76,9 @@ impl SessionRemote {
             if state.closed.load(Ordering::Acquire) || *cancellation.borrow() {
                 return Ok(None);
             }
+            let mut revoked = permission.clone();
             let lease = tokio::select! { biased;
+                _ = revoked.changed() => return Err("audio permission changed while requesting a relay".into()),
                 _ = cancellation.changed() => return Ok(None),
                 _ = shutdown.changed() => return Ok(None),
                 lease = access.client.request_local_media_lease(&access.session, &access.token, access.role) => lease.map_err(|e| e.to_string())?,
@@ -84,27 +89,32 @@ impl SessionRemote {
                 .bind_media_keys(&media_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            let mode = settings.remote_desktop.audio_mode;
             let audio_config =
                 AudioSessionConfig::new(&media_id, mode, (&lease.endpoint).into(), role);
             // Native start is bounded and owns its cleanup; do not cancel midway
             // through opening a native device and detach its owner.
-            let mut runtime =
-                AudioSessionRuntime::start(audio_config, keys, AudioFlow::ReceivePlayback)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let mut runtime = AudioSessionRuntime::start_with_permission(
+                audio_config,
+                keys,
+                AudioFlow::ReceivePlayback,
+                permission.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             let admitted = !state.closed.load(Ordering::Acquire)
                 && !*cancellation.borrow()
                 && !*shutdown.borrow()
                 && handle.media_binding_is_current(&transcript).await
-                && state
-                    .runtime_settings
-                    .require_current()?
-                    .remote_desktop
-                    .audio_redirection;
+                && matches!(permission.has_changed(), Ok(false));
             if !admitted {
                 runtime.stop().await.map_err(|e| e.to_string())?;
-                return Ok(None);
+                if *cancellation.borrow()
+                    || *shutdown.borrow()
+                    || state.closed.load(Ordering::Acquire)
+                {
+                    return Ok(None);
+                }
+                return Err("the audio permission or handshake changed during preparation".into());
             }
             let mut config = config;
             config.audio_redirection_enabled = Some(true);
@@ -113,6 +123,7 @@ impl SessionRemote {
             config.media_session_id = Some(media_id);
             config.media_audio_endpoint = Some(lease.endpoint);
             Ok(Some(PreparedAudio {
+                permission,
                 config,
                 runtime,
                 transcript,
@@ -142,14 +153,21 @@ impl SessionRemote {
                 .map_err(|e| format!("audio preparation worker failed: {e}"))??
             {
                 let PreparedAudio {
+                    permission,
                     config,
                     runtime,
                     transcript,
                 } = prepared;
                 self.audio = Some(ActiveAudio {
+                    permission: permission.clone(),
                     runtime,
                     transcript,
                 });
+                if !matches!(permission.has_changed(), Ok(false)) {
+                    self.close_audio().await?;
+                    self.entry.snapshot.lock().status = "系统声音权限已撤销".into();
+                    return Ok(());
+                }
                 send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await?;
                 self.pending = Some((
                     config,
@@ -169,10 +187,15 @@ impl SessionRemote {
                 .runtime_settings
                 .require_current()?
                 .remote_desktop
-                .audio_redirection
+                .allows_desktop_audio()
+                || !matches!(audio.permission.has_changed(), Ok(false))
             {
-                return Err("remote audio permission was revoked".into());
+                self.stop(handle).await?;
+                self.entry.snapshot.lock().status = "系统声音权限已撤销，远程屏幕已停止".into();
+                return Ok(());
             }
+            self.entry.snapshot.lock().receiving_audio =
+                Some(audio.runtime.telemetry().receiving_audio);
             match audio.runtime.state() {
                 AudioRuntimeState::Prepared | AudioRuntimeState::Running => {}
                 AudioRuntimeState::Stopped => {

@@ -63,7 +63,34 @@ struct InputRequest {
     event: HostInput,
     reply: oneshot::Sender<Result<(), String>>,
 }
+// Keep the subscription that existed when this invitation arrived. A fast
+// disable/re-enable must not restore a pending prompt or a running share.
+#[derive(Clone)]
+struct Invitation {
+    screen: watch::Receiver<()>,
+    audio: Option<watch::Receiver<()>>,
+}
+impl Invitation {
+    fn new(settings: &crate::RuntimeSettings, audio: bool) -> Result<Self, String> {
+        let screen = settings.webrtc_screen_permission()?;
+        let audio = if audio {
+            Some(settings.desktop_audio_permission()?.1)
+        } else {
+            None
+        };
+        Ok(Self { screen, audio })
+    }
+
+    fn current(&self) -> bool {
+        matches!(self.screen.has_changed(), Ok(false))
+            && self
+                .audio
+                .as_ref()
+                .is_none_or(|audio| matches!(audio.has_changed(), Ok(false)))
+    }
+}
 pub(super) struct Host {
+    invitation: Invitation,
     commands: mpsc::Sender<InputRequest>,
     stop: watch::Sender<bool>,
     activate: watch::Sender<bool>,
@@ -83,7 +110,12 @@ impl Host {
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::super::WebRtcSessionState,
         #[cfg(feature = "audio")] media: MediaAccess,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let invitation = Invitation::new(
+            &state.runtime_settings,
+            config.audio_redirection_enabled == Some(true),
+        )?;
+        let worker_invitation = invitation.clone();
         let (commands, receiver) = mpsc::channel(64);
         let (stop, stopped) = watch::channel(false);
         let (activate, activated) = watch::channel(false);
@@ -97,6 +129,7 @@ impl Host {
                 #[cfg(target_os = "linux")]
                 ticket,
                 WorkerControl {
+                    invitation: worker_invitation,
                     inputs: receiver,
                     stopped,
                     activated,
@@ -107,7 +140,8 @@ impl Host {
             )
             .await
         });
-        Self {
+        Ok(Self {
+            invitation,
             commands,
             stop,
             activate,
@@ -117,11 +151,11 @@ impl Host {
             config,
             acknowledgement,
             committed: false,
-        }
+        })
     }
     async fn input(&self, event: HostInput) -> Result<(), String> {
-        if !self.committed {
-            return Err("remote input arrived before stream commit".into());
+        if !self.committed || !self.invitation.current() {
+            return Err("remote input requires a current committed stream".into());
         }
         let (reply, response) = oneshot::channel();
         self.commands
@@ -173,17 +207,20 @@ impl SessionRemote {
             return Err("viewer audio preparation is still active".into());
         }
         let settings = state.runtime_settings.require_current()?;
-        if !config.is_stop_request() && !settings.remote_desktop.allow_screen_sharing {
+        if !config.is_stop_request() && !settings.remote_desktop.allows_webrtc_screen() {
             // Stop only the requested screen. Other room services retain
             // their own authorization and completion rules.
             send_screen_stop(handle).await?;
-            self.entry.snapshot.lock().status = "本机已关闭屏幕共享".into();
+            self.entry.snapshot.lock().status = "本机已关闭屏幕共享或 UDP 传输".into();
             return Ok(());
         }
-        if config.audio_redirection_enabled == Some(true)
-            && !settings.remote_desktop.audio_redirection
+        if !config.is_stop_request()
+            && config.audio_redirection_enabled == Some(true)
+            && (!cfg!(feature = "audio") || !settings.remote_desktop.allows_desktop_audio())
         {
-            return Err("local system audio is disabled".into());
+            send_screen_stop(handle).await?;
+            self.entry.snapshot.lock().status = "本机未允许共享系统声音".into();
+            return Ok(());
         }
         if !config.sent_at.is_finite()
             || config.target_frame_rate > 120
@@ -254,7 +291,7 @@ impl SessionRemote {
                     state.clone(),
                     #[cfg(feature = "audio")]
                     self.media_access.clone(),
-                ));
+                )?);
                 self.entry.snapshot.lock().status = "对端请求共享屏幕，等待本机批准".into();
                 Ok(())
             }
@@ -282,6 +319,11 @@ impl SessionRemote {
         let Some(host) = self.host.as_mut() else {
             return Ok(());
         };
+        if !host.invitation.current() {
+            self.stop(handle).await?;
+            self.entry.snapshot.lock().status = "本次共享权限已撤销".into();
+            return Ok(());
+        }
         if !host.committed {
             match host.ready.try_recv() {
                 Ok(Ok(ScreenApproval::Declined)) => {
@@ -293,7 +335,9 @@ impl SessionRemote {
                 Ok(Ok(approval)) => {
                     super::super::exact_trusted_webrtc_peer(handle, state).await?;
                     let settings = state.runtime_settings.require_current()?;
-                    if !still_allowed(&settings, &host.config, approval) {
+                    if !host.invitation.current()
+                        || !still_allowed(&settings, &host.config, approval)
+                    {
                         self.close_host().await?;
                         send_screen_stop(handle).await?;
                         self.entry.snapshot.lock().status = "本次共享权限已变更".into();
@@ -324,6 +368,9 @@ impl SessionRemote {
                         "正在共享屏幕，仅限查看"
                     }
                     .into();
+                    if host.invitation.audio.is_some() {
+                        snapshot.status.push_str(" · 正在共享系统声音");
+                    }
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(oneshot::error::TryRecvError::Empty) => {}
@@ -610,11 +657,17 @@ fn still_allowed(
     config: &StreamConfigurationWire,
     decision: ScreenApproval,
 ) -> bool {
-    settings.remote_desktop.allow_screen_sharing
+    settings.remote_desktop.allows_webrtc_screen()
         && (decision == ScreenApproval::View
             || (decision == ScreenApproval::Control && can_control(settings, config)))
         && (config.audio_redirection_enabled != Some(true)
-            || settings.remote_desktop.audio_redirection)
+            || settings.remote_desktop.allows_desktop_audio())
+}
+
+fn requires_confirmation(settings: &crate::AppSettings, config: &StreamConfigurationWire) -> bool {
+    settings.remote_desktop.require_confirmation
+        || config.audio_redirection_enabled == Some(true)
+        || (can_control(settings, config) && config.clipboard_sync_enabled)
 }
 
 async fn approve(
@@ -626,37 +679,45 @@ async fn approve(
     let peer = super::super::exact_trusted_webrtc_peer(handle, state).await?;
     let settings = state.runtime_settings.require_current()?;
     let input = can_control(&settings, config);
-    if !settings.remote_desktop.require_confirmation && !(input && config.clipboard_sync_enabled) {
+    if !requires_confirmation(&settings, config) {
         return Ok(if input {
             ScreenApproval::Control
         } else {
             ScreenApproval::View
         });
     }
-    // The second decision uses the time left on this invitation.
+    // All decisions share a single deadline. Screen permission never implies sound.
     let deadline = tokio::time::Instant::now() + DESKTOP_DECISION_TIMEOUT;
-    let id = super::super::new_local_prompt_id();
-    let (decision_tx, decision) = oneshot::channel();
-    state
-        .ui_tx
-        .try_send(super::super::UiEvent::ScreenSharingPrompt {
-            connection_id: id.clone(),
-            sender_device_id: peer.device_id.clone(),
-            decision_tx,
-        })
-        .map_err(|_| "screen permission UI is unavailable")?;
-    let result = super::super::await_local_binary_approval(
-        decision,
-        Some(stopped),
-        &state.runtime_settings,
-        deadline,
-    )
-    .await;
-    let _ = state
-        .ui_tx
-        .try_send(super::super::UiEvent::ScreenSharingDismissed { connection_id: id });
-    if *stopped.borrow() || !result? {
-        return Ok(ScreenApproval::Declined);
+    let sound = config.audio_redirection_enabled == Some(true);
+    for &system_audio in if sound {
+        &[false, true][..]
+    } else {
+        &[false][..]
+    } {
+        let id = super::super::new_local_prompt_id();
+        let (decision_tx, decision) = oneshot::channel();
+        state
+            .ui_tx
+            .try_send(super::super::UiEvent::ScreenSharingPrompt {
+                connection_id: id.clone(),
+                system_audio,
+                sender_device_id: peer.device_id.clone(),
+                decision_tx,
+            })
+            .map_err(|_| "screen permission UI is unavailable")?;
+        let result = super::super::await_local_binary_approval(
+            decision,
+            Some(&mut *stopped),
+            &state.runtime_settings,
+            deadline,
+        )
+        .await;
+        let _ = state
+            .ui_tx
+            .try_send(super::super::UiEvent::ScreenSharingDismissed { connection_id: id });
+        if *stopped.borrow() || !result? {
+            return Ok(ScreenApproval::Declined);
+        }
     }
     if input {
         let id = super::super::new_local_prompt_id();
@@ -691,6 +752,7 @@ async fn approve(
     Ok(ScreenApproval::View)
 }
 struct WorkerControl {
+    invitation: Invitation,
     inputs: mpsc::Receiver<InputRequest>,
     stopped: watch::Receiver<bool>,
     activated: watch::Receiver<bool>,
@@ -726,7 +788,7 @@ async fn run_host(
         &mut control.stopped,
         approval,
         #[cfg(feature = "audio")]
-        media,
+        (media, control.invitation.audio.clone()),
     )
     .await;
     let (mut resources, first) = match preparation {
@@ -760,7 +822,7 @@ async fn prepare(
     state: &super::super::WebRtcSessionState,
     stopped: &mut watch::Receiver<bool>,
     approval: ScreenApproval,
-    #[cfg(feature = "audio")] media: MediaAccess,
+    #[cfg(feature = "audio")] media: (MediaAccess, Option<watch::Receiver<()>>),
 ) -> Result<(Resources, CapturedFrame), String> {
     super::super::exact_trusted_webrtc_peer(handle, state).await?;
     let input_allowed = approval == ScreenApproval::Control;
@@ -777,7 +839,11 @@ async fn prepare(
     #[cfg(feature = "audio")]
     let configured = async {
         if config.audio_redirection_enabled == Some(true) {
-            if !settings.remote_desktop.audio_redirection {
+            let (media, permission) = media;
+            let permission = permission.ok_or("no system audio invitation")?;
+            if !settings.remote_desktop.allows_desktop_audio()
+                || !matches!(permission.has_changed(), Ok(false))
+            {
                 return Err("system audio permission is disabled".into());
             }
             let lease = tokio::select! { biased;
@@ -798,10 +864,11 @@ async fn prepare(
                 (&lease.endpoint).into(),
                 role,
             );
-            let audio = skybridge_core::media::AudioSessionRuntime::start(
+            let audio = skybridge_core::media::AudioSessionRuntime::start_with_permission(
                 audio_config,
                 keys,
                 skybridge_core::media::AudioFlow::SendSystemAudio,
+                permission,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -821,7 +888,7 @@ async fn prepare(
 }
 
 // Both approved carriers use the same capture session, pixel limits, physical
-// input owner, video policy and explicit cleanup. Only WebRTC can bind SBMA.
+// input owner, video policy and explicit cleanup. Each carrier owns its audio binding.
 async fn prepare_capture(
     config: &StreamConfigurationWire,
     settings: &crate::AppSettings,
@@ -1085,7 +1152,10 @@ async fn host_loop(
     mut control: WorkerControl,
 ) -> Result<(), String> {
     while !*control.activated.borrow() {
-        if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) {
+        if *control.stopped.borrow()
+            || state.closed.load(Ordering::Acquire)
+            || !control.invitation.current()
+        {
             return Ok(());
         }
         tokio::select! { biased; _ = control.stopped.changed() => return Ok(()), changed = control.activated.changed() => { if changed.is_err() { return Ok(()); } } }
@@ -1100,7 +1170,10 @@ async fn host_loop(
     let mut policy = tokio::time::interval(Duration::from_millis(100));
     policy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) {
+        if *control.stopped.borrow()
+            || state.closed.load(Ordering::Acquire)
+            || !control.invitation.current()
+        {
             return Ok(());
         }
         tokio::select! { biased;
@@ -1109,17 +1182,24 @@ async fn host_loop(
                 super::super::exact_trusted_webrtc_peer(handle,state).await?;
                 let settings = state.runtime_settings.require_current()?;
                 let role=if resources.input.is_some(){ScreenApproval::Control}else{ScreenApproval::View};
+                if !control.invitation.current() { return Ok(()); }
                 if !still_allowed(&settings,config,role) { return Err("host permission was revoked".into()); }
                 video_policy = settings.remote_desktop;
                 #[cfg(feature="audio")]
                 if let Some((audio,transcript)) = resources.audio.as_ref() {
-                    if !video_policy.audio_redirection || !handle.media_binding_is_current(transcript).await { return Err("host audio authority was revoked or replaced".into()); }
-                    if let skybridge_core::media::AudioRuntimeState::Failed(reason) = audio.state() { return Err(reason); }
+                    if !video_policy.allows_desktop_audio() || !handle.media_binding_is_current(transcript).await { return Err("host audio authority was revoked or replaced".into()); }
+                    use skybridge_core::media::AudioRuntimeState;
+                    match audio.state() {
+                        AudioRuntimeState::Running | AudioRuntimeState::Prepared => {}
+                        AudioRuntimeState::Stopped if !control.invitation.current() => return Ok(()),
+                        AudioRuntimeState::Stopped => return Err("system audio stopped unexpectedly".into()),
+                        AudioRuntimeState::Failed(reason) => return Err(reason),
+                    }
                 }
             }
             Some(request) = control.inputs.recv() => {
                 super::super::exact_trusted_webrtc_peer(handle,state).await?;
-                if !state.runtime_settings.require_current()?.remote_desktop.allow_control { return Err("input permission was revoked".into()); }
+                if !control.invitation.current() || !still_allowed(&state.runtime_settings.require_current()?, config, ScreenApproval::Control) { return Err("input permission was revoked".into()); }
                 if request.reply.is_closed() { return Err("input request expired before application".into()); }
                 let result = resources.input(request.event, config.keyboard_code_namespace.as_deref()).await;
                 let _ = request.reply.send(result.clone()); result?;
@@ -1127,7 +1207,7 @@ async fn host_loop(
             frame = async { match pending.take() { Some(frame) => Some(frame), None => resources.frames.recv().await } } => {
                 let frame = frame.ok_or("capture frame stream ended unexpectedly")?;
                 let Some(payload) = encode_capture(resources,frame,config,&video_policy,&mut pacing).await? else{continue;};
-                if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) { return Ok(()); }
+                if *control.stopped.borrow() || state.closed.load(Ordering::Acquire) || !control.invitation.current() { return Ok(()); }
                 let role=if resources.input.is_some(){ScreenApproval::Control}else{ScreenApproval::View};
                 if !state.runtime_settings.inspect_current(|settings| still_allowed(settings,config,role))? {
                     return Err("sharing permission changed during frame preparation".into());
@@ -1163,6 +1243,41 @@ mod video_size_tests {
         let json = serde_json::to_value(&ack).unwrap();
         assert!(json.get("keyboardCodeNamespace").is_none());
         assert_eq!(json["controlAccess"]["role"], "observer");
+    }
+
+    #[test]
+    fn screen_and_audio_consent_are_separate_and_never_revive_after_udp_withdrawal() {
+        let mut settings = crate::AppSettings::default();
+        let mut request = StreamConfigurationWire::viewer(30, false, 100.);
+        settings.remote_desktop.require_confirmation = false;
+        settings.remote_desktop.allow_screen_sharing = true;
+        assert!(!requires_confirmation(&settings, &request));
+        request.audio_redirection_enabled = Some(true);
+        assert!(requires_confirmation(&settings, &request));
+        assert!(!still_allowed(&settings, &request, ScreenApproval::View));
+        let live = crate::RuntimeSettings::new(settings.clone());
+        assert!(Invitation::new(&live, true).is_err());
+        settings.remote_desktop.audio_redirection = true;
+        live.publish_valid(settings.clone()).unwrap();
+        let video = Invitation::new(&live, false).unwrap();
+        assert!(video.current());
+        if cfg!(feature = "audio") {
+            let sound = Invitation::new(&live, true).unwrap();
+            assert!(sound.current());
+            settings.remote_desktop.audio_redirection = false;
+            live.publish_valid(settings.clone()).unwrap();
+            settings.remote_desktop.audio_redirection = true;
+            live.publish_valid(settings.clone()).unwrap();
+            assert!(!sound.current() && video.current());
+        }
+        settings.remote_desktop.enable_udp_transport = false;
+        live.publish_valid(settings.clone()).unwrap();
+        assert!(Invitation::new(&live, false).is_err());
+        assert!(!still_allowed(&settings, &request, ScreenApproval::View));
+        settings.remote_desktop.enable_udp_transport = true;
+        live.publish_valid(settings).unwrap();
+        assert!(!video.current());
+        assert!(Invitation::new(&live, false).unwrap().current());
     }
 
     #[test]

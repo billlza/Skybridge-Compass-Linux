@@ -241,6 +241,20 @@ impl Controller {
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 12);
         fields.append(&select);
         fields.append(&clipboard);
+        let sound = gtk::CheckButton::with_label(tr(
+            "请求对方的系统声音",
+            "Request system audio from the host",
+            "相手のシステム音声を要求",
+        ));
+        sound.set_sensitive(Sound::available(&settings));
+        if !Sound::available(&settings) {
+            sound.set_tooltip_text(Some(tr(
+                "请先在远程桌面设置中启用音频重定向",
+                "Enable audio redirection in remote desktop settings first",
+                "先に設定で音声転送を有効にしてください",
+            )));
+        }
+        fields.append(&sound);
         let dialog=adw::AlertDialog::builder()
             .heading(tr("查看已配对设备","View a paired desktop","ペアリング済みの画面を表示"))
             .body(tr("仅可连接已核验的设备。对方会看到你的账号和设备名称，并决定是否允许查看或控制。",
@@ -287,6 +301,7 @@ impl Controller {
             address: *address,
             identity,
             clipboard: clipboard.is_active(),
+            sound: sound.is_active(),
         });
         Ok(())
     }

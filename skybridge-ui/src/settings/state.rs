@@ -1051,6 +1051,10 @@ pub struct RemoteDesktopSettings {
     /// rather than something a remote peer can switch on by asking for it.
     #[serde(default)]
     pub audio_redirection: bool,
+    /// UDP permission for WebRTC screen publication and desktop audio.
+    /// Does not grant recording, remote control or file transfer by itself.
+    #[serde(default = "default_remote_udp")]
+    pub enable_udp_transport: bool,
     /// Audio profile requested when audio redirection is enabled.
     #[serde(default = "default_audio_mode")]
     pub audio_mode: AudioMode,
@@ -1062,6 +1066,10 @@ pub struct RemoteDesktopSettings {
     pub allow_control: bool,
     /// Require confirmation for remote access
     pub require_confirmation: bool,
+}
+
+fn default_remote_udp() -> bool {
+    true
 }
 
 fn remote_files_enabled_by_default() -> bool {
@@ -1100,6 +1108,7 @@ impl Default for RemoteDesktopSettings {
             capture_audio: false,
             audio_redirection: false,
             audio_mode: default_audio_mode(),
+            enable_udp_transport: default_remote_udp(),
             allow_screen_sharing: false,
             allow_control: false,
             require_confirmation: true,
@@ -1108,6 +1117,16 @@ impl Default for RemoteDesktopSettings {
 }
 
 impl RemoteDesktopSettings {
+    /// Effective transport and audio preferences, before per-viewer consent.
+    pub fn allows_desktop_audio(&self) -> bool {
+        self.enable_udp_transport && self.audio_redirection
+    }
+
+    /// A direct LAN screen uses TCP and has its own invitation and approval.
+    pub fn allows_webrtc_screen(&self) -> bool {
+        self.enable_udp_transport && self.allow_screen_sharing
+    }
+
     /// Apply a complete user-selected profile in one settings update. Session grants are independent.
     pub fn apply_video_profile(&mut self, profile: &str) -> Result<(), &'static str> {
         use VideoResolution::{FiveK, FullHd, UltraHd};
@@ -2453,6 +2472,8 @@ mod tests {
         let settings: RemoteDesktopSettings =
             serde_json::from_value(legacy).expect("legacy settings must load");
 
+        assert!(settings.enable_udp_transport);
+        assert!(!settings.allows_desktop_audio() && !settings.allows_webrtc_screen());
         assert!(!settings.audio_redirection);
         assert_eq!(settings.audio_mode, AudioMode::LowLatency);
         assert!(!settings.allow_screen_sharing);

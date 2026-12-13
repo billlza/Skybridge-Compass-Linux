@@ -384,7 +384,25 @@ pub(crate) fn install_ui(
         stop.set_sensitive(entry.is_some());
         if let Some(entry) = entry {
             let snapshot = entry.snapshot.lock().clone();
-            status.set_text(&snapshot.status);
+            if let Some(receiving) = snapshot.receiving_audio.filter(|_| snapshot.viewing) {
+                use skybridge_ui::utils::localized_text as tr;
+                let sound = if receiving {
+                    tr(
+                        "正在接收系统声音",
+                        "Receiving system audio",
+                        "システム音声を受信中",
+                    )
+                } else {
+                    tr(
+                        "等待对方的系统声音",
+                        "Waiting for system audio",
+                        "システム音声を待機中",
+                    )
+                };
+                status.set_text(&format!("{} · {sound}", snapshot.status));
+            } else {
+                status.set_text(&snapshot.status);
+            }
             status_action.set_state(
                 &(if snapshot.viewing {
                     "viewing"

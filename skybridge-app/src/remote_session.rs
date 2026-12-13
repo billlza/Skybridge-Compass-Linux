@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 #[derive(Default, Clone)]
 pub(super) struct Snapshot {
     pub status: String,
+    pub receiving_audio: Option<bool>,
     pub viewing: bool,
     pub keyboard: bool,
     pub clipboard: bool,
@@ -334,6 +335,14 @@ impl SessionRemote {
                 if clipboard && !clipboard_allowed(&settings) {
                     return Err("clipboard synchronization is disabled in settings".into());
                 }
+                if audio
+                    && (!cfg!(feature = "audio") || !settings.remote_desktop.allows_desktop_audio())
+                {
+                    return Err(
+                        "this session requires audio support and permission for UDP system sound"
+                            .into(),
+                    );
+                }
                 if self.committed.is_some() {
                     self.stop(handle).await?;
                 }
@@ -612,6 +621,7 @@ impl SessionRemote {
         }
         let mut snapshot = self.entry.snapshot.lock();
         snapshot.viewing = false;
+        snapshot.receiving_audio = None;
         snapshot.keyboard = false;
         snapshot.clipboard = false;
         snapshot.status = "远程屏幕已停止".into();

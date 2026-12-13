@@ -24,6 +24,7 @@ enum Health {
 
 /// One explicitly enabled output-monitor stream with bounded PCM storage.
 pub struct SystemAudioCapture {
+    requested: Arc<AtomicBool>,
     frames: Arc<ArrayQueue<[u8; FRAME_BYTES]>>,
     drops: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -43,6 +44,8 @@ impl SystemAudioCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let (health_tx, health) = watch::channel(Health::Starting);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let requested = Arc::new(AtomicBool::new(false));
+        let worker_requested = requested.clone();
         let worker_frames = frames.clone();
         let worker_drops = drops.clone();
         let worker_stop = stop.clone();
@@ -51,6 +54,7 @@ impl SystemAudioCapture {
             .spawn(move || {
                 let result = capture_loop(
                     worker_frames,
+                    worker_requested,
                     worker_drops,
                     worker_stop,
                     ready_tx,
@@ -64,6 +68,7 @@ impl SystemAudioCapture {
             })
             .map_err(|error| failure(&format!("monitor worker could not start: {error}")))?;
         let mut capture = Self {
+            requested,
             frames,
             drops,
             stop,
@@ -89,6 +94,8 @@ impl SystemAudioCapture {
 
     /// Read captured audio, failing explicitly if the native stream stops.
     pub async fn next_frame(&mut self) -> Result<Vec<u8>, AudioDeviceError> {
+        // The media worker starts polling only after the desktop acknowledgement.
+        self.requested.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             match self.health.borrow().clone() {
@@ -165,6 +172,8 @@ fn failure(message: &str) -> AudioDeviceError {
 }
 
 struct CaptureData {
+    requested: Arc<AtomicBool>,
+    admitting: bool,
     frames: Arc<ArrayQueue<[u8; FRAME_BYTES]>>,
     drops: Arc<AtomicU64>,
     pending: [u8; FRAME_BYTES],
@@ -175,6 +184,7 @@ struct CaptureData {
 
 fn capture_loop(
     frames: Arc<ArrayQueue<[u8; FRAME_BYTES]>>,
+    requested: Arc<AtomicBool>,
     drops: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     ready: oneshot::Sender<Result<(), String>>,
@@ -202,6 +212,8 @@ fn capture_loop(
     let format_ready = Arc::new(AtomicBool::new(false));
     let malformed = Arc::new(AtomicBool::new(false));
     let data = CaptureData {
+        requested,
+        admitting: false,
         frames,
         drops,
         pending: [0; FRAME_BYTES],
@@ -237,6 +249,13 @@ fn capture_loop(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
+            if !data.admitting {
+                // PipeWire can deliver buffers while we are only checking readiness.
+                // Do not retain them. Discard the boundary buffer as well because it
+                // may straddle the first read request.
+                data.admitting = data.requested.load(Ordering::Acquire);
+                return;
+            }
             let planes = buffer.datas_mut();
             if planes.len() != 1 {
                 data.malformed.store(true, Ordering::Release);

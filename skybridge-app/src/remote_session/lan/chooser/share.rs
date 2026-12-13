@@ -504,11 +504,7 @@ impl Controller {
             tokio::select! {
                 response=&mut result=>{
                     if !self.current_account(generation) || entry.closed.load(Ordering::Acquire) || *entry.local_departure.borrow(){return;}
-                    let decision=match response.as_str(){
-                        "view"=>Decision::View,
-                        "control" if prompt.allow_input=>Decision::Control,
-                        _=>Decision::Deny,
-                    };
+                    let decision=share_decision(&prompt, &dialog, response.as_str());
                     if prompt.reply.send(decision).is_err(){
                         entry.snapshot.lock().status=tr("请求已过期","Request expired","要求が期限切れになりました").into();
                     }
@@ -522,6 +518,24 @@ impl Controller {
                 }
             }
         }
+    }
+}
+
+fn share_decision(prompt: &Prompt, dialog: &adw::AlertDialog, choice: &str) -> Decision {
+    if prompt.sound
+        && !dialog
+            .extra_child()
+            .and_downcast::<gtk::CheckButton>()
+            .is_some_and(|button| button.is_active())
+    {
+        return Decision::Deny;
+    }
+    match (choice, prompt.sound) {
+        ("view", false) => Decision::View,
+        ("view", true) => Decision::ViewWithSound,
+        ("control", false) if prompt.allow_input => Decision::Control,
+        ("control", true) if prompt.allow_input => Decision::ControlWithSound,
+        _ => Decision::Deny,
     }
 }
 
@@ -565,6 +579,29 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
         dialog.add_response("control", allow);
         dialog.set_response_appearance("control", adw::ResponseAppearance::Destructive);
     }
+    if prompt.sound {
+        // No default selection. The same explicit choice is required for
+        // viewing and for controlling. Decline remains available throughout.
+        let audio = gtk::CheckButton::with_label(tr(
+            "同时共享系统声音（不含麦克风）",
+            "Also share system audio (excludes microphone)",
+            "システム音声も共有する（マイクを除く）",
+        ));
+        dialog.set_extra_child(Some(&audio));
+        dialog.set_response_enabled("view", false);
+        if prompt.allow_input {
+            dialog.set_response_enabled("control", false);
+        }
+        let weak = dialog.downgrade();
+        audio.connect_toggled(move |item| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.set_response_enabled("view", item.is_active());
+                if dialog.has_response("control") {
+                    dialog.set_response_enabled("control", item.is_active());
+                }
+            }
+        });
+    }
     dialog.set_close_response("deny");
     dialog.set_default_response(Some("deny"));
     dialog
@@ -572,9 +609,41 @@ fn consent_dialog(prompt: &Prompt, peer: &str, id: &str, fp: &str) -> adw::Alert
 
 #[cfg(test)]
 pub(in crate::remote_session::lan) fn check_consent_dialog() {
+    for allow_input in [false, true] {
+        let (reply, _rx) = oneshot::channel();
+        let prompt = Prompt {
+            sound: true,
+            clipboard: false,
+            allow_input,
+            reply,
+        };
+        let dialog = consent_dialog(&prompt, "Guest", "paired-id", &"a".repeat(64));
+        let sound = dialog
+            .extra_child()
+            .and_downcast::<gtk::CheckButton>()
+            .unwrap();
+        assert!(!sound.is_active() && !dialog.is_response_enabled("view"));
+        assert!(share_decision(&prompt, &dialog, "view") == Decision::Deny);
+        assert!(share_decision(&prompt, &dialog, "control") == Decision::Deny);
+        sound.set_active(true);
+        assert!(dialog.is_response_enabled("view"));
+        assert!(share_decision(&prompt, &dialog, "view") == Decision::ViewWithSound);
+        assert!(
+            share_decision(&prompt, &dialog, "control")
+                == if allow_input {
+                    Decision::ControlWithSound
+                } else {
+                    Decision::Deny
+                }
+        );
+        sound.set_active(false);
+        assert!(!dialog.is_response_enabled("view") && dialog.is_response_enabled("deny"));
+        assert!(share_decision(&prompt, &dialog, "view") == Decision::Deny);
+    }
     for (clipboard, allow_input) in [(false, false), (false, true), (true, false), (true, true)] {
         let (reply, _rx) = oneshot::channel();
         let prompt = Prompt {
+            sound: false,
             clipboard,
             allow_input,
             reply,

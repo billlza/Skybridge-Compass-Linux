@@ -26,6 +26,7 @@ pub(super) struct Invite {
 
 pub(super) struct Prompt {
     pub clipboard: bool,
+    pub sound: bool,
     pub allow_input: bool,
     pub reply: oneshot::Sender<Decision>,
 }
@@ -35,6 +36,18 @@ pub(super) enum Decision {
     Deny,
     View,
     Control,
+    ViewWithSound,
+    ControlWithSound,
+}
+
+impl Decision {
+    fn includes_sound(self) -> bool {
+        matches!(self, Self::ViewWithSound | Self::ControlWithSound)
+    }
+
+    fn control(self) -> bool {
+        matches!(self, Self::Control | Self::ControlWithSound)
+    }
 }
 
 #[derive(Deserialize, PartialEq, Clone)]
@@ -124,13 +137,23 @@ impl Request {
         {
             return Err("this desktop requires managed access, a valid transaction and H.264 video on the primary display".into());
         }
-        if c.audio_redirection_enabled == Some(true)
-            || c.native_audio_track_enabled == Some(true)
-            || c.media_audio_endpoint.is_some()
-            || !matches!(c.audio_transport.as_deref(), None | Some("disabled"))
+        if c.native_audio_track_enabled == Some(true)
             || c.compatibility_audio_fallback_enabled == Some(true)
         {
-            return Err("request the LAN desktop without system sound".into());
+            return Err("unsupported desktop audio path".into());
+        }
+        if c.audio_redirection_enabled == Some(true) {
+            if !cfg!(feature = "audio")
+                || c.media_audio_endpoint.is_none()
+                || c.audio_transport.as_deref()
+                    != Some(skybridge_core::media::AUDIO_TRANSPORT_PQC_V1)
+            {
+                return Err("system audio requires an authenticated direct audio path".into());
+            }
+        } else if c.media_audio_endpoint.is_some()
+            || !matches!(c.audio_transport.as_deref(), None | Some("disabled"))
+        {
+            return Err("a silent desktop cannot negotiate an audio destination".into());
         }
         match (c.width, c.height) {
             (None, None) => {}
@@ -320,18 +343,31 @@ impl Sharing {
             }
         };
         let request = Request::decode(first, &socket)?;
-        if let Err(error) = request.validate() {
-            return both(
+        let requested_sound = request.stream.audio_redirection_enabled == Some(true);
+        let admission = request.validate().and_then(|()| {
+            #[cfg(feature = "audio")]
+            if requested_sound {
+                socket
+                    .validate_audio_request(&request.stream)
+                    .map_err(|e| e.to_string())?;
+            }
+            Sound::new(&self.backend.settings, requested_sound)
+        });
+        let mut sound = match admission {
+            Ok(sound) => sound,
+            Err(error) => {
+                return both(
                 Err(error),
                 request
                     .refuse(
                         &mut socket,
                         "unsupported-configuration",
-                        "Request H.264 on the primary display without system sound.",
+                        "Check the primary display, H.264 and both devices’ desktop audio permissions.",
                     )
                     .await,
             );
-        }
+            }
+        };
         let mut ticket = match self
             .backend
             .registry
@@ -361,6 +397,7 @@ impl Sharing {
             .ok_or("this invitation has already been used")?
             .send(Prompt {
                 clipboard,
+                sound: requested_sound,
                 allow_input,
                 reply: tx,
             })
@@ -377,6 +414,9 @@ impl Sharing {
                 _ = watch.tick() => {
                     self.enabled()?;
                     socket.require_current().map_err(|e|e.to_string())?;
+                    if !sound.permitted() {
+                        return request.refuse(&mut socket, "permission-revoked", "Audio permission was withdrawn.").await;
+                    }
                 }
                 early = socket.receive(false) => {
                     early.map_err(|e|e.to_string())?;
@@ -385,7 +425,7 @@ impl Sharing {
                 received = &mut rx => break received.map_err(|_| "approval was interrupted")?,
             }
         };
-        if decision == Decision::Deny {
+        if decision == Decision::Deny || decision.includes_sound() != requested_sound {
             return request
                 .refuse(
                     &mut socket,
@@ -397,7 +437,8 @@ impl Sharing {
         self.enabled()?;
         socket.require_current().map_err(|e| e.to_string())?;
         let settings = self.backend.settings.require_current()?;
-        let approved = decision == Decision::Control;
+        sound.check()?;
+        let approved = decision.control();
         if approved && (!allow_input || !can_control(&settings, clipboard)) {
             return Err("the requested control permission is no longer available".into());
         }
@@ -423,8 +464,30 @@ impl Sharing {
                 );
             }
         };
+        let prepare_sound = async {
+            self.enabled()?;
+            socket.require_current().map_err(|e| e.to_string())?;
+            sound.prepare_host(&mut socket, &request.stream).await
+        }
+        .await;
+        if let Err(error) = prepare_sound {
+            let result = both(Err(error), sound.close().await);
+            let result = both(result, media.close().await);
+            ticket.retire(media.input_released());
+            return both(
+                result,
+                request
+                    .refuse(
+                        &mut socket,
+                        "audio-device-unavailable",
+                        "Could not prepare the approved system output monitor.",
+                    )
+                    .await,
+            );
+        }
         let mut session = Active {
             sharing: self,
+            sound: &sound,
             request,
             grant,
             media: &mut media,
@@ -452,6 +515,7 @@ impl Sharing {
             None
         };
         self.entry.closed.store(true, Ordering::Release);
+        result = both(result, sound.close().await);
         result = both(result, media.close().await);
         ticket.retire(media.input_released());
         if let Some(end) = end {
@@ -485,6 +549,7 @@ fn capture_failed(error: String) -> Failure {
 
 struct Active<'a> {
     sharing: &'a mut Sharing,
+    sound: &'a Sound,
     request: Request,
     grant: GrantReceipt,
     media: &'a mut DesktopMedia,
@@ -506,6 +571,7 @@ impl Active<'_> {
     fn enabled(&self) -> Result<bool, String> {
         self.sharing.backend.settings.inspect_current(|settings| {
             require_sharing(settings, &self.sharing.hostname).is_ok()
+                && self.sound.permitted()
                 && (!self.approved
                     || can_control(settings, self.request.stream.clipboard_sync_enabled))
         })
@@ -615,6 +681,16 @@ impl Active<'_> {
                 "画面を共有中 · 閲覧のみ",
             )
         };
+        let with_audio;
+        let status = if self.request.stream.audio_redirection_enabled == Some(true) {
+            with_audio = format!(
+                "{status} · {}",
+                tr("系统声音", "System audio", "システム音声")
+            );
+            with_audio.as_str()
+        } else {
+            status
+        };
         let entry = &self.sharing.entry;
         self.ticket
             .publish(self.lease.is_some(), revision, status)?;
@@ -705,6 +781,7 @@ impl Active<'_> {
                 _=self.sharing.stop.changed()=>return Ok(EndReason::UserStopped),
                 _=policy.tick()=>{
                     let revision=self.socket.require_current()?;
+                    self.sound.check().map_err(capture_failed)?;
                     if self.committed{entry.snapshot.lock().revision=revision;}
                     if deadline.is_some_and(|d|Instant::now()>d){
                         return Err(capture_failed("there was no first video frame".into()));
@@ -758,6 +835,9 @@ impl Active<'_> {
                         let revision=self.socket.require_current()?;
                         self.socket.notify(DesktopNotification::StreamConfigurationAck,&self.grant,None).await?;
                         self.committed=true;
+                        if !self.enabled()?{return Ok(EndReason::PermissionRevoked);}
+                        self.socket.require_current()?;
+                        self.sound.activate().map_err(capture_failed)?;
                         deadline=None;
                         self.publish(revision)?;
                     }

@@ -134,6 +134,8 @@ pub enum SettingsChange {
     VideoFramerate(u32),
     ClipboardSync(bool),
     AudioRedirection(bool),
+    DesktopUdpTransport(bool),
+    RemoteAudioMode(skybridge_core::media::AudioMode),
     ScreenSharing(bool),
     RemoteControl(bool),
 }
@@ -356,6 +358,8 @@ impl SettingsChange {
                     require_confirmation: remote.require_confirmation,
                     capture_audio: remote.capture_audio,
                     audio_redirection: remote.audio_redirection,
+                    enable_udp_transport: remote.enable_udp_transport,
+                    audio_mode: remote.audio_mode,
                     ..Default::default()
                 };
             }
@@ -431,6 +435,8 @@ impl SettingsChange {
             Self::VideoBitrate(v) => settings.remote_desktop.bitrate_mbps = *v,
             Self::VideoFramerate(v) => settings.remote_desktop.framerate = *v,
             Self::AudioRedirection(v) => settings.remote_desktop.audio_redirection = *v,
+            Self::DesktopUdpTransport(v) => settings.remote_desktop.enable_udp_transport = *v,
+            Self::RemoteAudioMode(v) => settings.remote_desktop.audio_mode = *v,
             Self::ScreenSharing(v) => settings.remote_desktop.allow_screen_sharing = *v,
             Self::RemoteControl(v) => settings.remote_desktop.allow_control = *v,
             Self::ClipboardSync(v) => {
@@ -2183,6 +2189,27 @@ pub(super) fn build(
         handler,
         &status,
     );
+    let audio_title = tr("系统声音模式", "System audio mode", "システム音声モード");
+    let audio_row = adw::ActionRow::builder().title(audio_title).build();
+    let audio_picker = preference_picker(
+        audio_title,
+        settings.remote_desktop.audio_mode,
+        vec![
+            (
+                skybridge_core::media::AudioMode::LowLatency,
+                tr("低延迟", "Low latency", "低遅延").into(),
+            ),
+            (
+                skybridge_core::media::AudioMode::HighFidelity,
+                tr("高保真", "High fidelity", "高音質").into(),
+            ),
+        ],
+        SettingsChange::RemoteAudioMode,
+        handler,
+        &status,
+    );
+    audio_row.add_suffix(&audio_picker);
+    g.add(&audio_row);
     toggle(
         &g,
         tr(
@@ -2210,6 +2237,18 @@ pub(super) fn build(
     let net = group(
         &remote,
         tr("网络优化", "Network optimization", "ネットワーク最適化"),
+    );
+    toggle(
+        &net,
+        tr(
+            "允许 WebRTC 屏幕共享和远程声音使用 UDP",
+            "Allow UDP for WebRTC screen sharing and remote audio",
+            "WebRTC 画面共有とリモート音声で UDP を許可",
+        ),
+        settings.remote_desktop.enable_udp_transport,
+        SettingsChange::DesktopUdpTransport,
+        handler,
+        &status,
     );
     toggle(
         &net,
@@ -3017,6 +3056,35 @@ fn build_monitor_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn udp_is_independent_of_local_sharing_files_and_the_saved_audio_profile() {
+        use skybridge_core::media::AudioMode;
+        let mut settings = AppSettings::default();
+        let files = settings.allows_webrtc_files();
+        for change in [
+            SettingsChange::AudioRedirection(true),
+            SettingsChange::RemoteAudioMode(AudioMode::HighFidelity),
+            SettingsChange::ScreenSharing(true),
+        ] {
+            change.apply(&mut settings).unwrap();
+        }
+        assert!(settings.remote_desktop.allows_desktop_audio());
+        assert!(settings.remote_desktop.allows_webrtc_screen());
+        SettingsChange::DesktopUdpTransport(false)
+            .apply(&mut settings)
+            .unwrap();
+        SettingsChange::ResetRemotePreferences
+            .apply(&mut settings)
+            .unwrap();
+        let saved: crate::RemoteDesktopSettings =
+            serde_json::from_value(serde_json::to_value(&settings.remote_desktop).unwrap())
+                .unwrap();
+        assert!(!saved.allows_webrtc_screen() && !saved.allows_desktop_audio());
+        assert!(saved.allow_screen_sharing && saved.audio_redirection);
+        assert_eq!(saved.audio_mode, AudioMode::HighFidelity);
+        assert_eq!(settings.allows_webrtc_files(), files);
+    }
+
     #[test]
     fn webrtc_choices_keep_a_saved_requirement_visible_without_recommending_an_unavailable_suite() {
         use crate::WebRtcPqcSuite::*;

@@ -20,6 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod access;
 mod chooser;
+mod sound;
+use sound::Sound;
 #[cfg(target_os = "linux")]
 mod sharing;
 #[cfg(test)]
@@ -44,6 +46,7 @@ struct Selection {
     address: SocketAddr,
     identity: RemoteControlSecurityIdentityWire,
     clipboard: bool,
+    sound: bool,
 }
 
 #[derive(Serialize)]
@@ -92,6 +95,9 @@ fn request(
     settings: &AppSettings,
     selection: &Selection,
 ) -> Result<StreamConfigurationWire, String> {
+    if selection.sound && !Sound::available(settings) {
+        return Err("this profile cannot request desktop sound".into());
+    }
     if selection.identity.oversized_field().is_some() {
         return Err("the local account or device label exceeds the desktop protocol limit".into());
     }
@@ -177,8 +183,9 @@ impl Backend {
         let mut leave = entry.local_departure.subscribe();
         let mut worker = None;
         let mut end = None;
+        let mut sound = Sound::new(&self.settings, choice.sound)?;
         let view = async {
-            let config = self.current(&entry, choice.clipboard, |settings| {
+            let mut config = self.current(&entry, choice.clipboard, |settings| {
                 request(settings, &choice)
             })??;
             self.report(
@@ -190,11 +197,19 @@ impl Backend {
                     "ペアリングしたデスクトップを確認中",
                 ),
             )?;
-            let mut socket = self
-                .service
-                .open_paired_desktop(&choice.device, choice.address)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut socket = tokio::select! {
+                biased;
+                stopped=leave.wait_for(|stopped|*stopped)=>return stopped.map(|_|()).map_err(|_|"desktop owner retired".to_string()),
+                result=self.service.open_paired_desktop(&choice.device, choice.address)=>result.map_err(|e|e.to_string())?,
+            };
+            self.current(&entry, choice.clipboard, |_| ())?;
+            // Opening the native output is bounded. Keep ownership through
+            // startup so a simultaneous close can still join the worker.
+            sound.prepare_viewer(&mut socket, &mut config).await?;
+            if *leave.borrow() {
+                return Ok(());
+            }
+            socket.require_current().map_err(|e| e.to_string())?;
             self.current(&entry, choice.clipboard, |_| ())?;
             let label = format!(
                 "{} · {:?}",
@@ -216,22 +231,22 @@ impl Backend {
                 },
                 None,
             )?;
-            socket
-                .send_control(&data)
-                .await
-                .map_err(|e| e.to_string())?;
-            viewer.receive(&mut socket, commands, &mut worker).await?;
+            tokio::select! {
+                biased;
+                stopped=leave.wait_for(|stopped|*stopped)=>return stopped.map(|_|()).map_err(|_|"desktop owner retired".to_string()),
+                result=async {
+                    socket.send_control(&data).await.map_err(|e|e.to_string())?;
+                    viewer.receive(&mut socket, commands, &mut worker, &sound).await
+                } => result?,
+            }
             end = viewer.end;
             Ok::<(), String>(())
         };
-        let result = tokio::select! {
-            biased;
-            stopped=leave.wait_for(|stopped|*stopped)=>stopped.map(|_|()).map_err(|_|"desktop owner retired".to_string()),
-            result=view=>result,
-        };
+        let result = view.await;
         // Retire presentation, clipboard and input before joining the native
         // decoder. The socket has a single owner and is dropped on every exit.
         entry.closed.store(true, Ordering::Release);
+        let audio = sound.close().await;
         let shutdown = match worker {
             Some(decoder) => {
                 decoder
@@ -240,7 +255,7 @@ impl Backend {
             }
             None => Ok(()),
         };
-        let phase = if result.is_ok() && shutdown.is_ok() {
+        let phase = if result.is_ok() && shutdown.is_ok() && audio.is_ok() {
             ConnectionPhase::Disconnected
         } else {
             ConnectionPhase::Failed
@@ -274,7 +289,7 @@ impl Backend {
                 )
             },
         );
-        let failures: Vec<String> = [result, shutdown, status]
+        let failures: Vec<String> = [result, audio, shutdown, status]
             .into_iter()
             .filter_map(Result::err)
             .collect();
@@ -324,6 +339,7 @@ impl Viewer {
         socket: &mut PairedDesktop,
         mut commands: CommandReceiver,
         worker: &mut Option<RemoteJsonVideoWorker>,
+        sound: &Sound,
     ) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(77);
         let mut first_picture = None;
@@ -333,6 +349,10 @@ impl Viewer {
             tokio::select! {
                 _=tick.tick()=>{
                     self.revalidate(socket)?;
+                    sound.check()?;
+                    if self.access.acknowledged() {
+                        self.owner.snapshot.lock().receiving_audio = sound.receiving();
+                    }
                     if !self.access.acknowledged() && Instant::now()>=deadline{
                         return Err("the host did not approve and prepare the desktop in time".into());
                     }
@@ -353,6 +373,7 @@ impl Viewer {
                         DesktopPacket::Control{counter,kind,bytes,lease}=>{
                             if !self.notice(socket.trust_revision(),counter,kind,&bytes,lease).await?{return Ok(());}
                             if self.access.acknowledged() && first_picture.is_none(){
+                                sound.activate()?;
                                 first_picture=Some(Instant::now()+Duration::from_secs(15));
                             }
                         },

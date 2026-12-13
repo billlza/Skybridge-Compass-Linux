@@ -513,8 +513,17 @@ fn playback_loop(
         .ok_or("no default audio output device")?;
     let name = describe(&device, "unknown output");
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
-    let (config, format, channels) =
+    let (mut config, format, channels) =
         resolve_config(&supported, &profile, "output", &name).map_err(|e| e.to_string())?;
+    // Request two callbacks per packet within the advertised device range.
+    // Retain the device period when its constraints are unknown.
+    if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
+        if min > max || max == 0 {
+            return Err("invalid playback period limits".into());
+        }
+        config.buffer_size =
+            cpal::BufferSize::Fixed(((profile.samples_per_channel() / 2) as u32).clamp(min, max));
+    }
     if channels == 0 || channels > 32 {
         return Err("unsupported output channel layout".into());
     }
@@ -522,6 +531,11 @@ fn playback_loop(
     let error_callback = move |e: cpal::Error| {
         *callback_error.lock() = Some(e.to_string());
     };
+    // A device period need not be a multiple of a 20 ms Opus packet. Keep
+    // the stream prepared during approval, then prime with three full packets
+    // before starting its native clock. Nothing is consumed during preparation.
+    let ready_queue = Arc::clone(&queue);
+    let initial_frames = profile.samples_per_channel() * 3;
     let fill = move |mut output: PlaybackBuffer<'_>| {
         let mut shortage = false;
         for index in 0..output.len() / channels {
@@ -558,10 +572,12 @@ fn playback_loop(
         _ => return Err("unsupported output sample format".into()),
     }
     .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
     if ready.send(name).is_err() {
         return Ok(());
     }
+    let mut started = false;
+    let mut first_packet = None;
+    let prime_limit = std::time::Duration::from_millis(u64::from(profile.frame_duration_ms) * 3);
     let result = loop {
         if let Some(reason) = error.lock().clone() {
             break Err(reason);
@@ -569,7 +585,20 @@ fn playback_loop(
         if stop.load(Ordering::Acquire) != 0 {
             break Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if !started && !ready_queue.is_empty() {
+            // A short notification may be the only packet until the next
+            // sound. Do not hold it indefinitely while waiting for pre-roll.
+            let since = first_packet.get_or_insert_with(std::time::Instant::now);
+            if ready_queue.len() >= initial_frames || since.elapsed() >= prime_limit {
+                stream.play().map_err(|e| e.to_string())?;
+                started = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(if started {
+            10
+        } else {
+            4
+        }));
     };
     drop(stream);
     result

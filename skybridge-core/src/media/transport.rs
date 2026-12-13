@@ -220,6 +220,26 @@ impl UdpMediaTransport {
         } else {
             "[::]:0".parse().expect("literal address parses")
         };
+        Self::connect_from(endpoint, bind_address, remote).await
+    }
+
+    /// A LAN sender must use the same local interface and numeric remote IP
+    /// as its authenticated TCP connection. No discovery or DNS lookup here.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn paired_sender(
+        mut local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<Self, MediaTransportError> {
+        local.set_port(0);
+        let endpoint = MediaEndpoint::direct(peer.ip().to_string(), peer.port());
+        Self::connect_from(endpoint, local, peer).await
+    }
+
+    async fn connect_from(
+        endpoint: MediaEndpoint,
+        bind_address: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<Self, MediaTransportError> {
         let socket = UdpSocket::bind(bind_address)
             .await
             .map_err(MediaTransportError::socket("bind"))?;

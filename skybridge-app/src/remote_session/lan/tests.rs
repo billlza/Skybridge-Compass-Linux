@@ -18,6 +18,7 @@ fn selection() -> Selection {
         device,
         address,
         clipboard: true,
+        sound: false,
         identity: RemoteControlSecurityIdentityWire {
             account_display_name: Some("Viewer".into()),
             nebula_id: None,

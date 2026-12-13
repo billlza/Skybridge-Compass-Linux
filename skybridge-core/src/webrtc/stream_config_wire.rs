@@ -294,7 +294,7 @@ impl StreamConfigurationWire {
             quality_preset: Some("balanced".into()),
             video_compression_level: None,
             adaptive_resolution_enabled: Some(true),
-            target_frame_rate: frame_rate.clamp(1, 60) as i32,
+            target_frame_rate: frame_rate.clamp(1, 120) as i32,
             key_frame_interval: 60,
             low_latency_mode: true,
             enable_hardware_acceleration: true,
@@ -910,6 +910,15 @@ mod tests {
         ack.audio_endpoint_present = false;
         ack.keyboard_code_namespace = None;
         assert_eq!(ack.validate_request(&config), Ok(false));
+    }
+
+    #[test]
+    fn viewer_preserves_the_requested_rate_through_the_desktop_limit() {
+        for (requested, expected) in [(0, 1), (30, 30), (60, 60), (90, 90), (120, 120), (121, 120)]
+        {
+            let request = StreamConfigurationWire::viewer(requested, false, 100.);
+            assert_eq!(request.target_frame_rate, expected);
+        }
     }
 
     #[test]
