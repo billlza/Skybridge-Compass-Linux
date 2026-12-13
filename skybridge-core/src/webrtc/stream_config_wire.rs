@@ -127,7 +127,7 @@ impl RemoteControlSecurityIdentityWire {
 /// Structurally identical to [`crate::media::transport::MediaEndpoint`]; kept
 /// separate so the control-channel schema and the transport type can evolve
 /// independently.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaAudioEndpointWire {
     /// Host name or literal address of the peer or relay.
@@ -140,6 +140,14 @@ pub struct MediaAudioEndpointWire {
     /// Unix time at which the relay lease expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
+}
+impl std::fmt::Debug for MediaAudioEndpointWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaAudioEndpointWire")
+            .field("relayed", &self.relay_token.is_some())
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "audio")]

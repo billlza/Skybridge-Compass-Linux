@@ -7405,7 +7405,12 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     #[cfg(feature = "webrtc")]
     outbound_transfer::install_ui(outbound_registry.clone(), app, &window, &transfers_page);
     #[cfg(feature = "webrtc")]
-    remote_session::install_ui(remote_registry.clone(), app, &remote_page);
+    remote_session::install_ui(
+        remote_registry.clone(),
+        app,
+        &remote_page,
+        runtime_settings.clone(),
+    );
     let advanced = advanced_remote::Controller::install(
         &window,
         &remote_page,

@@ -211,7 +211,12 @@ impl SessionRemote {
             // Stop only the requested screen. Other room services retain
             // their own authorization and completion rules.
             send_screen_stop(handle).await?;
-            self.entry.snapshot.lock().status = "本机已关闭屏幕共享或 UDP 传输".into();
+            self.entry.snapshot.lock().status = session_text(
+                "本机已关闭屏幕共享或 UDP 传输",
+                "Screen sharing or UDP is off",
+                "画面共有または UDP が無効です",
+            )
+            .into();
             return Ok(());
         }
         if !config.is_stop_request()
@@ -219,7 +224,12 @@ impl SessionRemote {
             && (!cfg!(feature = "audio") || !settings.remote_desktop.allows_desktop_audio())
         {
             send_screen_stop(handle).await?;
-            self.entry.snapshot.lock().status = "本机未允许共享系统声音".into();
+            self.entry.snapshot.lock().status = session_text(
+                "本机未允许共享系统声音",
+                "System audio sharing is off",
+                "システム音声の共有は無効です",
+            )
+            .into();
             return Ok(());
         }
         if !config.sent_at.is_finite()
@@ -292,7 +302,12 @@ impl SessionRemote {
                     #[cfg(feature = "audio")]
                     self.media_access.clone(),
                 )?);
-                self.entry.snapshot.lock().status = "对端请求共享屏幕，等待本机批准".into();
+                self.entry.snapshot.lock().status = session_text(
+                    "对端请求共享屏幕，等待本机批准",
+                    "Review the incoming screen request",
+                    "画面共有の要求を確認してください",
+                )
+                .into();
                 Ok(())
             }
         }
@@ -321,7 +336,12 @@ impl SessionRemote {
         };
         if !host.invitation.current() {
             self.stop(handle).await?;
-            self.entry.snapshot.lock().status = "本次共享权限已撤销".into();
+            self.entry.snapshot.lock().status = session_text(
+                "本次共享权限已撤销",
+                "Sharing permission was withdrawn",
+                "共有の許可が取り消されました",
+            )
+            .into();
             return Ok(());
         }
         if !host.committed {
@@ -329,7 +349,12 @@ impl SessionRemote {
                 Ok(Ok(ScreenApproval::Declined)) => {
                     self.close_host().await?;
                     send_screen_stop(handle).await?;
-                    self.entry.snapshot.lock().status = "本次未共享屏幕".into();
+                    self.entry.snapshot.lock().status = session_text(
+                        "本次未共享屏幕",
+                        "Screen sharing declined",
+                        "画面共有を拒否しました",
+                    )
+                    .into();
                     return Ok(());
                 }
                 Ok(Ok(approval)) => {
@@ -340,7 +365,12 @@ impl SessionRemote {
                     {
                         self.close_host().await?;
                         send_screen_stop(handle).await?;
-                        self.entry.snapshot.lock().status = "本次共享权限已变更".into();
+                        self.entry.snapshot.lock().status = session_text(
+                            "本次共享权限已变更",
+                            "Sharing permissions changed",
+                            "共有の許可が変更されました",
+                        )
+                        .into();
                         return Ok(());
                     }
                     let clipboard = approval.accept(&host.config, &mut host.acknowledgement)?;
@@ -361,15 +391,31 @@ impl SessionRemote {
                     snapshot.revision = TrustStore::revision();
                     snapshot.clipboard = clipboard;
                     snapshot.status = if clipboard {
-                        "正在共享屏幕、控制和剪贴板"
+                        session_text(
+                            "正在共享屏幕、控制和剪贴板",
+                            "Sharing screen, control and clipboard",
+                            "画面、操作、クリップボードを共有中",
+                        )
                     } else if approval == ScreenApproval::Control {
-                        "正在共享屏幕并允许控制"
+                        session_text(
+                            "正在共享屏幕并允许控制",
+                            "Sharing screen with control",
+                            "画面を共有中、操作を許可しています",
+                        )
                     } else {
-                        "正在共享屏幕，仅限查看"
+                        session_text(
+                            "正在共享屏幕，仅限查看",
+                            "Sharing screen for viewing only",
+                            "閲覧のみで画面を共有中",
+                        )
                     }
                     .into();
                     if host.invitation.audio.is_some() {
-                        snapshot.status.push_str(" · 正在共享系统声音");
+                        snapshot.status.push_str(session_text(
+                            " · 正在共享系统声音",
+                            " · Sharing system audio",
+                            " · システム音声を共有中",
+                        ));
                     }
                 }
                 Ok(Err(error)) => return Err(error),
@@ -848,7 +894,7 @@ async fn prepare(
             }
             let lease = tokio::select! { biased;
                 _ = stopped.changed() => return Err("system audio setup was cancelled".to_string()),
-                lease = media.local_lease() => lease?,
+                lease = media.clone().local_lease() => lease?,
             };
             let media_id = config
                 .media_session_id
@@ -864,11 +910,13 @@ async fn prepare(
                 (&lease.endpoint).into(),
                 role,
             );
-            let audio = skybridge_core::media::AudioSessionRuntime::start_with_permission(
+            let audio = skybridge_core::media::AudioSessionRuntime::prepare_room(
                 audio_config,
                 keys,
                 skybridge_core::media::AudioFlow::SendSystemAudio,
                 permission,
+                lease,
+                move || media.clone().local_lease(),
             )
             .await
             .map_err(|e| e.to_string())?;

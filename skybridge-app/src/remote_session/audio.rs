@@ -14,7 +14,7 @@ pub(crate) struct MediaAccess {
 }
 impl MediaAccess {
     pub(super) async fn local_lease(
-        &self,
+        self,
     ) -> Result<skybridge_core::webrtc::MediaRelayLease, String> {
         self.client
             .request_local_media_lease(&self.session, &self.token, self.role)
@@ -55,14 +55,13 @@ impl SessionRemote {
     pub(super) fn start_audio_preparation(
         &mut self,
         config: StreamConfigurationWire,
-        settings: super::super::AppSettings,
+        (mode, permission): AudioChoice,
         handle: Arc<WebRtcCrossNetworkHandle>,
         state: super::super::WebRtcSessionState,
     ) -> Result<(), String> {
-        if !settings.remote_desktop.allows_desktop_audio() {
-            return Err("enable remote audio and UDP in settings".into());
+        if !matches!(permission.has_changed(), Ok(false)) {
+            return Err("desktop audio was disabled after this request".into());
         }
-        let (mode, permission) = state.runtime_settings.desktop_audio_permission()?;
         if self.preparing.is_some() || self.audio.is_some() {
             return Err("an audio resource owner is already active".into());
         }
@@ -81,7 +80,7 @@ impl SessionRemote {
                 _ = revoked.changed() => return Err("audio permission changed while requesting a relay".into()),
                 _ = cancellation.changed() => return Ok(None),
                 _ = shutdown.changed() => return Ok(None),
-                lease = access.client.request_local_media_lease(&access.session, &access.token, access.role) => lease.map_err(|e| e.to_string())?,
+                lease = access.clone().local_lease() => lease?,
             };
             super::super::exact_trusted_webrtc_peer(&handle, &state).await?;
             let media_id = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
@@ -93,11 +92,14 @@ impl SessionRemote {
                 AudioSessionConfig::new(&media_id, mode, (&lease.endpoint).into(), role);
             // Native start is bounded and owns its cleanup; do not cancel midway
             // through opening a native device and detach its owner.
-            let mut runtime = AudioSessionRuntime::start_with_permission(
+            let hint = lease.receiver_hint();
+            let mut runtime = AudioSessionRuntime::prepare_room(
                 audio_config,
                 keys,
                 AudioFlow::ReceivePlayback,
                 permission.clone(),
+                lease,
+                move || access.clone().local_lease(),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -121,7 +123,7 @@ impl SessionRemote {
             config.audio_transport = Some(skybridge_core::media::AUDIO_TRANSPORT_PQC_V1.into());
             config.audio_mode = Some(mode.wire_name().into());
             config.media_session_id = Some(media_id);
-            config.media_audio_endpoint = Some(lease.endpoint);
+            config.media_audio_endpoint = Some(hint);
             Ok(Some(PreparedAudio {
                 permission,
                 config,
@@ -130,7 +132,12 @@ impl SessionRemote {
             }))
         });
         self.preparing = Some(Preparation { cancelled, worker });
-        self.entry.snapshot.lock().status = "正在准备音频输出和本机中继租约".into();
+        self.entry.snapshot.lock().status = session_text(
+            "正在准备音频输出和本机中继租约",
+            "Preparing audio output and the local relay",
+            "音声出力と中継接続を準備中",
+        )
+        .into();
         Ok(())
     }
     pub(super) async fn poll_audio(
@@ -165,7 +172,12 @@ impl SessionRemote {
                 });
                 if !matches!(permission.has_changed(), Ok(false)) {
                     self.close_audio().await?;
-                    self.entry.snapshot.lock().status = "系统声音权限已撤销".into();
+                    self.entry.snapshot.lock().status = session_text(
+                        "系统声音权限已撤销",
+                        "System audio permission was withdrawn",
+                        "システム音声の許可が取り消されました",
+                    )
+                    .into();
                     return Ok(());
                 }
                 send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await?;
@@ -173,7 +185,12 @@ impl SessionRemote {
                     config,
                     tokio::time::Instant::now() + Duration::from_secs(90),
                 ));
-                self.entry.snapshot.lock().status = "音频输出已准备，等待对端确认".into();
+                self.entry.snapshot.lock().status = session_text(
+                    "音频输出已准备，等待对端确认",
+                    "Audio output ready. Waiting for approval.",
+                    "音声出力の準備完了。相手の承認待ちです",
+                )
+                .into();
             }
         }
         if let Some(audio) = self.audio.as_ref() {
@@ -191,7 +208,12 @@ impl SessionRemote {
                 || !matches!(audio.permission.has_changed(), Ok(false))
             {
                 self.stop(handle).await?;
-                self.entry.snapshot.lock().status = "系统声音权限已撤销，远程屏幕已停止".into();
+                self.entry.snapshot.lock().status = session_text(
+                    "系统声音权限已撤销，远程屏幕已停止",
+                    "Remote screen stopped because audio permission was withdrawn",
+                    "音声の許可が取り消されたため画面共有を停止しました",
+                )
+                .into();
                 return Ok(());
             }
             self.entry.snapshot.lock().receiving_audio =

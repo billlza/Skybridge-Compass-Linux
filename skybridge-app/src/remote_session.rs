@@ -10,6 +10,7 @@ use skybridge_core::{
         StreamConfigurationAckWire, StreamConfigurationWire, WebRtcCrossNetworkHandle,
     },
 };
+use skybridge_ui::utils::localized_text as session_text;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -30,10 +31,14 @@ pub(super) struct Snapshot {
     pub revision: u64,
     pub generation: u64,
 }
+pub(super) type AudioChoice = (
+    skybridge_core::media::AudioMode,
+    tokio::sync::watch::Receiver<()>,
+);
 pub(super) enum Command {
     Start {
         clipboard: bool,
-        audio: bool,
+        audio: Option<AudioChoice>,
     },
     Stop,
     Key {
@@ -87,7 +92,12 @@ impl Entry {
 
     fn send_for(&self, generation: u64, command: Command) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
-            return Err("会话已结束".into());
+            return Err(session_text(
+                "会话已结束",
+                "The session has ended",
+                "セッションは終了しました",
+            )
+            .into());
         }
         if self.paired_lan && matches!(command, Command::Stop) {
             self.local_departure.send_replace(true);
@@ -97,7 +107,12 @@ impl Entry {
             // A lost release could leave a remote key held. Close the exact
             // session instead of dropping an input transition and continuing.
             self.closed.store(true, Ordering::Release);
-            "会话操作队列已满或关闭".into()
+            session_text(
+                "会话操作队列已满或关闭",
+                "The session queue is full or closed",
+                "セッションの操作を受け付けられません",
+            )
+            .into()
         })
     }
     fn clipboard_owner(&self, generation: u64) -> bool {
@@ -271,7 +286,16 @@ impl SessionRemote {
         registry: Arc<Registry>,
         #[cfg(feature = "audio")] media_access: MediaAccess,
     ) -> (Self, CommandReceiver) {
-        let (entry, receiver) = Entry::new(session, closed, false, "已连接，可请求远程屏幕");
+        let (entry, receiver) = Entry::new(
+            session,
+            closed,
+            false,
+            session_text(
+                "已连接，可请求远程屏幕",
+                "Connected. You can request the remote screen.",
+                "接続しました。画面表示を要求できます",
+            ),
+        );
         (
             Self {
                 entry,
@@ -335,8 +359,10 @@ impl SessionRemote {
                 if clipboard && !clipboard_allowed(&settings) {
                     return Err("clipboard synchronization is disabled in settings".into());
                 }
-                if audio
-                    && (!cfg!(feature = "audio") || !settings.remote_desktop.allows_desktop_audio())
+                if let Some((_, permission)) = &audio
+                    && (!cfg!(feature = "audio")
+                        || !settings.remote_desktop.allows_desktop_audio()
+                        || !matches!(permission.has_changed(), Ok(false)))
                 {
                     return Err(
                         "this session requires audio support and permission for UDP system sound"
@@ -354,23 +380,22 @@ impl SessionRemote {
                 // This command originates from an explicit local viewer action.
                 *state.remote_view_approval.lock().await =
                     super::SessionPermissionApproval::Approved;
-                if audio {
-                    #[cfg(feature = "audio")]
-                    {
-                        return self.start_audio_preparation(
-                            config,
-                            settings,
-                            handle.clone(),
-                            state.clone(),
-                        );
-                    }
-                    #[cfg(not(feature = "audio"))]
-                    {
-                        return Err("this build does not include audio".into());
-                    }
+                #[cfg(feature = "audio")]
+                if let Some(choice) = audio {
+                    return self.start_audio_preparation(
+                        config,
+                        choice,
+                        handle.clone(),
+                        state.clone(),
+                    );
                 }
                 send(handle, RemoteMessageTypeWire::StreamConfiguration, &config).await?;
-                self.entry.snapshot.lock().status = "等待对端批准并确认屏幕配置".into();
+                self.entry.snapshot.lock().status = session_text(
+                    "等待对端批准并确认屏幕配置",
+                    "Waiting for screen approval",
+                    "相手の画面共有の承認待ちです",
+                )
+                .into();
                 self.pending = Some((
                     config,
                     tokio::time::Instant::now() + Duration::from_secs(90),
@@ -519,9 +544,17 @@ impl SessionRemote {
         snapshot.keyboard = keyboard;
         snapshot.clipboard = clipboard;
         snapshot.status = if keyboard {
-            "屏幕配置已确认，点击画面可控制"
+            session_text(
+                "屏幕配置已确认，点击画面可控制",
+                "Click the picture to take control",
+                "画面をクリックして操作できます",
+            )
         } else {
-            "屏幕配置已确认；对端未确认跨平台键盘"
+            session_text(
+                "仅查看，对端未授予输入权限",
+                "Viewing only. Remote input was not granted.",
+                "閲覧のみ。操作は許可されていません",
+            )
         }
         .into();
         Ok(())
@@ -551,7 +584,12 @@ impl SessionRemote {
             .is_some_and(|(_, deadline)| tokio::time::Instant::now() >= *deadline)
         {
             self.stop(handle).await?;
-            self.entry.snapshot.lock().status = "远程屏幕请求超时".into();
+            self.entry.snapshot.lock().status = session_text(
+                "远程屏幕请求超时",
+                "Screen request timed out",
+                "画面表示の要求がタイムアウトしました",
+            )
+            .into();
             return Ok(());
         }
         if self.committed.is_some() {
@@ -624,7 +662,12 @@ impl SessionRemote {
         snapshot.receiving_audio = None;
         snapshot.keyboard = false;
         snapshot.clipboard = false;
-        snapshot.status = "远程屏幕已停止".into();
+        snapshot.status = session_text(
+            "远程屏幕已停止",
+            "Remote screen stopped",
+            "画面共有は停止しました",
+        )
+        .into();
     }
     pub fn revoke(&mut self) {
         self.retire();

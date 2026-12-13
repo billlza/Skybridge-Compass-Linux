@@ -24,6 +24,18 @@ pub struct MediaRelayLease {
     /// Relay datagram budget.
     pub max_packet_bytes: usize,
 }
+impl MediaRelayLease {
+    /// Information a viewer can advertise to a remote sender. The bind
+    /// credential remains with its own signaling role.
+    pub fn receiver_hint(&self) -> crate::webrtc::MediaAudioEndpointWire {
+        crate::webrtc::MediaAudioEndpointWire {
+            host: self.endpoint.host.clone(),
+            port: self.endpoint.port,
+            relay_token: None,
+            expires_at: self.endpoint.expires_at,
+        }
+    }
+}
 impl fmt::Debug for MediaRelayLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MediaRelayLease")
@@ -43,6 +55,7 @@ struct Admission {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Lease {
+    mode: String,
     session_id: String,
     role: MediaRelayRole,
     endpoint: Endpoint,
@@ -74,19 +87,22 @@ impl Lease {
             self.expires_at as f64
         };
         let host = self.endpoint.host.trim();
-        if self.session_id != session_id
+        if self.mode != "skybridge-pqc-media-v1"
+            || self.session_id != session_id
             || self.role != role
             || !(1..=MAX_LEASE_SECONDS).contains(&self.ttl)
             || !now.is_finite()
             || expires <= now
-            || expires > now + f64::from(MAX_LEASE_SECONDS) + 60.0
+            || expires > now + f64::from(self.ttl) + 60.0
             || host.is_empty()
             || host.len() > 253
             || host.chars().any(|c| c.is_control() || c.is_whitespace())
             || self.endpoint.port == 0
-            || self.lease_token.is_empty()
-            || self.lease_token.len() > MAX_CREDENTIAL_HEADER_BYTES
-            || HeaderValue::from_str(&self.lease_token).is_err()
+            || !valid_credential_value(&self.lease_token, MAX_CREDENTIAL_HEADER_BYTES)
+            || self
+                .lease_token
+                .bytes()
+                .any(|byte| !byte.is_ascii_graphic())
             || self.max_packet_bytes < crate::media::MEDIA_PACKET_MAX_LEN
             || self.max_packet_bytes > 65_507
         {
@@ -143,9 +159,11 @@ impl SignalingControlClient {
             .await?;
         if admission.session_id != session_id
             || admission.role != role
-            || !(1..=60).contains(&admission.expires_in)
-            || admission.media_admission_token.is_empty()
-            || admission.media_admission_token.len() > MAX_CREDENTIAL_HEADER_BYTES
+            // A refreshed admission lasts 120 s on the current service.
+            // Redeem immediately. Only the subsequent UDP lease controls media.
+            || !(1..=MAX_LEASE_SECONDS).contains(&admission.expires_in)
+            || !valid_credential_value(&admission.media_admission_token, MAX_CREDENTIAL_HEADER_BYTES)
+            || admission.media_admission_token.bytes().any(|byte| !byte.is_ascii_graphic())
         {
             return Err(malformed());
         }
@@ -174,6 +192,7 @@ mod tests {
     use super::*;
     fn lease() -> Lease {
         Lease {
+            mode: "skybridge-pqc-media-v1".into(),
             session_id: "exact-session".into(),
             role: MediaRelayRole::Initiator,
             endpoint: Endpoint {
@@ -206,6 +225,13 @@ mod tests {
         assert!(
             lease()
                 .validate("exact-session", MediaRelayRole::Initiator, 1_800_000_060.0)
+                .is_err()
+        );
+        let mut unsupported = lease();
+        unsupported.mode = "other".into();
+        assert!(
+            unsupported
+                .validate("exact-session", MediaRelayRole::Initiator, 1_800_000_000.0)
                 .is_err()
         );
         let mut small = lease();

@@ -223,11 +223,48 @@ pub(super) async fn run_clipboard_bridge(
     clipboard.disconnect(signal);
 }
 
+fn request_view(
+    entry: &Entry,
+    selected: Option<uuid::Uuid>,
+    clipboard: bool,
+    audio: Option<AudioChoice>,
+) -> Result<(), String> {
+    if entry.paired_lan {
+        return Err(skybridge_ui::utils::localized_text(
+            "请在局域网桌面列表中重新选择设备",
+            "Select the device in the LAN desktop list",
+            "LAN デスクトップ一覧で再選択してください",
+        )
+        .into());
+    }
+    if (clipboard || audio.is_some()) && selected != Some(entry.token) {
+        return Err(skybridge_ui::utils::localized_text(
+            "设备已变更，请重新选择共享内容",
+            "The device changed. Select what to share again.",
+            "デバイスが変更されました。共有内容を再選択してください。",
+        )
+        .into());
+    }
+    if let Some((_, permission)) = &audio
+        && !matches!(permission.has_changed(), Ok(false))
+    {
+        return Err(session_text(
+            "声音权限已变更，请重新选择系统声音",
+            "The audio permission changed. Select system audio again.",
+            "音声の許可が変更されました。システム音声を再選択してください。",
+        )
+        .into());
+    }
+    entry.send(Command::Start { clipboard, audio })
+}
+
 pub(crate) fn install_ui(
     registry: Arc<Registry>,
     app: &libadwaita::Application,
     page: &skybridge_ui::RemotePage,
+    settings: crate::RuntimeSettings,
 ) {
+    use skybridge_ui::utils::localized_text as tr;
     app.connect_shutdown({
         let registry = registry.clone();
         move |_| registry.stopped.store(true, Ordering::Release)
@@ -237,8 +274,8 @@ pub(crate) fn install_ui(
     let dropdown = gtk::DropDown::new(Some(choices.clone()), None::<gtk::Expression>);
     dropdown.set_hexpand(true);
     row.append(&dropdown);
-    let start = gtk::Button::with_label("查看屏幕");
-    let stop = gtk::Button::with_label("停止");
+    let start = gtk::Button::with_label(tr("查看屏幕", "View screen", "画面を表示"));
+    let stop = gtk::Button::with_label(tr("停止", "Stop", "停止"));
     row.append(&start);
     row.append(&stop);
     let leave = gtk::Button::with_label(skybridge_ui::utils::localized_text(
@@ -248,11 +285,23 @@ pub(crate) fn install_ui(
     ));
     row.append(&leave);
     page.session_controls.append(&row);
-    let clipboard = gtk::CheckButton::with_label("同步此会话的剪贴板（文字与图片）");
-    let audio = gtk::CheckButton::with_label("播放对端系统声音");
+    let clipboard = gtk::CheckButton::with_label(tr(
+        "同步此会话的剪贴板（文字与图片）",
+        "Share text and images on this clipboard",
+        "このセッションでテキストと画像を同期",
+    ));
+    let audio = gtk::CheckButton::with_label(tr(
+        "播放对端系统声音",
+        "Play remote system audio",
+        "相手のシステム音声を再生",
+    ));
     page.session_controls.append(&clipboard);
     page.session_controls.append(&audio);
-    let status = gtk::Label::new(Some("连接并核验设备后，可在此请求远程屏幕"));
+    let status = gtk::Label::new(Some(tr(
+        "连接并核验设备后，可在此请求远程屏幕",
+        "Connect and verify a device to view its screen",
+        "デバイスに接続して認証すると、画面を要求できます",
+    )));
     status.set_wrap(true);
     status.set_xalign(0.0);
     page.session_controls.append(&status);
@@ -299,26 +348,54 @@ pub(crate) fn install_ui(
                 .and_then(|item| registry.get(&item.string()))
         }
     };
+    let selected_owner = Rc::new(Cell::new(None));
+    let choice: Rc<RefCell<Option<AudioChoice>>> = Rc::default();
+    audio.connect_toggled({
+        let choice = choice.clone();
+        let settings = settings.clone();
+        let status = status.clone();
+        move |button| {
+            choice.borrow_mut().take();
+            if button.is_active() {
+                match settings.desktop_audio_permission() {
+                    Ok(audio) => *choice.borrow_mut() = Some(audio),
+                    Err(error) => {
+                        button.set_active(false);
+                        status.set_text(&error);
+                    }
+                }
+            }
+        }
+    });
+    dropdown.connect_selected_notify({
+        let selected_owner = selected_owner.clone();
+        let clipboard = clipboard.clone();
+        let audio = audio.clone();
+        let selected = selected.clone();
+        move |_| {
+            selected_owner.set(selected().map(|entry| entry.token));
+            clipboard.set_active(false);
+            audio.set_active(false);
+        }
+    });
+    // An external action has no permission to inherit the visible picker.
     let start_action = gio::SimpleAction::new("request-screen", Some(glib::VariantTy::STRING));
     start_action.connect_activate({
         let registry = registry.clone();
-        let clipboard = clipboard.clone();
-        let audio = audio.clone();
         let status = status.clone();
         move |_, parameter| {
             let result = parameter
                 .and_then(|value| value.str())
                 .and_then(|id| registry.get(id))
-                .ok_or("所选会话已结束".to_string())
-                .and_then(|entry| {
-                    if entry.paired_lan {
-                        return Err("请在局域网桌面列表中重新选择设备".into());
-                    }
-                    entry.send(Command::Start {
-                        clipboard: clipboard.is_active(),
-                        audio: audio.is_active(),
-                    })
-                });
+                .ok_or_else(|| {
+                    tr(
+                        "所选会话已结束",
+                        "The selected session ended",
+                        "選択したセッションは終了しました",
+                    )
+                    .to_owned()
+                })
+                .and_then(|entry| request_view(&entry, None, false, None));
             if let Err(error) = result {
                 status.set_text(&error);
             }
@@ -327,10 +404,20 @@ pub(crate) fn install_ui(
     app.add_action(&start_action);
     start.connect_clicked({
         let selected = selected.clone();
-        let action = start_action.clone();
+        let selected_owner = selected_owner.clone();
+        let status = status.clone();
+        let clipboard = clipboard.clone();
+        let audio = audio.clone();
+        let choice = choice.clone();
         move |_| {
             if let Some(entry) = selected() {
-                action.activate(Some(&entry.session.to_variant()));
+                let sound = choice.borrow_mut().take();
+                let share = clipboard.is_active();
+                clipboard.set_active(false);
+                audio.set_active(false);
+                if let Err(error) = request_view(&entry, selected_owner.get(), share, sound) {
+                    status.set_text(&error);
+                }
             }
         }
     });
@@ -367,6 +454,11 @@ pub(crate) fn install_ui(
             }
         }
         let entry = selected();
+        let next = entry.as_ref().map(|e| e.token);
+        if selected_owner.replace(next) != next {
+            clipboard.set_active(false);
+            audio.set_active(false);
+        }
         let ref_value = entry
             .as_ref()
             .map(|e| e.token.to_string())
@@ -381,11 +473,41 @@ pub(crate) fn install_ui(
         start.set_sensitive(entry.is_some() && !paired);
         clipboard.set_visible(!paired);
         audio.set_visible(!paired);
+        let (permit_clipboard, permit_audio) = match settings.inspect_current(|s| {
+            (
+                clipboard_allowed(s),
+                cfg!(feature = "audio") && s.remote_desktop.allows_desktop_audio(),
+            )
+        }) {
+            Ok(flags) => flags,
+            Err(reason) => {
+                if let Some(entry) = &entry {
+                    entry.snapshot.lock().status = reason;
+                }
+                (false, false)
+            }
+        };
+        if !permit_clipboard {
+            clipboard.set_active(false);
+        }
+        let withdrawn = choice
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, grant)| !matches!(grant.has_changed(), Ok(false)));
+        if !permit_audio || withdrawn {
+            audio.set_active(false);
+        }
+        clipboard.set_sensitive(permit_clipboard);
+        audio.set_sensitive(permit_audio);
+        audio.set_tooltip_text((!permit_audio).then_some(tr(
+            "请先在设置中启用远程声音和 UDP",
+            "Enable remote audio and UDP in Settings first",
+            "先に設定でリモート音声と UDP を有効にしてください",
+        )));
         stop.set_sensitive(entry.is_some());
         if let Some(entry) = entry {
             let snapshot = entry.snapshot.lock().clone();
             if let Some(receiving) = snapshot.receiving_audio.filter(|_| snapshot.viewing) {
-                use skybridge_ui::utils::localized_text as tr;
                 let sound = if receiving {
                     tr(
                         "正在接收系统声音",
@@ -615,4 +737,39 @@ fn normalized_point(picture: &gtk::Picture, x: f64, y: f64) -> Option<(f64, f64)
         (y - (f64::from(picture.height()) - draw_height) / 2.0) / draw_height,
     );
     ((0.0..=1.0).contains(&point.0) && (0.0..=1.0).contains(&point.1)).then_some(point)
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn screen_choices_are_scoped_to_the_selected_owner_and_the_live_audio_permission() {
+        let (entry, mut commands) =
+            Entry::new("same room", Arc::new(AtomicBool::new(false)), false, "");
+        let (replacement, _) = Entry::new("same room", Arc::new(AtomicBool::new(false)), false, "");
+        let (close, permission) = tokio::sync::watch::channel(());
+        let sound = (skybridge_core::media::AudioMode::HighFidelity, permission);
+        assert!(request_view(&entry, Some(replacement.token), true, Some(sound.clone())).is_err());
+        assert!(request_view(&entry, None, true, None).is_err());
+        assert!(commands.try_recv().is_err());
+        request_view(&entry, Some(entry.token), true, Some(sound.clone())).unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap().1,
+            Command::Start {
+                clipboard: true,
+                audio: Some(_)
+            }
+        ));
+        close.send_replace(());
+        assert!(request_view(&entry, Some(entry.token), false, Some(sound)).is_err());
+        request_view(&entry, None, false, None).unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap().1,
+            Command::Start {
+                clipboard: false,
+                audio: None
+            }
+        ));
+    }
 }

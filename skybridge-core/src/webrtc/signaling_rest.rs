@@ -1486,6 +1486,82 @@ mod tests {
         stream.write_all(body).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn media_admission_and_udp_lease_have_independent_lifetimes_and_roles() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut scratch = [0_u8; 1024];
+                let (headers, body) = loop {
+                    let read = stream.read(&mut scratch).await.unwrap();
+                    assert!(read > 0 && bytes.len() + read < 16 * 1024);
+                    bytes.extend_from_slice(&scratch[..read]);
+                    let frame = std::str::from_utf8(&bytes).unwrap();
+                    if let Some((head, body)) = frame.split_once("\r\n\r\n") {
+                        let lowered = head.to_ascii_lowercase();
+                        let length = lowered
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        if body.len() == length {
+                            break (
+                                lowered,
+                                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                            );
+                        }
+                    }
+                };
+                assert!(!headers.contains("authorization:"));
+                let reply = if step == 0 {
+                    assert!(headers.starts_with("post /api/media/admission/refresh "));
+                    assert!(headers.contains("x-skybridge-session: local-role"));
+                    assert!(!headers.contains("x-skybridge-media-admission:"));
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"sessionId":"paired","role":"responder"})
+                    );
+                    serde_json::json!({"sessionId":"paired","role":"responder",
+                        "mediaAdmissionToken":"private-admission","expiresIn":120})
+                } else {
+                    assert!(headers.starts_with("post /api/media/lease "));
+                    assert!(headers.contains("x-skybridge-media-admission: private-admission"));
+                    assert!(!headers.contains("x-skybridge-session:"));
+                    assert_eq!(body, serde_json::json!({}));
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    serde_json::json!({"mode":"skybridge-pqc-media-v1","sessionId":"paired",
+                        "role":"responder","endpoint":{"host":"127.0.0.1","port":42000},
+                        "leaseToken":"private-udp","ttl":60,"expiresAt":now+60,"maxPacketBytes":1200})
+                };
+                write_http_response(&mut stream, "200 OK", &serde_json::to_vec(&reply).unwrap())
+                    .await;
+            }
+        });
+        let client = SignalingControlClient::new(origin, None, test_version_info()).unwrap();
+        let lease = timeout(
+            Duration::from_secs(4),
+            client.request_local_media_lease("paired", "local-role", MediaRelayRole::Responder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lease.session_id, "paired");
+        assert_eq!(lease.role, MediaRelayRole::Responder);
+        assert_eq!(lease.endpoint.relay_token.as_deref(), Some("private-udp"));
+        let hint = serde_json::to_value(lease.receiver_hint()).unwrap();
+        assert!(hint.get("relayToken").is_none());
+        assert_eq!(hint["port"], 42000);
+        assert!(!format!("{:?}", lease.endpoint).contains("private-udp"));
+        server.await.unwrap();
+    }
+
     #[test]
     fn current_path_origin_rejects_extra_components() {
         assert!(validate_current_path_origin("https://api.example.com").is_ok());
