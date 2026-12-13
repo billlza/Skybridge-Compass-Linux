@@ -1,5 +1,5 @@
 //! Per-signer opt-in. Discovery supplies a route, never pairing or desktop authority.
-use super::{Access, DeviceMessages, Error, Mailbox, Owner, Peer, TrustStore};
+use super::{Access, DeviceMessages, DisconnectSender, Error, Mailbox, Owner, Peer, TrustStore};
 use crate::p2p::{AppMessage, ClipboardPayload, PeerIdentity, SwiftDateSeconds};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::{Mutex, RwLock};
@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Weak, atomic::Ordering},
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// Apple P2PControlFramePolicy's inline limit. The session transport is 1 MiB.
@@ -99,6 +99,7 @@ impl Decision {
 struct Route {
     peer: Peer,
     sender: mpsc::Sender<Update>,
+    disconnect: Option<DisconnectSender>,
     direct: bool,
 }
 #[derive(Default)]
@@ -117,6 +118,7 @@ impl State {
         let choice = self.grants.get(&route.peer.digest)?;
         (choice.trust == TrustStore::revision()
             && route.direct
+            && route.disconnect.is_some()
             && self.master
             && self.clipboard
             && choice.mode == FollowMode::ConnectWithClipboard
@@ -355,7 +357,32 @@ impl Mailbox {
             .any(|r| r.peer.device == peer.device)
     }
 
-    pub(super) fn register(&self, peer: Peer, direct: bool) -> Registration {
+    /// Capture the direct connections for this exact account, signer and
+    /// enrollment before displaying a confirmation. No network or disk I/O.
+    pub fn connection(&self, peer: &Peer) -> Option<DeviceConnection> {
+        let state = self.0.follow.state.read();
+        if !self.is_current() {
+            return None;
+        }
+        let ids = state
+            .routes
+            .iter()
+            .filter(|(_, r)| &r.peer == peer)
+            .map(|(id, r)| r.disconnect.as_ref().map(|_| *id))
+            .collect::<Option<Vec<_>>>()?;
+        (!ids.is_empty()).then(|| DeviceConnection {
+            owner: Arc::downgrade(&self.0),
+            peer: peer.clone(),
+            ids,
+        })
+    }
+
+    pub(super) fn register(
+        &self,
+        peer: Peer,
+        direct: bool,
+        disconnect: DisconnectSender,
+    ) -> Registration {
         let (sender, receiver) = mpsc::channel(2);
         let id = Uuid::new_v4();
         let mut state = self.0.follow.state.write();
@@ -365,6 +392,7 @@ impl Mailbox {
             Route {
                 peer,
                 sender,
+                disconnect: Some(disconnect),
                 direct,
             },
         );
@@ -376,6 +404,77 @@ impl Mailbox {
             id,
             receiver,
         }
+    }
+}
+
+/// A confirmation applies only to the connections the user saw. Closing
+/// these connections does not revoke trust, change follow mode or clear history.
+pub struct DeviceConnection {
+    owner: Weak<Owner>,
+    peer: Peer,
+    ids: Vec<Uuid>,
+}
+
+impl DeviceConnection {
+    /// Check the profile and saved approval away from the GTK thread. A
+    /// reconnect while the dialog was open invalidates the entire selection.
+    pub async fn disconnect(self) -> Result<(), Error> {
+        let replies = tokio::task::spawn_blocking(move || {
+            let mailbox = Mailbox(self.owner.upgrade().ok_or(Error::NotCurrent)?);
+            let revision = TrustStore::revision();
+            mailbox.check(&self.peer)?;
+            self.request(&mailbox, revision)
+        })
+        .await
+        .map_err(|_| Error::Disconnect)??;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for reply in replies {
+                reply.await.map_err(|_| Error::Disconnect)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Disconnect)?
+    }
+
+    fn request(
+        &self,
+        mailbox: &Mailbox,
+        revision: u64,
+    ) -> Result<Vec<oneshot::Receiver<()>>, Error> {
+        let mut state = mailbox.0.follow.state.write();
+        if !mailbox.is_current() || TrustStore::revision() != revision {
+            return Err(Error::NotCurrent);
+        }
+        if state
+            .routes
+            .values()
+            .filter(|r| r.peer == self.peer)
+            .count()
+            != self.ids.len()
+            || self.ids.iter().any(|id| {
+                !state
+                    .routes
+                    .get(id)
+                    .is_some_and(|r| r.peer == self.peer && r.disconnect.is_some())
+            })
+        {
+            return Err(Error::Disconnect);
+        }
+        // Stop accepting clipboard work at the same boundary as the request.
+        state.generation += 1;
+        let mut replies = Vec::with_capacity(self.ids.len());
+        for id in &self.ids {
+            let tx = state
+                .routes
+                .get_mut(id)
+                .and_then(|r| r.disconnect.take())
+                .ok_or(Error::Disconnect)?;
+            let (reply, rx) = oneshot::channel();
+            tx.try_send(reply).map_err(|_| Error::Disconnect)?;
+            replies.push(rx);
+        }
+        Ok(replies)
     }
 }
 
@@ -578,6 +677,56 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn disconnect_is_bound_to_the_confirmed_routes_and_enrollment_only() {
+        let service = DeviceMessages::new("test");
+        let mailbox = service.mailbox();
+        let p = peer().for_instance(Some(Uuid::new_v4()));
+        let other = Peer::new("second", &"b".repeat(64), p.algorithm).unwrap();
+        let (other_tx, mut other_requests) = mpsc::channel(1);
+        let _other = mailbox.register(other.clone(), true, other_tx);
+        let (tx, mut old_requests) = mpsc::channel(1);
+        let old = mailbox.register(p.clone(), true, tx);
+        assert!(mailbox.connection(&peer()).is_none());
+        let mistaken = peer().for_instance(Some(Uuid::new_v4()));
+        assert!(mailbox.connection(&mistaken).is_none());
+        let shown = mailbox.connection(&p).unwrap();
+        drop(old);
+        assert!(old_requests.recv().await.is_none());
+        let (tx, mut current) = mpsc::channel(1);
+        let _fresh = mailbox.register(p.clone(), true, tx);
+        assert!(matches!(
+            shown.request(&mailbox, TrustStore::revision()),
+            Err(Error::Disconnect)
+        ));
+        let before_cable = mailbox.connection(&p).unwrap();
+        let (cable, mut usb) = mpsc::channel(1);
+        let _cable = mailbox.register(p.clone(), false, cable);
+        assert!(matches!(
+            before_cable.request(&mailbox, TrustStore::revision()),
+            Err(Error::Disconnect)
+        ));
+        assert!(current.try_recv().is_err() && usb.try_recv().is_err());
+        let confirmed = mailbox.connection(&p).unwrap();
+        let replies = confirmed.request(&mailbox, TrustStore::revision()).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(mailbox.connection(&p).is_none());
+        assert!(matches!(
+            confirmed.request(&mailbox, TrustStore::revision()),
+            Err(Error::Disconnect)
+        ));
+        current.try_recv().unwrap().send(()).unwrap();
+        usb.try_recv().unwrap().send(()).unwrap();
+        for result in replies {
+            result.await.unwrap();
+        }
+        let kept = mailbox.connection(&other).unwrap();
+        assert!(other_requests.try_recv().is_err());
+        service.close();
+        assert!(matches!(kept.disconnect().await, Err(Error::NotCurrent)));
+        assert!(other_requests.recv().await.is_none());
+    }
+
     #[test]
     fn control_grants_and_clipboard_are_independent_and_retire_synchronously() {
         let service = DeviceMessages::new("test");
@@ -598,7 +747,7 @@ mod tests {
                 vec![(p.clone(), FollowMode::Connect)],
             )
             .remove(0);
-        let route = mailbox.register(p.clone(), true);
+        let route = mailbox.register(p.clone(), true, mpsc::channel(1).0);
         assert!(mailbox.connected(&p));
         assert!(service.clipboard_targets().is_none());
         let allowed = registry
@@ -609,7 +758,7 @@ mod tests {
         assert!(allowed.is_current() && service.clipboard_targets().is_none());
         drop(route);
         assert!(!mailbox.connected(&p));
-        let _usb = mailbox.register(p.clone(), false);
+        let _usb = mailbox.register(p.clone(), false, mpsc::channel(1).0);
         service.set_follow_policy(true, true);
         assert!(service.clipboard_targets().is_none());
         service.set_follow_policy(false, false);

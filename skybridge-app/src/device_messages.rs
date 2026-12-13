@@ -3,7 +3,7 @@ use gtk4::{self as gtk, glib, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use skybridge_core::p2p::TrustAction;
 use skybridge_core::p2p::device_text::{
-    Conversation, Delivery, DeviceMessages, Error, FollowMode, Mailbox, Peer,
+    Conversation, Delivery, DeviceConnection, DeviceMessages, Error, FollowMode, Mailbox, Peer,
 };
 use skybridge_ui::utils::localized_text as tr;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -23,6 +23,11 @@ fn problem(error: Error) -> &'static str {
             "账号或设备授权已变更。请重新打开设备消息。",
             "Account or device approval changed. Reopen device messages.",
             "アカウントまたはデバイスの許可が変わりました。開き直してください。",
+        ),
+        Error::Disconnect => tr(
+            "未能确认这次直连已断开。请重新打开设备菜单，核对当前连接。",
+            "Could not confirm disconnection. Reopen the device menu and check the current connection.",
+            "切断を確認できませんでした。デバイスメニューを開き直し、現在の接続を確認してください。",
         ),
         Error::Full => tr(
             "消息队列已满。请先连接对方设备，完成待发消息。",
@@ -87,10 +92,29 @@ struct WindowState {
     closed: Cell<bool>,
 }
 
-fn maintenance_title(action: TrustAction) -> &'static str {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceAction {
+    Disconnect,
+    Trust(TrustAction),
+}
+
+const MANAGEMENT: [DeviceAction; 3] = [
+    DeviceAction::Disconnect,
+    DeviceAction::Trust(TrustAction::Repair),
+    DeviceAction::Trust(TrustAction::Forget),
+];
+
+fn maintenance_title(action: DeviceAction) -> &'static str {
     match action {
-        TrustAction::Repair => tr("修复 P2P 信任", "Repair P2P trust", "P2P の信頼を修復"),
-        TrustAction::Forget => tr(
+        DeviceAction::Disconnect => tr(
+            "断开当前直连",
+            "Disconnect direct session",
+            "現在の直接接続を切る",
+        ),
+        DeviceAction::Trust(TrustAction::Repair) => {
+            tr("修复 P2P 信任", "Repair P2P trust", "P2P の信頼を修復")
+        }
+        DeviceAction::Trust(TrustAction::Forget) => tr(
             "彻底忘记设备",
             "Forget device completely",
             "デバイスを完全に削除",
@@ -98,14 +122,19 @@ fn maintenance_title(action: TrustAction) -> &'static str {
     }
 }
 
-fn maintenance_dialog(id: &str, fingerprint: &str, action: TrustAction) -> adw::AlertDialog {
+fn maintenance_dialog(id: &str, fingerprint: &str, action: DeviceAction) -> adw::AlertDialog {
     let detail = match action {
-        TrustAction::Repair => tr(
+        DeviceAction::Disconnect => tr(
+            "断开与这台设备的当前直连，可能中断正在进行的传输。配对和随航设置会保留。若已开启自动连接，设备可能重新连上。",
+            "End the current direct connection to this device. This may interrupt transfers. Pairing and automatic connection settings will stay in place. The device may reconnect automatically.",
+            "このデバイスとの直接接続を切ると、転送が中断する場合があります。ペアリングと自動接続の設定は保持されます。自動接続が有効な場合は再接続されることがあります。",
+        ),
+        DeviceAction::Trust(TrustAction::Repair) => tr(
             "保留已核对的签名身份和权限，清除缓存的密钥交换材料。下次连接需重新验证密钥。",
             "Keep the verified signing identity and permissions. Clear cached key exchange material and verify fresh keys on the next connection.",
             "確認済みの署名と権限を維持し、鍵交換キャッシュのみ消去します。次回の接続で鍵を再検証します。",
         ),
-        TrustAction::Forget => tr(
+        DeviceAction::Trust(TrustAction::Forget) => tr(
             "移除本机配对及 WebRTC 核对记录，停止与这台设备的连接。重新配对后，旧的随航授权和待发消息不会恢复。已保存的文件不受影响。",
             "Remove this local pairing and its WebRTC verification, and disconnect this device. Pairing again will not restore automatic connections, clipboard access or queued messages. Saved files stay on disk.",
             "この端末のペアリングと WebRTC の照合記録を削除し、接続を切ります。再ペアリングしても自動接続、クリップボード共有、送信待ちのメッセージは復元されません。保存したファイルは残ります。",
@@ -120,14 +149,14 @@ fn maintenance_dialog(id: &str, fingerprint: &str, action: TrustAction) -> adw::
     dialog.add_response("apply", maintenance_title(action));
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
-    if action == TrustAction::Forget {
+    if action == DeviceAction::Trust(TrustAction::Forget) {
         dialog.set_response_appearance("apply", adw::ResponseAppearance::Destructive);
     }
     dialog
 }
 
 impl WindowState {
-    fn maintain(self: &Rc<Self>, window: gtk::Window, action: TrustAction) {
+    fn maintain(self: &Rc<Self>, window: gtk::Window, action: DeviceAction) {
         if self.closed.get() || self.sending.get() || self.input.buffer().char_count() != 0 {
             return;
         }
@@ -140,6 +169,26 @@ impl WindowState {
             self.error(Error::NotCurrent);
             return;
         }
+        // Do not look the connection up again after confirmation. The user
+        // might have reconnected to the same peer in another window.
+        enum Pending {
+            Disconnect(DeviceConnection),
+            Trust(TrustAction),
+        }
+        let pending = match action {
+            DeviceAction::Disconnect => {
+                let Some(link) = self.mailbox.connection(&peer) else {
+                    crate::sidebar_menu::message(
+                        &window,
+                        maintenance_title(action),
+                        problem(Error::Disconnect),
+                    );
+                    return;
+                };
+                Pending::Disconnect(link)
+            }
+            DeviceAction::Trust(choice) => Pending::Trust(choice),
+        };
         self.sending.set(true);
         self.update();
         let state = self.clone();
@@ -162,10 +211,15 @@ impl WindowState {
                 return;
             }
             let owner = state.mailbox.clone();
-            let result = state
-                .runtime
-                .spawn_blocking(move || owner.maintain_pairing(&peer, action))
-                .await;
+            let result = match pending {
+                Pending::Disconnect(link) => state.runtime.spawn(link.disconnect()).await,
+                Pending::Trust(choice) => {
+                    state
+                        .runtime
+                        .spawn_blocking(move || owner.maintain_pairing(&peer, choice))
+                        .await
+                }
+            };
             state.sending.set(false);
             state.update();
             if state.closed.get() || !window.is_visible() {
@@ -176,7 +230,7 @@ impl WindowState {
                 return;
             }
             match result {
-                Ok(Ok(())) if action == TrustAction::Forget => {
+                Ok(Ok(())) if action == DeviceAction::Trust(TrustAction::Forget) => {
                     let parent = window.transient_for();
                     window.close();
                     if let Some(parent) = parent {
@@ -191,6 +245,15 @@ impl WindowState {
                         );
                     }
                 }
+                Ok(Ok(())) if action == DeviceAction::Disconnect => crate::sidebar_menu::message(
+                    &window,
+                    maintenance_title(action),
+                    tr(
+                        "已断开这次直连，配对已保留。",
+                        "The direct session ended. Pairing was kept.",
+                        "直接接続を切りました。ペアリングは保持されています。",
+                    ),
+                ),
                 Ok(Ok(())) => crate::sidebar_menu::message(
                     &window,
                     maintenance_title(action),
@@ -201,6 +264,13 @@ impl WindowState {
                     ),
                 ),
                 Ok(Err(Error::NotCurrent)) => state.error(Error::NotCurrent),
+                Ok(Err(_)) | Err(_) if action == DeviceAction::Disconnect => {
+                    crate::sidebar_menu::message(
+                        &window,
+                        maintenance_title(action),
+                        problem(Error::Disconnect),
+                    )
+                }
                 Ok(Err(_)) | Err(_) => crate::sidebar_menu::message(
                     &window,
                     maintenance_title(action),
@@ -577,8 +647,19 @@ fn show(parent: &gtk::Window, runtime: Arc<Runtime>, mailbox: Mailbox, peers: Ve
         blocked: Cell::new(false),
         closed: Cell::new(false),
     });
-    for action in [TrustAction::Repair, TrustAction::Forget] {
+    for action in MANAGEMENT {
         let button = gtk::Button::with_label(maintenance_title(action));
+        if action == DeviceAction::Disconnect {
+            let weak = Rc::downgrade(&view);
+            let target = button.clone();
+            popup.connect_show(move |_| {
+                target.set_sensitive(weak.upgrade().is_some_and(|view| {
+                    view.peers
+                        .get(view.selector.selected() as usize)
+                        .is_some_and(|peer| view.mailbox.connection(peer).is_some())
+                }));
+            });
+        }
         button.add_css_class("flat");
         let weak = Rc::downgrade(&view);
         let parent = window.downgrade();
@@ -699,7 +780,7 @@ mod tests {
         let Some(_root) = crate::private_gtk::session("SKYBRIDGE_DEVICE_TEXT_UI", MARKER) else {
             return;
         };
-        for action in [TrustAction::Repair, TrustAction::Forget] {
+        for action in MANAGEMENT {
             let prompt = maintenance_dialog("<selected>", &"f".repeat(64), action);
             assert_eq!(prompt.default_response().as_deref(), Some("cancel"));
             assert_eq!(prompt.close_response(), "cancel");
@@ -708,7 +789,7 @@ mod tests {
             );
             assert_eq!(
                 prompt.response_appearance("apply") == adw::ResponseAppearance::Destructive,
-                action == TrustAction::Forget
+                action == DeviceAction::Trust(TrustAction::Forget)
             );
         }
         let owner = DeviceMessages::new("sample");

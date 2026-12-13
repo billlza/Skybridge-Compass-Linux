@@ -20,7 +20,8 @@ use uuid::Uuid;
 mod follow;
 mod store;
 pub use follow::{
-    ClipboardEvent, ClipboardTargets, FollowApproval, FollowMode, INLINE_CLIPBOARD_BYTES,
+    ClipboardEvent, ClipboardTargets, DeviceConnection, FollowApproval, FollowMode,
+    INLINE_CLIPBOARD_BYTES,
 };
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,8 @@ pub enum Error {
     Storage,
     /// The secure store could not return or retain the history key.
     Keyring,
+    /// The selected connection changed or did not finish closing in time.
+    Disconnect,
 }
 
 /// Local state for a row in conversation history.
@@ -486,6 +489,10 @@ impl Mailbox {
     }
 }
 
+// One shutdown request per transport. The task replies after releasing
+// its streams and file registrations, never just on accepting the request.
+pub(super) type DisconnectSender = mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+
 struct Active {
     peer: Peer,
     route: follow::Registration,
@@ -517,6 +524,7 @@ impl Link {
         identity: &PeerIdentity,
         instance: Option<Uuid>,
         direct: bool,
+        disconnect: &DisconnectSender,
     ) {
         let Some(owner) = self.owner.as_ref() else {
             return;
@@ -555,7 +563,7 @@ impl Link {
         let (writer, outgoing) = mpsc::channel(8);
         let worker = tokio::spawn(deliver(owner.clone(), peer.clone(), rx, writer));
         self.active = Some(Active {
-            route: owner.register(peer.clone(), direct),
+            route: owner.register(peer.clone(), direct, disconnect.clone()),
             peer,
             incoming: tx,
             outgoing,

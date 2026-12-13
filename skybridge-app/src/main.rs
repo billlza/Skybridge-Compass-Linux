@@ -9077,16 +9077,23 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             }
         }
     };
+    let recent_owner = Rc::downgrade(&devices_page);
     let close_messages = device_text.clone();
     let follow_settings = runtime_settings.clone();
     app.connect_shutdown(move |_| close_messages.close());
     settings_page.connect_account_changed(move |session| {
         profile_action.set_enabled(session.is_some());
+        let old_mailbox = device_text.mailbox();
         if device_text.set_account(session.as_ref()).is_err() {
             tracing::warn!("Device messages require a current account, authority and tenant");
         } else if let Err(error) = follow_settings.bind_messages(&device_text) {
             device_text.set_follow_policy(false, false);
             tracing::warn!(%error,"Background connections disabled");
+        }
+        if !old_mailbox.is_current()
+            && let Some(page) = recent_owner.upgrade()
+        {
+            page.reset_recent();
         }
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
         audio_session(session.as_ref());
@@ -9239,7 +9246,7 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
     let diagnostic_prefs = runtime_settings.clone();
     let mut network_log = network_log::NetworkLog::new();
     let dashboard_ui = dashboard_page.clone();
-    let discovery_ui = Rc::downgrade(&devices_page);
+    let recent_local = identity.device_id().to_owned();
     let discovery_state_ui = devices_page.clone();
     let remote_sessions_ui = remote_page.clone();
     let remote_window_lifecycle = remote_window_state.clone();
@@ -9256,12 +9263,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                         discovery_state_ui.set_discovery_enabled(enabled);
                     }
                     DashboardUiEvent::ConnectionStatus(update) => {
-                        if update.phase == ConnectionPhase::Connected
-                            && let (Some(page), Some(peer)) =
-                                (discovery_ui.upgrade(), update.peer_id.as_deref())
-                        {
-                            page.note_connected_peer(peer, update.peer_name.as_deref());
-                        }
+                        let refresh_recent = update.phase.is_terminal()
+                            || (update.phase == ConnectionPhase::Connected
+                                && update.peer_id.is_some());
                         if diagnostic_prefs
                             .require_current()
                             .is_ok_and(|settings| settings.developer.save_network_stages)
@@ -9288,6 +9292,9 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
                             || update.streaming.as_ref().is_some_and(|s| !s.active);
                         let id = update.connection_id.clone();
                         dashboard_ui.update_connection_status(update);
+                        if refresh_recent {
+                            discovery_state_ui.update_recent(&dashboard_ui, &recent_local);
+                        }
                         remote_sessions_ui.update_sessions(&dashboard_ui.remote_sessions());
                         if terminal
                             && let Some(id) = id
@@ -9363,9 +9370,10 @@ fn build_ui(app: &adw::Application, runtime_owner: Arc<AppRuntimeOwner>) -> Resu
             };
             if preferences_only && rendered==Some(prefs){ continue; }
             rendered=Some(prefs);
-            let devices=signals.display(&devices_snapshot_rx.borrow_and_update(),prefs);
+            let observed = devices_snapshot_rx.borrow_and_update();
+            let devices = signals.display(&observed, prefs);
             dashboard_devices_ui.update_devices(&devices);
-            devices_ui.update_devices(&devices);
+            devices_ui.update_snapshot(&devices, &observed);
         }
     });
 
@@ -17529,6 +17537,170 @@ mod desktop_logging_tests {
 #[cfg(test)]
 mod discovery_schedule_tests {
     use super::*;
+
+    fn find(w: &gtk::Widget, check: &impl Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+        if check(w) {
+            return Some(w.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(widget) = child {
+            if let Some(hit) = find(&widget, check) {
+                return Some(hit);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    fn recent_history_tracks_live_sessions_and_only_clears_offline_rows() {
+        const MARKER: &str = "GTK history kept a rediscovered and a still-connected device";
+        let Some(_root) = crate::private_gtk::session("SKYBRIDGE_RECENT_CHILD", MARKER) else {
+            return;
+        };
+        let page = skybridge_ui::DevicesPage::new();
+        let dashboard = skybridge_ui::DashboardPage::new();
+        let panel = find(page.widget.upcast_ref(), &|w| {
+            w.has_css_class("discovery-recent-card")
+        })
+        .unwrap();
+        let clear = find(&panel, &|w| w.is::<gtk::Button>())
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let update = |id: &str, phase| {
+            dashboard.update_connection_status(ConnectionUpdate {
+                message: "test".into(),
+                phase,
+                connection_id: Some(format!("owner-{id}")),
+                peer_id: (phase == ConnectionPhase::Connected).then(|| id.into()),
+                peer_name: (phase == ConnectionPhase::Connected).then(|| format!("study-{id}")),
+                streaming: None,
+            });
+            page.update_recent(&dashboard, "local");
+        };
+        let shown = |id: &str| {
+            find(&panel, &|w| {
+                w.downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().as_str() == format!("study-{id}"))
+            })
+            .is_some()
+        };
+        let observed = DiscoveredDevice::new(
+            "id:nearby".into(),
+            "Study".into(),
+            "a".repeat(64),
+            skybridge_core::discovery::Platform::Linux,
+        );
+        page.update_snapshot(&[], &[observed]);
+        for id in ["local", "active", "nearby", "offline"] {
+            update(id, ConnectionPhase::Connected);
+        }
+        assert!(!panel.is_visible());
+        for id in ["local", "nearby", "offline"] {
+            update(id, ConnectionPhase::Disconnected);
+        }
+        assert!(
+            panel.is_visible()
+                && shown("offline")
+                && !shown("nearby")
+                && !shown("local")
+                && !shown("active")
+        );
+        page.apply_device_presentation(&skybridge_ui::AppearanceSettings {
+            hide_offline_devices: true,
+            ..Default::default()
+        });
+        assert!(!panel.is_visible());
+        page.apply_device_presentation(&skybridge_ui::AppearanceSettings {
+            hide_offline_devices: false,
+            ..Default::default()
+        });
+        assert!(panel.is_visible() && shown("offline"));
+        clear.emit_clicked();
+        glib::MainContext::default().block_on(async {
+            for _ in 0..200 {
+                if clear.is_sensitive() {
+                    break;
+                }
+                glib::timeout_future(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert!(clear.is_sensitive() && !panel.is_visible() && !shown("offline"));
+        page.update_devices(&[]);
+        update("active", ConnectionPhase::Failed);
+        assert!(shown("active") && shown("nearby") && !shown("offline") && !shown("local"));
+        page.reset_recent();
+        assert!(!panel.is_visible());
+        println!("{MARKER}");
+    }
+
+    #[test]
+    fn nearby_search_uses_the_displayed_device_and_its_own_addresses() {
+        use skybridge_core::discovery::{DiscoveredDevice, Platform};
+        const MARKER: &str = "Nearby search selected the displayed TCP and IPv6 identity";
+        let Some(_root) = crate::private_gtk::session("SKYBRIDGE_SEARCH_CHILD", MARKER) else {
+            return;
+        };
+        let page = skybridge_ui::DevicesPage::new();
+        let panel = find(page.widget.upcast_ref(), &|w| {
+            w.has_css_class("devices-surface-panel")
+        })
+        .unwrap();
+        let search = find(&panel, &|w| w.is::<gtk::SearchEntry>())
+            .unwrap()
+            .downcast::<gtk::SearchEntry>()
+            .unwrap();
+        let list = find(&panel, &|w| w.has_css_class("device-list"))
+            .unwrap()
+            .downcast::<gtk::ListBox>()
+            .unwrap();
+        let selection = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = selection.clone();
+        page.set_on_device_activated(move |peer| captured.borrow_mut().push(peer.device_id));
+        let unready = DiscoveredDevice::new(
+            "no-route".into(),
+            "Tablet".into(),
+            "a".repeat(64),
+            Platform::IOS,
+        );
+        let mut target = DiscoveredDevice::new(
+            "exact".into(),
+            "Study Mac".into(),
+            "b".repeat(64),
+            Platform::MacOS,
+        );
+        target.addresses.push("192.0.2.36:4200".parse().unwrap());
+        target
+            .quic_addresses
+            .push("[2001:db8::a]:4201".parse().unwrap());
+        page.apply_device_presentation(&skybridge_ui::AppearanceSettings {
+            connectable_devices_only: true,
+            ..Default::default()
+        });
+        page.update_devices(&[unready, target]);
+        let query = |text: &str| {
+            search.set_text(text);
+            search.emit_by_name::<()>("search-changed", &[]);
+            list.row_at_index(0).filter(|r| r.is_child_visible())
+        };
+        assert!(
+            query("Tablet").is_none(),
+            "the hidden advertisement matched another device's row"
+        );
+        for needle in [" StuDY ", "192.0.2.36", "2001:DB8::A"] {
+            let row = query(needle).expect("connected-capable row missing");
+            row.child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+        }
+        assert!(query("192.0.2.37").is_none());
+        assert!(query("").is_some());
+        assert_eq!(*selection.borrow(), ["exact", "exact", "exact"]);
+        println!("{MARKER}");
+    }
 
     #[test]
     fn manual_scan_has_a_deadline_and_keeps_launch_policy_off() {

@@ -16,6 +16,7 @@ pub struct AccountDevicesPanel {
     rows: gtk::Box,
     removal: Rc<RefCell<Option<RemovalCallback>>>,
     count_changed: RefCell<Option<CountCallback>>,
+    registered: RefCell<Vec<String>>,
     compact: bool,
     manage: bool,
 }
@@ -94,6 +95,7 @@ impl AccountDevicesPanel {
             rows,
             removal: Rc::new(RefCell::new(None)),
             count_changed: RefCell::new(None),
+            registered: RefCell::default(),
             compact,
             manage,
         }
@@ -109,6 +111,10 @@ impl AccountDevicesPanel {
         *self.count_changed.borrow_mut() = Some(Rc::new(callback));
     }
 
+    pub(super) fn registered_ids(&self) -> std::cell::Ref<'_, Vec<String>> {
+        self.registered.borrow()
+    }
+
     /// Show only real snapshots; errors remain explicit and never create a successful empty list.
     pub fn render(
         &self,
@@ -119,6 +125,10 @@ impl AccountDevicesPanel {
         can_refresh: bool,
     ) {
         self.status.set_label(status);
+        *self.registered.borrow_mut() = snapshot
+            .into_iter()
+            .flat_map(|list| list.devices.iter().map(|row| row.device_id.clone()))
+            .collect();
         if let Some(callback) = self.count_changed.borrow().as_ref() {
             callback(snapshot.map(|snapshot| {
                 snapshot

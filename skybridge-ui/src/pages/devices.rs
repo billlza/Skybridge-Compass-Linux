@@ -1,5 +1,7 @@
 //! Devices Page
 
+mod recent;
+
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 use std::cell::{Cell, RefCell};
@@ -10,7 +12,6 @@ use crate::utils;
 use skybridge_core::discovery::DiscoveredDevice;
 
 type DeviceActivatedCallback = Rc<dyn Fn(DiscoveredDevice)>;
-type SharedDeviceActivatedCallback = Rc<RefCell<Option<DeviceActivatedCallback>>>;
 
 /// Devices page
 pub struct DevicesPage {
@@ -18,8 +19,7 @@ pub struct DevicesPage {
     page_stack: gtk::Stack,
     account_tab: gtk::ToggleButton,
     local_title: gtk::Label,
-    recent_connections: gtk::Box,
-    recent_peers: RefCell<Vec<(String, String)>>,
+    recent: Rc<recent::Recent>,
     qr_tab: gtk::ToggleButton,
     /// Root widget
     pub widget: gtk::Box,
@@ -32,11 +32,17 @@ pub struct DevicesPage {
     /// Messages to a paired signing identity, including an offline peer.
     pub messages_action: gtk::Button,
     pub cloud: gtk::Box,
-    /// Device list
+    nearby: Rc<NearbyList>,
+}
+
+// Render from one projection. Filtering a row index against the full discovery
+// snapshot can show another device when a preceding row was not connectable.
+struct NearbyList {
     device_list: gtk::ListBox,
-    devices: Rc<RefCell<Vec<DiscoveredDevice>>>,
+    devices: RefCell<Vec<DiscoveredDevice>>,
+    search: gtk::SearchEntry,
     stack: gtk::Stack,
-    /// Status label
+    page_stack: gtk::Stack,
     status_label: gtk::Label,
     discovery_enabled: Cell<bool>,
     show_details: Cell<bool>,
@@ -47,7 +53,7 @@ pub struct DevicesPage {
     /// Panel summary label
     panel_summary: gtk::Label,
     /// Activated callback
-    on_device_activated: SharedDeviceActivatedCallback,
+    on_device_activated: RefCell<Option<DeviceActivatedCallback>>,
 }
 
 fn mode_tab(
@@ -258,27 +264,6 @@ impl DevicesPage {
             .placeholder_text(utils::text("Search devices..."))
             .hexpand(true)
             .build();
-        let query = Rc::new(RefCell::new(String::new()));
-        let devices = Rc::new(RefCell::new(Vec::<DiscoveredDevice>::new()));
-        let query_for_filter = query.clone();
-        let devices_for_filter = devices.clone();
-        device_list.set_filter_func(move |row| {
-            let query = query_for_filter.borrow();
-            usize::try_from(row.index())
-                .ok()
-                .and_then(|index| {
-                    devices_for_filter
-                        .borrow()
-                        .get(index)
-                        .map(|device| matches_device_query(&device.name, &query))
-                })
-                .unwrap_or(false)
-        });
-        let filtered_list = device_list.clone();
-        search.connect_search_changed(move |entry| {
-            *query.borrow_mut() = entry.text().trim().to_lowercase();
-            filtered_list.invalidate_filter();
-        });
         panel.insert_child_after(&search, Some(&panel_header));
         device_list.set_placeholder(Some(&gtk::Label::new(Some(utils::text(
             "No matching devices",
@@ -366,30 +351,46 @@ impl DevicesPage {
         identity.append(&audio_action);
         local_card.append(&identity);
         content.append(&local_card);
-        let recent_connections = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        recent_connections.add_css_class("discovery-recent-card");
-        recent_connections.set_visible(false);
-        content.append(&recent_connections);
+        let recent = recent::Recent::new(account_devices.clone());
+        content.append(&recent.root);
         content.append(&panel);
         scrolled.set_child(Some(&content));
         page_stack.add_named(&scrolled, Some("nearby"));
         nearby_tab.set_active(true);
         root.append(&page_stack);
 
-        Self {
+        let nearby = Rc::new(NearbyList {
+            device_list,
+            devices: RefCell::default(),
+            search,
+            stack,
+            page_stack: page_stack.clone(),
+            status_label: chip,
+            discovery_enabled: Cell::new(true),
+            panel_summary,
+            on_device_activated: RefCell::default(),
             show_details: Cell::new(true),
             hide_offline: Cell::new(false),
             connectable_only: Cell::new(false),
             optimize_memory: Cell::new(false),
             show_icons: Cell::new(true),
+        });
+        let weak = Rc::downgrade(&nearby);
+        nearby.search.connect_search_changed(move |_| {
+            if let Some(list) = weak.upgrade() {
+                list.render();
+            }
+        });
+
+        Self {
+            nearby,
             widget: root,
             header: header.header,
             account_devices,
             page_stack,
             account_tab,
             local_title,
-            recent_connections,
-            recent_peers: RefCell::default(),
+            recent,
             qr_tab,
             tabs,
             qr,
@@ -397,13 +398,6 @@ impl DevicesPage {
             audio_action,
             messages_action,
             cloud,
-            device_list,
-            devices,
-            stack,
-            status_label: chip,
-            discovery_enabled: Cell::new(true),
-            panel_summary,
-            on_device_activated: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -433,7 +427,7 @@ impl DevicesPage {
             "code",
             Some(&self.account_tab),
             &self.page_stack,
-            &self.status_label,
+            &self.nearby.status_label,
         );
         self.tabs.append(&tab);
     }
@@ -441,45 +435,17 @@ impl DevicesPage {
         self.local_title.set_text(name);
     }
 
-    /// A read-only history of authenticated connections never becomes a recipient selection.
-    pub fn note_connected_peer(&self, id: &str, name: Option<&str>) {
-        if id.is_empty() {
-            return;
-        }
-        let mut peers = self.recent_peers.borrow_mut();
-        let display = name.filter(|value| !value.is_empty()).unwrap_or(id);
-        if peers
-            .first()
-            .is_some_and(|(peer, label)| peer == id && label == display)
-        {
-            return;
-        }
-        peers.retain(|(peer, _)| peer != id);
-        peers.insert(0, (id.to_owned(), display.to_owned()));
-        peers.truncate(5);
-        while let Some(child) = self.recent_connections.first_child() {
-            self.recent_connections.remove(&child);
-        }
-        let title = gtk::Label::builder()
-            .label(utils::localized_text(
-                "最近连接",
-                "Recent connections",
-                "最近の接続",
-            ))
-            .xalign(0.)
-            .build();
-        title.add_css_class("heading");
-        self.recent_connections.append(&title);
-        for (_, name) in peers.iter() {
-            self.recent_connections.append(
-                &gtk::Label::builder()
-                    .label(name)
-                    .xalign(0.)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .build(),
-            );
-        }
-        self.recent_connections.set_visible(true);
+    /// Observe the same live owners as the dashboard. History is display only.
+    pub fn update_recent(&self, dashboard: &super::DashboardPage, local_id: &str) {
+        let local = recent::key(local_id);
+        let mut active = dashboard.connected_peers();
+        active.retain(|(id, _)| recent::key(id) != local);
+        self.recent.update(active);
+    }
+
+    /// An account change retires every locally displayed history item.
+    pub fn reset_recent(&self) {
+        self.recent.reset();
     }
 
     pub fn show_pairing_options(&self) {
@@ -491,25 +457,26 @@ impl DevicesPage {
         self.page_stack.set_visible_child_name("account");
     }
 
-    fn set_nearby_status(&self, value: &str) {
-        if self.page_stack.visible_child_name().as_deref() == Some("nearby") {
-            self.status_label.set_text(value);
-        }
-    }
-
     /// Reveal advertised device metadata only when detail rows are enabled.
     pub fn show_device_details(&self, show: bool) {
-        if self.show_details.replace(show) != show {
-            let devices = self.devices.borrow().clone();
-            self.update_devices(&devices);
+        if self.nearby.show_details.replace(show) != show {
+            self.nearby.render();
         }
     }
 
     pub fn apply_device_presentation(&self, appearance: &crate::settings::AppearanceSettings) {
-        let details = self.show_details.replace(appearance.show_device_details);
-        let offline = self.hide_offline.replace(appearance.hide_offline_devices);
-        let icons = self.show_icons.replace(appearance.show_device_icons);
+        self.recent.hide(appearance.hide_offline_devices);
+        let details = self
+            .nearby
+            .show_details
+            .replace(appearance.show_device_details);
+        let offline = self
+            .nearby
+            .hide_offline
+            .replace(appearance.hide_offline_devices);
+        let icons = self.nearby.show_icons.replace(appearance.show_device_icons);
         let changed_filter = self
+            .nearby
             .connectable_only
             .replace(appearance.connectable_devices_only)
             != appearance.connectable_devices_only;
@@ -521,22 +488,80 @@ impl DevicesPage {
                     appearance.show_device_icons,
                 )
         {
-            let previous = self.devices.borrow().clone();
-            self.update_devices(&previous);
+            self.nearby.render();
         }
     }
 
     /// Limit rendered rows while preserving the authenticated device registry and selection.
     pub fn set_memory_optimization(&self, enabled: bool) {
-        if self.optimize_memory.replace(enabled) != enabled {
-            let devices = self.devices.borrow().clone();
-            self.update_devices(&devices);
+        if self.nearby.optimize_memory.replace(enabled) != enabled {
+            self.nearby.render();
         }
     }
 
     /// Update device list
     pub fn update_devices(&self, devices: &[DiscoveredDevice]) {
-        *self.devices.borrow_mut() = devices.to_vec();
+        self.update_snapshot(devices, devices);
+    }
+
+    /// A display filter must not make a live device eligible for offline cleanup.
+    pub fn update_snapshot(&self, devices: &[DiscoveredDevice], observations: &[DiscoveredDevice]) {
+        self.recent.nearby(observations);
+        *self.nearby.devices.borrow_mut() = devices.to_vec();
+        self.nearby.render();
+    }
+
+    /// Set a callback to run when a device is activated.
+    pub fn set_on_device_activated<F>(&self, callback: F)
+    where
+        F: Fn(DiscoveredDevice) + 'static,
+    {
+        *self.nearby.on_device_activated.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    pub fn set_discovery_enabled(&self, enabled: bool) {
+        self.nearby.discovery_enabled.set(enabled);
+        self.nearby.set_nearby_status(utils::text(if enabled {
+            "Scanning..."
+        } else {
+            "Device discovery is disabled"
+        }));
+    }
+
+    /// Set scanning state
+    pub fn set_scanning(&self, scanning: bool) {
+        if scanning {
+            self.nearby.set_nearby_status(utils::text("Scanning..."));
+            self.nearby.panel_summary.set_text(utils::text("Scanning…"));
+            if self.nearby.device_list.first_child().is_none()
+                && self.nearby.search.text().trim().is_empty()
+            {
+                self.nearby.stack.set_visible_child_name("empty");
+            }
+        } else if !self.nearby.search.text().trim().is_empty() {
+            self.nearby.render();
+        } else if self.nearby.device_list.first_child().is_none() {
+            self.nearby
+                .set_nearby_status(utils::text(if self.nearby.discovery_enabled.get() {
+                    "No peers discovered"
+                } else {
+                    "Device discovery is disabled"
+                }));
+            self.nearby.panel_summary.set_text(utils::text("Empty"));
+        }
+    }
+}
+
+impl NearbyList {
+    fn set_nearby_status(&self, value: &str) {
+        if self.page_stack.visible_child_name().as_deref() == Some("nearby") {
+            self.status_label.set_text(value);
+        }
+    }
+
+    fn render(&self) {
+        let query = self.search.text().trim().to_lowercase();
+        let devices = self.devices.borrow();
         // Clear existing
         while let Some(child) = self.device_list.first_child() {
             self.device_list.remove(&child);
@@ -547,13 +572,19 @@ impl DevicesPage {
             .iter()
             .filter(|peer| !self.hide_offline.get() || peer.is_online)
             .filter(|peer| !self.connectable_only.get() || peer.has_control_endpoint())
+            .filter(|peer| matches_device_query(peer, &query))
             .take(if self.optimize_memory.get() {
                 120
             } else {
                 usize::MAX
             })
             .collect();
-        if visible.is_empty() {
+        if visible.is_empty() && !query.is_empty() {
+            self.set_nearby_status(utils::text("No matching devices"));
+            self.panel_summary
+                .set_text(&format!("0 {}", utils::text("devices")));
+            self.stack.set_visible_child_name("list");
+        } else if visible.is_empty() {
             self.set_nearby_status(utils::text(if self.discovery_enabled.get() {
                 "No peers discovered"
             } else {
@@ -582,41 +613,6 @@ impl DevicesPage {
             }
         }
     }
-
-    /// Set a callback to run when a device is activated.
-    pub fn set_on_device_activated<F>(&self, callback: F)
-    where
-        F: Fn(DiscoveredDevice) + 'static,
-    {
-        *self.on_device_activated.borrow_mut() = Some(Rc::new(callback));
-    }
-
-    pub fn set_discovery_enabled(&self, enabled: bool) {
-        self.discovery_enabled.set(enabled);
-        self.set_nearby_status(utils::text(if enabled {
-            "Scanning..."
-        } else {
-            "Device discovery is disabled"
-        }));
-    }
-
-    /// Set scanning state
-    pub fn set_scanning(&self, scanning: bool) {
-        if scanning {
-            self.set_nearby_status(utils::text("Scanning..."));
-            self.panel_summary.set_text(utils::text("Scanning…"));
-            if self.device_list.first_child().is_none() {
-                self.stack.set_visible_child_name("empty");
-            }
-        } else if self.device_list.first_child().is_none() {
-            self.set_nearby_status(utils::text(if self.discovery_enabled.get() {
-                "No peers discovered"
-            } else {
-                "Device discovery is disabled"
-            }));
-            self.panel_summary.set_text(utils::text("Empty"));
-        }
-    }
 }
 
 impl Default for DevicesPage {
@@ -625,18 +621,45 @@ impl Default for DevicesPage {
     }
 }
 
-fn matches_device_query(name: &str, query: &str) -> bool {
-    name.to_lowercase().contains(query.trim())
+fn matches_device_query(peer: &DiscoveredDevice, query: &str) -> bool {
+    query.is_empty()
+        || peer.name.to_lowercase().contains(query)
+        || peer
+            .addresses
+            .iter()
+            .chain(&peer.quic_addresses)
+            .chain(&peer.remote_addresses)
+            .chain(&peer.transfer_addresses)
+            .any(|address| address.ip().to_string().contains(query))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::matches_device_query;
+    use super::{DiscoveredDevice, matches_device_query};
+    use skybridge_core::discovery::Platform;
+
     #[test]
     fn device_search_matches_names_without_changing_identity() {
-        assert!(matches_device_query("MacBook Pro", "macbook"));
-        assert!(matches_device_query("会议室电脑", "会议室"));
-        assert!(matches_device_query("Phone", " "));
-        assert!(!matches_device_query("Phone", "macbook"));
+        let mut device = DiscoveredDevice::new(
+            "peer".into(),
+            "MacBook Pro".into(),
+            "a".repeat(64),
+            Platform::MacOS,
+        );
+        assert!(matches_device_query(&device, "macbook"));
+        device.name = "会议室电脑".into();
+        assert!(matches_device_query(&device, "会议室"));
+        assert!(matches_device_query(&device, ""));
+        assert!(!matches_device_query(&device, "macbook"));
+        device
+            .remote_addresses
+            .push("[2001:db8::7]:6000".parse().unwrap());
+        device
+            .transfer_addresses
+            .push("192.0.2.27:7000".parse().unwrap());
+        assert!(matches_device_query(&device, "2001:db8::7"));
+        assert!(matches_device_query(&device, "192.0.2.27"));
+        assert!(!matches_device_query(&device, "7000"));
+        assert!(!device.has_control_endpoint());
     }
 }

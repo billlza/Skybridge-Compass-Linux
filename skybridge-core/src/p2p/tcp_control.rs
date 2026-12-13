@@ -1867,12 +1867,20 @@ async fn run_tcp_control_connection(
     parameters: TcpControlConnectionTaskParams,
 ) -> Result<(), P2PError> {
     let mut files = ControlFiles::default();
-    let result = drive_tcp_control_connection(parameters, &mut files).await;
+    let mut disconnected = None;
+    let result = drive_tcp_control_connection(parameters, &mut files, &mut disconnected).await;
     #[cfg(unix)]
     if let Err(P2PError::Io(error)) = &result
         && crate::transfer::classic::connection_lost(error.kind())
     {
         files.interrupted().await;
+    }
+    drop(files);
+    if result.is_ok()
+        && let Some(reply) = disconnected
+        && reply.send(()).is_err()
+    {
+        tracing::debug!("Device disconnect completed after its observer left");
     }
     result
 }
@@ -1880,6 +1888,7 @@ async fn run_tcp_control_connection(
 async fn drive_tcp_control_connection(
     parameters: TcpControlConnectionTaskParams,
     files: &mut ControlFiles,
+    disconnected: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), P2PError> {
     let TcpControlConnectionTaskParams {
         #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
@@ -1906,6 +1915,7 @@ async fn drive_tcp_control_connection(
     } = parameters;
     #[cfg(all(target_os = "linux", feature = "audio", feature = "webrtc"))]
     let mut audio = AudioChannel::new(playback);
+    let (disconnect, mut requests) = mpsc::channel(1);
     let mut text_link =
         super::device_text::Link::new(messages.as_ref().map(|messages| messages.mailbox()));
     let handshake_policy = policy.handshake;
@@ -2075,7 +2085,7 @@ async fn drive_tcp_control_connection(
                 let pin = authorization
                     .as_ref()
                     .ok_or(P2PError::SessionNotEstablished)?;
-                text_link.bind(id, signer, pin.instance, peer_addr.is_some());
+                text_link.bind(id, signer, pin.instance, peer_addr.is_some(), &disconnect);
             }
             #[cfg(unix)]
             let file_changed = if let Some(store) = transfer_keys.as_ref() {
@@ -2148,6 +2158,10 @@ async fn drive_tcp_control_connection(
         tokio::select! {
             biased;
             _ = wait_for_tcp_shutdown(&mut shutdown) => {
+                break;
+            }
+            Some(reply) = requests.recv() => {
+                *disconnected = Some(reply);
                 break;
             }
             changed = retirements.changed(), if authorized => {

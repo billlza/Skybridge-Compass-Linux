@@ -1207,6 +1207,22 @@ impl DashboardPage {
         self.apply_connection_phase(update.phase);
     }
 
+    pub(super) fn connected_peers(&self) -> Vec<(String, String)> {
+        self.active_sessions
+            .borrow()
+            .iter()
+            .filter_map(|(session, info)| {
+                let peer = info.peer_id.as_ref()?;
+                let label = if info.name.is_empty() || &info.name == session {
+                    peer
+                } else {
+                    &info.name
+                };
+                Some((peer.clone(), label.clone()))
+            })
+            .collect()
+    }
+
     /// Project only sessions whose existing media owner has activated streaming.
     pub fn remote_sessions(&self) -> Vec<super::RemoteSessionSummary> {
         let sessions = self.active_sessions.borrow();
