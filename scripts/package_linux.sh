@@ -27,6 +27,11 @@ name="skybridge-linux-$arch"
 bundle="$stage/$name"
 install -D -m 0755 -- "$binary" "$bundle/bin/skybridge-compass"
 install -m 0755 -- "$project/packaging/linux/launch.sh" "$bundle/launch.sh"
+for size in 16x16 22x22 24x24 32x32 48x48 64x64 128x128 256x256 512x512 scalable; do
+  if [[ $size == scalable ]]; then extension=svg; else extension=png; fi
+  icon="hicolor/$size/apps/com.skybridge.compass.ubuntu.$extension"
+  install -D -m 0644 -- "$project/packaging/linux/$icon" "$bundle/share/icons/$icon"
+done
 install -D -m 0644 -- "$project/packaging/linux/DesktopConnections.txt" \
   "$bundle/share/licenses/skybridge-compass/DesktopConnections.txt"
 runtime_args=(--prefix "$bundle")
@@ -49,7 +54,7 @@ test -s "$bundle/system-libraries.txt"
   sha256sum --check --quiet SHA256SUMS
 )
 archive="SkyBridge-Linux-$arch.tar.gz"
-tar -C "$stage" -czf "$stage/$archive" "$name"
+tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$stage/$archive" "$name"
 # Publish only a complete archive, without replacing an existing result.
 ln -- "$stage/$archive" "$output/$archive"
 sha256sum -- "$output/$archive"

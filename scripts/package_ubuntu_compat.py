@@ -91,7 +91,10 @@ def build(product, output):
                     sums.write(f"{digest}  {path.relative_to(bundle)}\n")
         subprocess.run(["sha256sum", "--quiet", "--check", "SHA256SUMS"], cwd=bundle, check=True)
         archive = Path(work) / "runtime.tar.gz"
-        subprocess.run(["tar", "-C", work, "-czf", archive, product.name], check=True)
+        subprocess.run(
+            ["tar", "--owner=0", "--group=0", "--numeric-owner", "-C", work, "-czf", archive, product.name],
+            check=True,
+        )
         os.link(archive, output)
         print(f"Packaged {len(files)} libraries from {len(packages)} Ubuntu packages")
 

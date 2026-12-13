@@ -696,23 +696,15 @@ fn maybe_run_portal_command() -> Option<glib::ExitCode> {
 fn init_app_icon_theme() {
     gtk::Window::set_default_icon_name(APP_ID);
 
-    let Some(display) = gdk::Display::default() else {
-        return;
-    };
-
-    let icon_theme = gtk::IconTheme::for_display(&display);
-    let local_icon_search_paths = [
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../packaging/linux/hicolor/scalable/apps"),
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../packaging/linux/hicolor/48x48/apps"),
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../packaging/linux/hicolor/512x512/apps"),
-    ];
-
-    for local_icon_search_path in local_icon_search_paths {
-        if local_icon_search_path.is_dir() {
-            icon_theme.add_search_path(local_icon_search_path);
+    // The packaged launcher supplies the relocated icon theme through XDG.
+    // For cargo run, use Cargo's runtime environment without baking in the checkout.
+    if let (Some(display), Some(manifest)) = (
+        gdk::Display::default(),
+        std::env::var_os("CARGO_MANIFEST_DIR"),
+    ) {
+        let theme = gtk::IconTheme::for_display(&display);
+        if !theme.has_icon(APP_ID) {
+            theme.add_search_path(PathBuf::from(manifest).join("../packaging/linux"));
         }
     }
 }
