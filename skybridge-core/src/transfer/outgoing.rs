@@ -1,7 +1,7 @@
 //! A selected file stays bound to one open descriptor for hashing and sending.
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -44,6 +44,41 @@ pub struct PreparedOutgoingFile {
 }
 
 impl PreparedOutgoingFile {
+    fn source_options() -> std::fs::OpenOptions {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    }
+
+    fn validate_source(stat: &std::fs::Metadata, maximum: u64) -> io::Result<()> {
+        if !stat.is_file() || stat.nlink() != 1 || stat.len() > maximum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send requires a single-link regular file within the file-size limit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Open a local preview without hashing or starting a transfer. Call on a
+    /// blocking worker. Sending always prepares and validates its own descriptor.
+    pub fn open_for_preview(path: &Path) -> io::Result<std::fs::File> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a local file",
+            ));
+        }
+        let file = Self::source_options().open(path)?;
+        Self::validate_source(
+            &file.metadata()?,
+            InboundTransferLimits::default().max_file_size,
+        )?;
+        Ok(file)
+    }
+
     /// Open a regular file without following a final symlink, hash it, and rewind
     /// the same descriptor. The caller owns the preparation deadline/cancellation.
     pub async fn open(path: &Path) -> io::Result<Self> {
@@ -55,18 +90,11 @@ impl PreparedOutgoingFile {
             })?;
         let limits = InboundTransferLimits::default();
         validate_transfer_file_name(name, limits.max_file_name_bytes)?;
-        let mut options = tokio::fs::OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut file = options.open(path).await?;
+        let mut file = tokio::fs::OpenOptions::from(Self::source_options())
+            .open(path)
+            .await?;
         let stat = file.metadata().await?;
-        if !stat.is_file() || stat.nlink() != 1 || stat.len() > limits.max_file_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "send requires a single-link regular file within the file-size limit",
-            ));
-        }
+        Self::validate_source(&stat, limits.max_file_size)?;
         let identity = SourceIdentity::from(&stat);
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];

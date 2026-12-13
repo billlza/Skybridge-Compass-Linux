@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
 mod operator;
+mod preview;
 #[cfg(target_os = "linux")]
 pub(super) use operator::run_command;
 const MAX_RETIRED: usize = 128;
@@ -677,6 +678,7 @@ struct SendControls {
     selection_rows: gtk::Box,
     local_files: gtk::Box,
     draft: RefCell<Vec<PathBuf>>,
+    previews: preview::Windows,
     pinned: RefCell<Option<Target>>,
     unconfirmed: RefCell<HashSet<(Target, PathBuf)>>,
     send: gtk::Button,
@@ -784,6 +786,7 @@ impl SendControls {
     }
     fn show_draft(self: &Rc<Self>) {
         let files = self.draft.borrow();
+        self.previews.retain(&files);
         let label = match files.as_slice() {
             [] => tr(
                 "拖拽文件到此处",
@@ -828,6 +831,12 @@ impl SendControls {
                 .hexpand(true)
                 .xalign(0.)
                 .build();
+            let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            details.set_hexpand(true);
+            details.append(&label);
+            preview::show_size(path, &details);
+            row.append(&details);
+            preview::Windows::add_button(&row, self, path);
             let remove = gtk::Button::with_label(tr("移除", "Remove", "削除"));
             let weak = Rc::downgrade(self);
             let path = path.clone();
@@ -836,7 +845,6 @@ impl SendControls {
                     owner.remove_from_draft(Some(&path));
                 }
             });
-            row.append(&label);
             row.append(&remove);
             self.selection_rows.append(&row);
         }
@@ -1118,6 +1126,9 @@ impl SendControls {
             }
             return;
         }
+        if from_draft {
+            self.previews.retain(&[]);
+        }
         let cancel = operator
             .as_ref()
             .map(|r| r.cancel.clone())
@@ -1204,6 +1215,7 @@ impl SendControls {
     }
     fn stop(&self) {
         self.stopped.set(true);
+        self.previews.retain(&[]);
         self.cancel();
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.remove();
@@ -1250,6 +1262,7 @@ pub(super) fn install_ui(
         selection_rows,
         local_files,
         draft: RefCell::new(Vec::new()),
+        previews: preview::Windows::default(),
         pinned: RefCell::new(None),
         unconfirmed: RefCell::default(),
         send,
